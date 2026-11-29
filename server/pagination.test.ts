@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { GitLabReader } from '../src/gitlab.ts';
+
+const base = 'https://gitlab.example.test/gitlab';
+
+class PaginatedReader extends GitLabReader {
+  readonly requests: URL[] = [];
+
+  constructor(private readonly pageLinks: (string | null)[], private readonly pageSizes: number[] = []) {
+    super(base);
+  }
+
+  protected async http<T>(url: URL) {
+    const index = this.requests.push(url) - 1;
+    assert.ok(index < this.pageLinks.length, 'Unexpected extra page');
+    const headers = new Headers();
+    const link = this.pageLinks[index];
+    if (link) headers.set('link', `<${link}>; rel="next"`);
+    return { data: Array.from({ length: this.pageSizes[index] ?? 1 }, () => index + 1) as T, response: { headers } };
+  }
+}
+
+test('project membership pagination drops GitLab defaults from continuation links', async () => {
+  const reader = new PaginatedReader([
+    `${base}/api/v4/projects?id_after=42&imported=false&membership=true&order_by=id&owned=false&page=1&pagination=keyset&per_page=100&simple=false&sort=asc&starred=false&statistics=false&with_custom_attributes=false&with_issues_enabled=false&with_merge_requests_enabled=false`,
+    null,
+  ]);
+  assert.deepEqual(await reader.all('projects', { membership: true, order_by: 'id', sort: 'asc' }, true), [1, 2]);
+  assert.deepEqual(Object.fromEntries(reader.requests[1].searchParams), {
+    membership: 'true', order_by: 'id', sort: 'asc', per_page: '100', pagination: 'keyset', id_after: '42',
+  });
+});
+
+test('issue cursors keep the original filters and omit GitLab route parameters', async () => {
+  const reader = new PaginatedReader([
+    '/gitlab/api/v4/projects/7/issues?cursor=opaque%2Bcursor%3D%3D&id=7&state=all&with_labels_details=false',
+    null,
+  ]);
+  await reader.all('projects/7/issues', { scope: 'all', state: 'opened', order_by: 'created_at', sort: 'asc' }, true);
+  assert.deepEqual(Object.fromEntries(reader.requests[1].searchParams), {
+    scope: 'all', state: 'opened', order_by: 'created_at', sort: 'asc', per_page: '100', pagination: 'keyset', cursor: 'opaque+cursor==',
+  });
+});
+
+test('offset pagination continues from the linked page when GitLab omits pagination headers', async () => {
+  const reader = new PaginatedReader(['/gitlab/api/v4/groups?page=2&statistics=false', null, null], [100, 100, 1]);
+  assert.equal((await reader.all('groups', { all_available: false })).length, 201);
+  assert.deepEqual(reader.requests.map(url => url.searchParams.get('page')), ['1', '2', '3']);
+  assert.ok(reader.requests.every(url => url.searchParams.get('all_available') === 'false' && !url.searchParams.has('statistics')));
+});
+
+test('a collection can return an offset link when it does not use the requested keyset pagination', async () => {
+  const reader = new PaginatedReader(['/gitlab/api/v4/projects?page=2', null, null], [100, 100, 1]);
+  assert.equal((await reader.all('projects', { membership: true, order_by: 'id', sort: 'asc' }, true)).length, 201);
+  assert.deepEqual(reader.requests.map(url => url.searchParams.get('page')), [null, '2', '3']);
+  assert.deepEqual(reader.requests.map(url => url.searchParams.get('pagination')), ['keyset', null, null]);
+  assert.ok(reader.requests.every(url => url.searchParams.get('membership') === 'true'));
+});
+
+test('pagination keeps requests on the original GitLab endpoint', async () => {
+  for (const link of ['https://other.example.test/gitlab/api/v4/projects?page=2', '/gitlab/api/v4/groups?page=2']) {
+    const reader = new PaginatedReader([link]);
+    await assert.rejects(reader.all('projects'), /invalid pagination link/i);
+    assert.equal(reader.requests.length, 1);
+  }
+});

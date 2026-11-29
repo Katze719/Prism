@@ -87,8 +87,8 @@ export abstract class GitLabReader {
   }
 
   async *batches<T>(path: string, query: Query = {}, keyset = false): AsyncGenerator<T[]> {
-    let url: URL | undefined = this.url(path, { ...query, per_page: 100, ...(keyset ? { pagination: 'keyset' } : { page: 1 }) });
-    let page = 1;
+    const start = this.url(path, { ...query, per_page: 100, ...(keyset ? { pagination: 'keyset' } : { page: 1 }) });
+    let url: URL | undefined = start;
     const visited = new Set<string>();
     while (url) {
       if (visited.has(url.href) || url.origin !== this.base.origin || !url.pathname.startsWith(this.apiRoot)) {
@@ -97,11 +97,36 @@ export abstract class GitLabReader {
       visited.add(url.href);
       const { data, response } = await this.http<T[]>(url);
       yield data;
-      const { next, nextPage, hasMore } = listHeaders(response, data.length, 100, keyset);
-      if (next) url = new URL(next, url);
-      else if (!keyset && hasMore) {
-        page = nextPage ?? page + 1;
-        url = this.url(path, { ...query, per_page: 100, page });
+      const cursorMode = url.searchParams.get('pagination') === 'keyset';
+      const { next, nextPage, hasMore } = listHeaders(response, data.length, 100, cursorMode);
+      if (next) {
+        const link = new URL(next, url);
+        if (link.origin !== start.origin || link.pathname !== start.pathname || link.username || link.password || link.hash) {
+          throw new HttpError(502, 'GitLab returned an invalid pagination link.');
+        }
+        const cursorParams = ['cursor', 'id_after', 'id_before'];
+        const nextUsesCursor = cursorMode && (link.searchParams.get('pagination') === 'keyset' ||
+          cursorParams.some(name => link.searchParams.has(name)));
+        const continuation = nextUsesCursor ? cursorParams : ['page'];
+        const following = new URL(start);
+        if (keyset && !nextUsesCursor) following.searchParams.delete('pagination');
+        let hasPosition = false;
+        // GitLab adds endpoint defaults and route parameters to its links.
+        for (const name of continuation) {
+          const value = link.searchParams.get(name);
+          if (!value) continue;
+          if (name !== 'cursor' && !/^[1-9]\d*$/.test(value)) {
+            throw new HttpError(502, 'GitLab returned an invalid pagination link.');
+          }
+          following.searchParams.set(name, value);
+          hasPosition = true;
+        }
+        if (!hasPosition) throw new HttpError(502, 'GitLab returned an invalid pagination link.');
+        url = following;
+      } else if (!cursorMode && hasMore) {
+        const page = nextPage ?? Number(url.searchParams.get('page')) + 1;
+        url = new URL(url);
+        url.searchParams.set('page', String(page));
       } else url = undefined;
     }
   }
