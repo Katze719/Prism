@@ -1,9 +1,10 @@
-import { ExternalLink, Layers3, Plus, Trash2 } from 'lucide-react';
+import { ExternalLink, Layers3, List, Network, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from './api.ts';
 import { Modal, SearchDialog } from './dialogs.tsx';
 import { Dropdown } from './dropdown.tsx';
+import { EpicGraph } from './epic-graph.tsx';
 import type { Epic, EpicDetail, Group, Issue, Project } from './model.ts';
 import { issueKey } from './model.ts';
 import { Empty, errorMessage, issueTerm, Notice } from './ui.tsx';
@@ -47,6 +48,7 @@ export function EpicMembers({ group, detail, onIssue, onChange, onDetails }: {
   group: Group; detail: EpicDetail; onIssue: (issue: Issue) => void; onChange: () => void; onDetails?: () => void;
 }) {
   const [choosing, setChoosing] = useState(false);
+  const [view, setView] = useState<'graph' | 'list'>('graph');
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const change = async (issue: Issue, remove: boolean) => {
@@ -56,13 +58,17 @@ export function EpicMembers({ group, detail, onIssue, onChange, onDetails }: {
     finally { setPending(false); }
   };
   return <div className="epic-members">
-    <div className="table-actions">
+    <div className="table-actions epic-member-actions">
+      <div className="segments" role="group" aria-label="Epic view">
+        <button type="button" aria-pressed={view === 'graph'} onClick={() => setView('graph')}><Network size={14} /> Graph</button>
+        <button type="button" aria-pressed={view === 'list'} onClick={() => setView('list')}><List size={14} /> Issues</button>
+      </div>
       {detail.editable && <button className="button small-button" type="button" disabled={pending} onClick={() => setChoosing(true)}><Plus size={15} /> Add issue</button>}
       {onDetails && <button className="button small-button" type="button" onClick={onDetails}>Open epic details</button>}
       {detail.epic.url && <button className="button small-button" type="button" onClick={() => void api.open(detail.epic.url)}>Open in GitLab <ExternalLink size={14} /></button>}
     </div>
     {error && <Notice error>{error}</Notice>}
-    {detail.issues.length ? <ul className="epic-member-list">{detail.issues.map(issue => <li key={issueKey(issue)}>
+    {view === 'graph' ? <EpicGraph detail={detail} groupId={group.id} onIssue={onIssue} /> : detail.issues.length ? <ul className="epic-member-list">{detail.issues.map(issue => <li key={issueKey(issue)}>
       <button className="row-title" type="button" onClick={() => onIssue(issue)}><strong>{issue.title}</strong><small>{issueTerm(issue)} · {issue.state === 'closed' ? 'Closed' : 'Open'}</small></button>
       {detail.editable && <button className="icon-button" type="button" aria-label={`Remove ${issue.title} from epic`} disabled={pending} onClick={() => void change(issue, true)}><Trash2 size={16} /></button>}
     </li>)}</ul> : <Empty icon={Layers3} title="No issues linked" />}
