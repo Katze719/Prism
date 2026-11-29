@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
-import type { ActivityWeek, Epic, Filters, Issue, IssueRef, ManagementOverview, Milestone, Person, Workload } from '../src/model.ts';
+import type { ActivityWeek, Filters, Issue, IssueRef, ManagementOverview, Milestone, Person, Workload } from '../src/model.ts';
 import { issueKey, today } from '../src/model.ts';
 import { recentWeeks } from '../src/metrics.ts';
 import { HttpError } from './config.ts';
@@ -299,7 +299,7 @@ export class Store {
 
   private authorized(group: number, parts: IndexPart[], filters: Filters, state?: 'opened' | 'closed') {
     const args: unknown[] = [group];
-    const where = ['i.group_id=$1'];
+    const where = ['i.group_id=$1', "NOT (i.issue ? 'epic')"];
     const access = parts.map(({ viewer, projectIds }) => {
       args.push(viewer, projectIds);
       return `(i.viewer_id=$${args.length - 1} AND i.project_id=ANY($${args.length}::bigint[]))`;
@@ -333,26 +333,19 @@ export class Store {
     return { items: rows.slice(0, 25).map(row => row.issue), total: page === 1 && !hasMore ? rows.length : null, hasMore };
   }
 
-  async overview(group: number, parts: IndexPart[], filters: Filters, prefix: string): Promise<Omit<ManagementOverview, 'projects' | 'sync'>> {
+  async overview(group: number, parts: IndexPart[], filters: Filters): Promise<Omit<ManagementOverview, 'projects' | 'sync'>> {
     const activity = recentWeeks();
     const { from, args } = this.authorized(group, parts, filters);
-    const prefixParam = '$' + (args.length + 1);
-    const todayParam = '$' + (args.length + 2);
-    const sinceParam = '$' + (args.length + 3);
+    const todayParam = '$' + (args.length + 1);
+    const sinceParam = '$' + (args.length + 2);
     const result = await this.pool.query<{
-      counts: ManagementOverview['counts']; epics: Epic[]; workload: Workload[]; activity: ActivityWeek[];
+      counts: ManagementOverview['counts']; workload: Workload[]; activity: ActivityWeek[];
       median: number | null; milestones: Milestone[];
     }>(`WITH matching AS MATERIALIZED (
-      SELECT opened,labels,assignees,milestone_id,due_date,created_at,closed_at,issue ${from}
+      SELECT opened,assignees,milestone_id,due_date,created_at,closed_at,issue ${from}
     ), counts AS (
       SELECT jsonb_build_object('open',count(*) FILTER (WHERE opened),'overdue',count(*) FILTER (WHERE opened AND due_date<${todayParam}::date),
       'unassigned',count(*) FILTER (WHERE opened AND cardinality(assignees)=0),'closed',count(*) FILTER (WHERE NOT opened)) AS data FROM matching
-    ), epics AS (
-      SELECT label,trim(substring(label from length(${prefixParam}::text)+1)) AS title,count(*) AS total,count(*) FILTER (WHERE NOT opened) AS closed,
-        min(issue->'milestone'->>'startDate') AS "startDate",max(issue->'milestone'->>'dueDate') AS "dueDate"
-      FROM matching CROSS JOIN LATERAL unnest(labels) AS label
-      WHERE starts_with(label,${prefixParam}) AND trim(substring(label from length(${prefixParam}::text)+1)) <> ''
-      GROUP BY label ORDER BY title
     ), workload AS (
       SELECT (array_agg(member) FILTER (WHERE member IS NOT NULL))[1] AS person,count(*) AS open,
         count(*) FILTER (WHERE due_date<${todayParam}::date) AS overdue
@@ -368,16 +361,15 @@ export class Store {
       SELECT DISTINCT ON (milestone_id) issue->'milestone' AS milestone FROM matching WHERE milestone_id IS NOT NULL ORDER BY milestone_id
     )
     SELECT (SELECT data FROM counts) AS counts,
-      COALESCE((SELECT jsonb_agg(epics) FROM epics),'[]') AS epics,
       COALESCE((SELECT jsonb_agg(workload) FROM workload),'[]') AS workload,
       COALESCE((SELECT jsonb_agg(weekly) FROM weekly),'[]') AS activity,
       (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM closed_at-created_at)/86400)
         FROM matching WHERE NOT opened AND closed_at >= ${sinceParam}::date) AS median,
       COALESCE((SELECT jsonb_agg(milestone ORDER BY milestone->>'title') FROM available_milestones),'[]') AS milestones`,
-    [...args, prefix, today(), activity[0].week]);
+    [...args, today(), activity[0].week]);
     const row = result.rows[0];
     const weeks = new Map(row.activity.map(week => [week.week, week]));
-    return { counts: row.counts, epics: row.epics, workload: row.workload, milestones: row.milestones,
+    return { counts: row.counts, workload: row.workload, milestones: row.milestones,
       medianDays: row.median === null ? null : Number(row.median),
       activity: activity.map(week => weeks.get(week.week) ?? week) };
   }

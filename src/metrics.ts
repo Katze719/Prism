@@ -1,4 +1,4 @@
-import type { ActivityWeek, Epic, Issue, Milestone, Person, Workload } from './model.ts';
+import type { ActivityWeek, Issue, Milestone, Person, Workload } from './model.ts';
 import { isOverdue } from './model.ts';
 
 export function weekStart(value: string | Date): string {
@@ -15,8 +15,7 @@ export function recentWeeks(): ActivityWeek[] {
   });
 }
 
-export function summarize(issues: Issue[], prefix: string, milestones: Milestone[]) {
-  const epics = new Map<string, Epic>();
+export function summarize(issues: Issue[], milestones: Milestone[]) {
   const workload = new Map<number, Workload>();
   const activity = recentWeeks();
   const recent = new Map(activity.map(item => [item.week, item]));
@@ -48,21 +47,10 @@ export function summarize(issues: Issue[], prefix: string, milestones: Milestone
         workload.set(id, row);
       }
     } else counts.closed++;
-    for (const label of issue.labels) {
-      if (!label.startsWith(prefix) || !label.slice(prefix.length).trim()) continue;
-      const epic = epics.get(label) ?? { label, title: label.slice(prefix.length).trim(), total: 0, closed: 0, startDate: null, dueDate: null };
-      epic.total++;
-      if (!open) epic.closed++;
-      const { startDate, dueDate } = issue.milestone ?? {};
-      if (startDate && (!epic.startDate || startDate < epic.startDate)) epic.startDate = startDate;
-      if (dueDate && (!epic.dueDate || dueDate > epic.dueDate)) epic.dueDate = dueDate;
-      epics.set(label, epic);
-    }
   }
   durations.sort((a, b) => a - b);
   const middle = Math.floor(durations.length / 2);
   return {
-    epics: [...epics.values()].sort((a, b) => a.title.localeCompare(b.title)),
     workload: [...workload.values()].sort((a, b) => b.open - a.open || (a.person?.name ?? '').localeCompare(b.person?.name ?? '')),
     activity,
     medianDays: !durations.length ? null : durations.length % 2 ? durations[middle] : (durations[middle - 1] + durations[middle]) / 2,

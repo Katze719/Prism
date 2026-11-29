@@ -1,5 +1,6 @@
-import type { Dependency, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Page, PersonalOverview, Todo, Viewer } from './model.ts';
-import { issueKey, pageOf } from './model.ts';
+import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Todo, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
+import { isMention, issueKey, pageOf } from './model.ts';
+import type { DirectReader } from './standalone.ts';
 
 export const desktop = '__TAURI_INTERNALS__' in window;
 export type DesktopMode = 'direct' | 'server';
@@ -51,8 +52,8 @@ const refPath = ({ projectId, iid }: IssueRef) => `${projectId}/${iid}`;
 const sample = () => import('./demo.ts').then(module => module.demo);
 const local = () => import('./standalone.ts').then(module => module.standalone);
 
-async function directRead<T>(read: (client: Awaited<ReturnType<typeof local>>) => Promise<T>) {
-  try { return await read(await local()); }
+async function directRead<T>(read: (client: DirectReader) => Promise<T>) {
+  try { return await read(await (await local()).reader()); }
   catch (error) {
     if (!(error instanceof Error) || !('status' in error) || typeof error.status !== 'number') throw error;
     if (error.status === 401 && direct()) window.dispatchEvent(new Event('prism-session-expired'));
@@ -72,45 +73,65 @@ export const api = {
     return isDemo ? (await sample()).personal() : request<PersonalOverview>('/api/personal' + params({ refresh: refresh || undefined }));
   },
   personalIssues: async (page: number, q: string) => {
-    if (direct()) return directRead(client => client.personalIssues(page, q));
+    if (direct()) return directRead(client => client.personalPage(page, q));
     if (!isDemo) return request<Page<Issue>>('/api/personal/issues' + params({ page, q }));
     return pageOf((await sample()).personal().issues.filter(issue => `${issue.title} ${issue.project} #${issue.iid}`.toLowerCase().includes(q.toLowerCase())), page);
   },
   todos: async (view: 'mentions' | 'inbox', state: 'pending' | 'done', page: number) => {
-    if (direct()) return directRead(client => client.todos(view, state, page));
+    if (direct()) return directRead(async client => {
+      const todos = await client.myTodos(state);
+      return pageOf(view === 'mentions' ? todos.filter(isMention) : todos, page);
+    });
     return isDemo ? (await sample()).mentions(view, state, page) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page }));
   },
   merges: async (page: number) => {
-    if (direct()) return directRead(client => client.merges(page));
+    if (direct()) return directRead(async client => pageOf(await client.myMerges(), page));
     return isDemo ? (await sample()).merges(page) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page }));
   },
   management: async (group: number, filters: Filters, refresh = false): Promise<ManagementOverview> => {
+    if (direct()) return directRead(client => client.management(group, filters, refresh));
     if (!isDemo) {
       if (refresh) await request(`/api/groups/${group}/refresh`, 'POST', {});
       return request(`/api/groups/${group}/overview` + params(filters));
     }
     const { projects, issues, milestones, group: demoGroup } = (await sample()).management(filters);
     const { summarize } = await import('./metrics.ts');
-    return { ...summarize(issues, demoGroup.epicPrefix, milestones), projects, sync: { updatedAt: new Date().toISOString(), state: 'ready', indexed: demoGroup.indexed } };
+    return { ...summarize(issues, milestones), projects, sync: { updatedAt: new Date().toISOString(), state: 'ready', indexed: demoGroup.indexed } };
+  },
+  epics: async (group: number) =>
+    direct() ? directRead(client => client.epics(group)) : isDemo ? (await sample()).epics() : request<Epic[]>(`/api/groups/${group}/epics`),
+  epic: async (group: number, ref: IssueRef) =>
+    direct() ? directRead(client => client.epic(group, ref)) : isDemo ? (await sample()).epic(ref) : request<EpicDetail>(`/api/groups/${group}/epics/${refPath(ref)}`),
+  createEpic: async (group: number, input: EpicInput) =>
+    direct() ? directRead(client => client.newEpic(group, input)) : isDemo ? (await sample()).createEpic(input) : request<Epic>(`/api/groups/${group}/epics`, 'POST', input),
+  setEpicMember: async (group: number, ref: IssueRef, target: IssueRef, remove: boolean) => {
+    if (direct()) return directRead(client => client.changeEpicMember(group, ref, target, remove));
+    const member = { projectId: target.projectId, iid: target.iid };
+    if (isDemo) return (await sample()).setEpicMember(ref, member, remove);
+    await request(`/api/groups/${group}/epics/${refPath(ref)}/members`, remove ? 'DELETE' : 'PUT', member);
   },
   managementIssues: async (group: number, filters: Filters & { state?: 'opened' | 'closed' }, page: number) => {
+    if (direct()) return directRead(client => client.managementIssues(group, filters, page));
     if (!isDemo) return request<Page<Issue>>(`/api/groups/${group}/issues` + params({ ...filters, page }));
     const { issues } = (await sample()).management(filters);
     return pageOf(issues.filter(issue => !filters.state || issue.state === filters.state), page);
   },
   detail: async (ref: IssueRef, group?: number) => {
-    if (direct()) return directRead(client => client.detail(ref));
+    if (direct()) return directRead(client => client.detail(ref, group));
     if (!isDemo) return request<IssueDetail>(`/api/issues/${refPath(ref)}` + params({ group }));
     const detail = (await sample()).detail(ref);
     if (!detail) throw new ApiError('This issue is unavailable.', 404);
     return detail;
   },
   plan: async (group: number, ref: IssueRef, update: Update) =>
-    isDemo ? (await sample()).plan(ref, update.assigneeId, update.milestoneId, update.expectedUpdatedAt) :
+    direct() ? directRead(client => client.plan(group, ref, update)) :
+      isDemo ? (await sample()).plan(ref, update.assigneeId, update.milestoneId, update.expectedUpdatedAt) :
       request<Issue>(`/api/groups/${group}/issues/${refPath(ref)}/plan`, 'PATCH', update),
   dependencies: async (group: number, ref: IssueRef) =>
-    isDemo ? (await sample()).links(ref) : request<Dependency[]>(`/api/groups/${group}/issues/${refPath(ref)}/dependencies`),
+    direct() ? directRead(client => client.dependencies(group, ref)) :
+      isDemo ? (await sample()).links(ref) : request<Dependency[]>(`/api/groups/${group}/issues/${refPath(ref)}/dependencies`),
   setDependency: async (group: number, source: IssueRef, target: IssueRef, remove: boolean) => {
+    if (direct()) return directRead(client => client.setDependency(group, source, target, remove));
     if (isDemo) return (await sample()).setLink(source, target, remove);
     await request(`/api/groups/${group}/dependencies`, remove ? 'DELETE' : 'PUT',
       { source: { projectId: source.projectId, iid: source.iid }, target: { projectId: target.projectId, iid: target.iid } });
@@ -124,7 +145,8 @@ export const api = {
     await request(`/api/groups/${group}/token`, token ? 'PUT' : 'DELETE', token ? { token, tokenId } : undefined);
   },
   checkGlql: (group: number, type: 'Issue' | 'MergeRequest') =>
-    request<{ matches: boolean; enabled: boolean; count: number; restMs: number; glqlMs: number | null }>(
+    direct() ? directRead(client => client.checkGlql(group, type)) :
+      request<{ matches: boolean; enabled: boolean; count: number; restMs: number; glqlMs: number | null }>(
       `/api/groups/${group}/glql-check`, 'POST', { type }),
   login: async (onCode: (value: string) => void, signal: AbortSignal) => {
     if (!desktop) { location.assign('/api/auth/gitlab'); return; }

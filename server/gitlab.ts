@@ -1,8 +1,8 @@
-import type { IssueRef, Project } from '../src/model.ts';
 import { GitLabError, GitLabReader, HttpError } from '../src/gitlab.ts';
-import type { RawIssue } from '../src/gitlab.ts';
+import type { IssueRef } from '../src/model.ts';
 import type { Config } from './config.ts';
 
+export type { SearchItem } from '../src/gitlab.ts';
 export { GitLabError } from '../src/gitlab.ts';
 
 export type Credential = { token: string; kind: 'oauth' | 'private' };
@@ -66,16 +66,6 @@ export class GitLab extends GitLabReader {
 
   tokenInfo = () => this.rest<TokenInfo>('personal_access_tokens/self');
   groupToken = (group: number, token: number) => this.rest<TokenInfo>(`groups/${group}/access_tokens/${token}`);
-
-  async matchedIssues(project: Project, iids: number[]) {
-    if (!iids.length) return [];
-    const query = new URLSearchParams({ scope: 'all', state: 'opened', per_page: '100' });
-    for (const iid of iids) query.append('iids[]', String(iid));
-    const url = this.url(`projects/${project.id}/issues`);
-    url.search = query.toString();
-    const { data } = await this.http<RawIssue[]>(url);
-    return data.filter(raw => !raw.moved_to_id).map(raw => this.normalizeIssue(raw, project.name));
-  }
 }
 
 export const glKey = (item: Pick<IssueRef, 'iid'> & { path: string }) => `${item.path}:${item.iid}`;

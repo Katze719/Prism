@@ -13,7 +13,6 @@ function url(value: string, name: string) {
 
 const groups = z.array(z.object({
   id: z.number().int().positive().safe(),
-  epicPrefix: z.string().trim().min(1).max(48).default('epic:'),
 })).superRefine((value, ctx) => {
   if (new Set(value.map(group => group.id)).size !== value.length) ctx.addIssue({ code: 'custom', message: 'GitLab group IDs must be unique.' });
 });

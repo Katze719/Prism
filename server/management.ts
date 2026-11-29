@@ -1,8 +1,10 @@
 import { performance } from 'node:perf_hooks';
 import type { PoolClient } from 'pg';
-import type { Dependency, Filters, Group, Issue, IssueRef, ManagementOverview, Page, Person, Project } from '../src/model.ts';
+import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueRef, ManagementOverview, Page, Person, Project } from '../src/model.ts';
 import { issueKey, pageOf } from '../src/model.ts';
+import { summarizeEpic } from '../src/epics.ts';
 import { Recent } from '../src/recent.ts';
+import { mapLimit } from '../src/concurrency.ts';
 import { HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import { GitLab, GitLabError, glKey } from './gitlab.ts';
@@ -15,22 +17,6 @@ const syncInterval = 75_000;
 const accessLifetime = 30_000;
 const missing = (error: unknown) => error instanceof GitLabError && [403, 404].includes(error.status);
 
-export async function mapLimit<T, R>(items: T[], count: number, worker: (item: T) => Promise<R>): Promise<R[]> {
-  const output: R[] = [];
-  let next = 0;
-  let failed = false;
-  let reason: unknown;
-  await Promise.all(Array.from({ length: Math.min(items.length, count) }, async () => {
-    while (next < items.length && !failed) {
-      const index = next++;
-      try { output[index] = await worker(items[index]); }
-      catch (value) { if (!failed) { failed = true; reason = value; } }
-    }
-  }));
-  if (failed) throw reason;
-  return output;
-}
-
 type Scope = { group: Group; projects: Project[]; elevated: number[] };
 type Job = { group: number; viewer: number; projects?: Project[]; force?: boolean };
 type Index = { scope: Scope; parts: IndexPart[]; sync: ManagementOverview['sync'] };
@@ -41,6 +27,7 @@ export class Management {
   private readonly groupList = new Recent<Group[]>(accessLifetime);
   private readonly metrics = new Recent<Omit<ManagementOverview, 'projects' | 'sync'>>(20_000, 350);
   private readonly issuePages = new Recent<Page<Issue>>(15_000, 600);
+  private readonly epicLists = new Recent<Epic[]>(15_000);
   private readonly queue = new Map<string, Job>();
   private readonly running = new Set<string>();
   private readonly jobs = new Set<Promise<void>>();
@@ -76,7 +63,7 @@ export class Management {
       const result = await mapLimit(configured, 4, async item => {
         try {
           const [group, owner] = await Promise.all([client.group(item.id), client.isOwner(item.id, user.id)]);
-          return { ...group, epicPrefix: item.epicPrefix, owner, indexed: indexed.has(item.id) };
+          return { ...group, owner, indexed: indexed.has(item.id) };
         } catch (error) { if (!missing(error)) throw error; return null; }
       });
       return result.filter((group): group is Group => group !== null);
@@ -99,8 +86,8 @@ export class Management {
   }
 
   private invalidateIndex(id: number) { this.metrics.clear(`${id}:`); this.issuePages.clear(`${id}:`); }
-  invalidateGroup(id: number) { this.access.clear(`${id}:`); this.groupList.clear(); this.invalidateIndex(id); }
-  invalidateViewer(id: number) { this.groupList.clear(`${id}:`); this.access.clear(); }
+  invalidateGroup(id: number) { this.access.clear(`${id}:`); this.groupList.clear(); this.invalidateIndex(id); this.epicLists.clear(`${id}:`); }
+  invalidateViewer(id: number) { this.groupList.clear(`${id}:`); this.access.clear(); this.epicLists.clear(); }
 
   private async index(id: number, user: Person, gitlab: GitLab, force = false): Promise<Index> {
     const scope = await this.scope(id, user, gitlab);
@@ -140,7 +127,7 @@ export class Management {
   async overview(id: number, user: Person, gitlab: GitLab, filters: Filters, force = false) {
     const { scope, parts, sync } = await this.index(id, user, gitlab, force);
     const key = this.indexKey(parts, sync, filters);
-    const result = await this.metrics.get(`${id}:${key}`, () => this.store.overview(id, parts, filters, scope.group.epicPrefix));
+    const result = await this.metrics.get(`${id}:${key}`, () => this.store.overview(id, parts, filters));
     return { ...result, projects: scope.projects, sync };
   }
 
@@ -162,13 +149,92 @@ export class Management {
     return JSON.stringify([parts.map(part => [part.viewer, [...part.projectIds].sort((a, b) => a - b)]), filters, sync.updatedAt]);
   }
 
-  async refresh(id: number, user: Person, gitlab: GitLab) { await this.index(id, user, gitlab, true); }
+  async refresh(id: number, user: Person, gitlab: GitLab) {
+    this.epicLists.clear(`${id}:${user.id}:`);
+    await this.index(id, user, gitlab, true);
+  }
+
+  async milestoneCatalog(id: number, user: Person, gitlab: GitLab) {
+    const { projects } = await this.scope(id, user, gitlab);
+    const [group, perProject] = await Promise.all([
+      gitlab.groupMilestones(id).catch(error => { if (!missing(error)) throw error; return []; }),
+      mapLimit(projects, 4, async project => {
+        try { return await gitlab.milestones(project.id); }
+        catch (error) { if (!missing(error)) throw error; return []; }
+      }),
+    ]);
+    return [...new Map([...group, ...perProject.flat()].map(item => [item.id, item])).values()]
+      .sort((a, b) => Number(a.state === 'closed') - Number(b.state === 'closed') ||
+        (a.dueDate ?? '9999').localeCompare(b.dueDate ?? '9999') || a.title.localeCompare(b.title));
+  }
 
   async project(id: number, ref: IssueRef, user: Person, gitlab: GitLab) {
     const scope = await this.scope(id, user, gitlab);
     const project = scope.projects.find(project => project.id === ref.projectId);
     if (!project) throw new HttpError(404, 'This issue is unavailable in this group.');
     return { scope, project };
+  }
+
+  async epics(id: number, user: Person, gitlab: GitLab) {
+    const { projects } = await this.scope(id, user, gitlab);
+    return this.epicLists.get(`${id}:${user.id}:${projects.map(project => project.id).join(',')}`, async () => {
+      const issues = await gitlab.groupEpics(id, projects);
+      const results = await mapLimit(issues, 5, async issue => {
+        try { return summarizeEpic(issue, (await gitlab.epicMembers(issue, projects)).map(member => member.issue)); }
+        catch (error) { if (!missing(error)) throw error; return null; }
+      });
+      return results.filter((epic): epic is Epic => epic !== null)
+        .sort((a, b) => b.state.localeCompare(a.state) ||
+          (a.dueDate ?? '9999').localeCompare(b.dueDate ?? '9999') || a.title.localeCompare(b.title));
+    });
+  }
+
+  async createEpic(id: number, input: EpicInput, user: Person, gitlab: GitLab) {
+    const { projects } = await this.scope(id, user, gitlab);
+    if (!projects.some(project => project.id === input.projectId)) throw new HttpError(404, 'This project is unavailable in this group.');
+    const issue = await gitlab.createEpic(input);
+    if (!issue.epic) throw new HttpError(502, 'GitLab did not save the epic metadata.');
+    this.epicLists.clear(`${id}:`);
+    return summarizeEpic(issue, []);
+  }
+
+  private async epicIssue(ref: IssueRef, gitlab: GitLab) {
+    const issue = await gitlab.issue(ref);
+    if (!issue.epic) throw new HttpError(404, 'This Prism epic is unavailable.');
+    return issue;
+  }
+
+  async epic(id: number, ref: IssueRef, user: Person, gitlab: GitLab) {
+    const { scope, project } = await this.project(id, ref, user, gitlab);
+    const issue = await this.epicIssue(ref, gitlab);
+    const [members, permission] = await Promise.all([gitlab.epicMembers(ref, scope.projects), gitlab.issuePermissions(project, ref.iid)]);
+    const issues = members.map(item => item.issue);
+    return { epic: summarizeEpic(issue, issues), issues, editable: Boolean(permission?.readIssue && permission.updateIssue) };
+  }
+
+  async setEpicMember(id: number, ref: IssueRef, target: IssueRef, user: Person, gitlab: GitLab, remove: boolean) {
+    const { scope, project } = await this.project(id, ref, user, gitlab);
+    if (!scope.projects.some(item => item.id === target.projectId)) throw new HttpError(404, 'This issue is unavailable in this group.');
+    if (issueKey(ref) === issueKey(target)) throw new HttpError(422, 'An epic cannot contain itself.');
+    await this.store.lock(`epic:${issueKey(ref)}`, async () => {
+      const [, permission] = await Promise.all([this.epicIssue(ref, gitlab), gitlab.issuePermissions(project, ref.iid)]);
+      if (!permission?.readIssue || !permission.updateIssue) throw new HttpError(403, 'Your GitLab role cannot edit this epic.');
+      const member = async () => (await gitlab.epicMembers(ref, scope.projects)).find(item => issueKey(item.issue) === issueKey(target));
+      const existing = await member();
+      if (remove) {
+        if (!existing) return;
+        try { await gitlab.removeEpicMember(ref, existing.linkId); }
+        catch (error) { if (!missing(error) || await member()) throw error; }
+      } else {
+        if (existing) return;
+        if ((await gitlab.issue(target)).epic) throw new HttpError(422, 'Choose an issue to add to this epic.');
+        try { await gitlab.addEpicMember(ref, target); }
+        catch (error) {
+          if (!(error instanceof GitLabError) || ![400, 409, 422].includes(error.status) || !await member()) throw error;
+        }
+      }
+    });
+    this.epicLists.clear(`${id}:`);
   }
 
   async detail(id: number, ref: IssueRef, user: Person, gitlab: GitLab) {
@@ -425,7 +491,7 @@ export class Management {
       const batches = await mapLimit([...byPath], 5, ([path, iids]) => oauth.matchedIssues(byProject.get(path)!, iids));
       const byId = new Map(batches.flat().map(issue => [issue.id, issue]));
       const items = page.items.flatMap(ref => byId.get(ref.id) ?? []);
-      if (items.length === page.items.length) return { items, total: page.total, hasMore: page.hasMore };
+      if (items.length === page.items.length && !items.some(issue => issue.epic)) return { items, total: page.total, hasMore: page.hasMore };
     } catch (error) {
       const delay = error instanceof GitLabError ? error.retryAfter ?? 180 : 180;
       this.glqlFallback.set(key, Date.now() + delay * 1000);

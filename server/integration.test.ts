@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { test } from 'node:test';
 import { createApp } from './index.ts';
 import { configuration } from './config.ts';
+import { epicDescription } from '../src/epics.ts';
 
 const group = 1906;
 const profiles = {
@@ -21,26 +22,52 @@ const projects = [
 const date = new Date().toISOString();
 const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
 const milestones = [
-  { id: 30, title: 'Sprint 24', start_date: yesterday, due_date: yesterday, state: 'active' },
-  { id: 31, title: 'Sprint 24', start_date: yesterday, due_date: yesterday, state: 'active' },
+  { id: 30, group_id: group, title: 'Sprint 24', description: 'Group delivery plan.', start_date: yesterday, due_date: yesterday, state: 'active', updated_at: date },
+  { id: 31, project_id: 10, title: 'Sprint 25', description: 'Project delivery plan.', start_date: yesterday, due_date: yesterday, state: 'active', updated_at: date },
+];
+const labels = [
+  { name: 'Operations', color: '#5588aa' },
+  { name: 'Review', color: '#8f84cc' },
+  { name: 'Archived', color: '#cccccc', archived: true },
 ];
 type FixtureIssue = {
   id: number; iid: number; project_id: number; title: string; web_url: string; state: string; labels: string[];
   description: string; assignees: { id: number; name: string; username: string }[]; milestone: typeof milestones[number] | null;
-  due_date: string | null; created_at: string; updated_at: string; closed_at: string | null; confidential: boolean;
+  due_date: string | null; created_at: string; updated_at: string; closed_at: string | null; confidential: boolean; user_notes_count: number;
 };
 
 function issue(project_id: number, iid: number, title: string, confidential = false, closed = false): FixtureIssue {
   return { id: project_id * 100 + iid, iid, project_id, title, web_url: '', state: closed ? 'closed' : 'opened',
-    labels: ['epic: Platform'], description: 'A detailed fixture.', assignees: iid === 1 ? [profiles.owner] : [],
-    milestone: milestones[0], due_date: yesterday, created_at: date, updated_at: date, closed_at: closed ? date : null, confidential };
+    labels: ['Operations'], description: 'A detailed fixture.', assignees: iid === 1 ? [profiles.owner] : [],
+    milestone: milestones[0], due_date: yesterday, created_at: date, updated_at: date, closed_at: closed ? date : null, confidential, user_notes_count: 0 };
 }
 
 async function upstream() {
   const issues = [issue(10, 1, 'Plan the API'), issue(10, 2, 'Confidential work', true), issue(11, 1, 'Nested project'), issue(10, 3, 'Shipped feature', false, true)];
+  issues[0].description = 'The service must handle burst throttling under load.';
+  issues[0].user_notes_count = 1;
+  issues[1].description = 'Confidential codename clockwork.';
+  issues[2].description = 'Contains the zircon reconciliation workflow.';
+  const issueNote = { id: 41, body: 'The telemetry contract has a correlation identifier.', author: profiles.guest, system: false, created_at: date, updated_at: date };
+  const mergeNote = { id: 42, body: 'The idempotency header should be documented.', author: profiles.guest, system: false, created_at: date, updated_at: date };
+  const threads = new Map([
+    ['issues:10:1', [{ id: 'fixture-issue-thread', notes: [issueNote] }]],
+    ['merge_requests:10:7', [{ id: 'fixture-merge-thread', notes: [mergeNote] }]],
+  ]);
+  let nextNote = 43;
+  const issueLinks: { id: number; a: FixtureIssue; b: FixtureIssue }[] = [];
+  let nextLink = 1;
+  let hideIssueNote = false;
   const member = new Set<Profile>(['owner', 'guest', 'sync']);
   let hideProject = false;
   let gitlabUrl = '';
+  const mergeFields = { title: 'Review the API', description: 'Updates the pagination protocol.', updated_at: date, state: 'opened',
+    labels: ['Operations'], milestone: milestones[0] as typeof milestones[number] | null, assignees: [profiles.owner], reviewers: [profiles.owner] };
+  const merge = () => ({ id: 61, iid: 7, project_id: 10, web_url: gitlabUrl + '/engineering/api/-/merge_requests/7',
+    ...mergeFields, draft: mergeFields.title.startsWith('Draft:'), user_notes_count: threads.get('merge_requests:10:7')!.flatMap(thread => thread.notes).length });
+  const updateLabels = (existing: string[], patch: { add_labels?: string; remove_labels?: string }) =>
+    [...new Set([...existing, ...(patch.add_labels?.split(',') ?? [])])].filter(name => !patch.remove_labels?.split(',').includes(name));
+  const after = (previous: string) => new Date(Math.max(Date.now(), Date.parse(previous) + 1)).toISOString();
   let refreshes = 0;
   const reply = (response: ServerResponse, value: unknown, status = 200) => {
     response.writeHead(status, { 'Content-Type': 'application/json', 'X-Next-Page': '' });
@@ -77,30 +104,72 @@ async function upstream() {
         if (header !== 'personal-fixture-token') return reply(response, {}, 403);
         const query = JSON.parse(await body(request)).glql_yaml;
         const rows = query.includes('type = MergeRequest') ? [] : issues.filter(item => visible(item) && item.state === 'opened');
-        return reply(response, { data: { nodes: rows.map(item => ({ id: `gid://gitlab/WorkItem/${item.id}`, iid: String(item.iid), title: item.title, webUrl: item.web_url.replace('/-/issues/', '/-/work_items/') })), pageInfo: { hasNextPage: false } } });
+        return reply(response, { data: { nodes: rows.map(item => ({ id: `gid://gitlab/WorkItem/${item.id}`, iid: String(item.iid), title: item.title,
+          webUrl: item.web_url.replace('/-/issues/', '/-/work_items/') })), pageInfo: { hasNextPage: false } } });
       }
       if (path === '/api/graphql') {
-        const { variables } = JSON.parse(await body(request));
+        const { query, variables } = JSON.parse(await body(request));
         const project = projects.find(item => item.path_with_namespace === variables.path);
         const item = issues.find(item => item.project_id === project?.id && item.iid === Number(variables.iid));
         const writable = profile === 'owner';
+        if (query.includes('PrismWorkPermissions')) {
+          const canRead = query.includes('mergeRequest') ? project?.id === 10 && Number(variables.iid) === 7 && member.has(profile) :
+            item && visible(item);
+          return reply(response, { data: { project: { item: canRead ?
+            { userPermissions: { updateIssue: writable, updateMergeRequest: writable, createNote: true, adminIssue: writable } } : null } } });
+        }
         return reply(response, { data: { project: { issue: item && visible(item) ? { userPermissions: { readIssue: true, updateIssue: writable, adminIssue: writable } } : null } } });
       }
       if (path === '/api/v4/todos') {
         const item = issues[0];
         const state = url.searchParams.get('state');
-        return reply(response, [{ id: state === 'pending' ? 4 : 5, state, target: { title: item.title }, target_url: item.web_url + '#note_41',
-          project: { name: 'api' }, author: profiles.guest, action_name: 'mentioned', created_at: date }]);
+        return reply(response, [{ id: state === 'pending' ? 4 : 5, state, target: { title: item.title, iid: item.iid }, target_url: item.web_url + '#note_41',
+          project: { name: 'api', id: item.project_id }, author: profiles.guest, action_name: 'mentioned', created_at: date }]);
       }
       if (path === '/api/v4/merge_requests') {
-        const item = { id: 61, iid: 7, web_url: gitlabUrl + '/engineering/api/-/merge_requests/7', title: 'Review the API', updated_at: date };
-        return reply(response, url.searchParams.get('scope') === 'assigned_to_me' ? [] : [item]);
+        return reply(response, url.searchParams.get('scope') === 'assigned_to_me' ? [] : [merge()]);
       }
       if (path === '/api/v4/issues') {
         return reply(response, issues.filter(item => visible(item) && item.state === 'opened' && item.assignees.some(person => person.id === user.id) &&
           (!url.searchParams.has('search') || item.title.toLowerCase().includes(url.searchParams.get('search')!.toLowerCase()))));
       }
-      if (path === '/api/v4/projects') return reply(response, profile === 'owner' || profile === 'sync' ? projects.filter(project => !hideProject || project.id !== 11) : []);
+      if (path === '/api/v4/projects') {
+        const allowed = url.searchParams.has('membership') ? member.has(profile) : profile === 'owner' || profile === 'sync';
+        return reply(response, allowed ? projects.filter(project => !hideProject || project.id !== 11) : []);
+      }
+      const discussionMatch = path.match(/^\/api\/v4\/projects\/(\d+)\/(issues|merge_requests)\/(\d+)\/discussions(?:\/([\w-]+)(\/notes(?:\/(\d+))?)?)?$/);
+      if (discussionMatch) {
+        const [, project, kind, iid, threadId, replyPath, noteId] = discussionMatch;
+        const item = issues.find(item => item.project_id === Number(project) && item.iid === Number(iid));
+        const canRead = kind === 'issues' ? item && visible(item) : project === '10' && iid === '7' && member.has(profile);
+        if (!canRead) return reply(response, {}, 404);
+        const key = `${kind}:${project}:${iid}`;
+        const current = threads.get(key) ?? [];
+        const selected = current.find(item => item.id === threadId);
+        if (request.method === 'PUT') {
+          const note = selected?.notes.find(note => note.id === Number(noteId));
+          if (!note) return reply(response, {}, 404);
+          if (note.author.id !== user.id) return reply(response, {}, 403);
+          note.body = JSON.parse(await body(request)).body;
+          note.updated_at = after(note.updated_at);
+          return reply(response, note);
+        }
+        if (request.method === 'POST') {
+          const patch = JSON.parse(await body(request));
+          const note = { id: nextNote++, body: patch.body, author: user, system: false, created_at: date, updated_at: date };
+          const created = { id: 'fixture-thread-' + note.id, notes: [note] };
+          if (replyPath) {
+            if (!selected) return reply(response, {}, 404);
+            selected.notes.push(note);
+          } else current.push(created);
+          threads.set(key, current);
+          if (kind === 'issues' && item) item.user_notes_count++;
+          return reply(response, replyPath ? note : created, 201);
+        }
+        const visibleThreads = current.map(thread => ({ ...thread, notes: thread.notes.filter(note => !hideIssueNote || note.id !== issueNote.id) }));
+        if (threadId) return selected ? reply(response, visibleThreads.find(thread => thread.id === threadId)) : reply(response, {}, 404);
+        return reply(response, visibleThreads);
+      }
       const groupMatch = path.match(/^\/api\/v4\/groups\/1906(?:\/(.*))?$/);
       if (groupMatch) {
         if (!member.has(profile)) return reply(response, {}, 404);
@@ -109,28 +178,103 @@ async function upstream() {
         if (route.startsWith('members/all/')) return reply(response, { access_level: profile === 'owner' ? 50 : profile === 'sync' ? 15 : 10 });
         if (route === 'access_tokens/77') return reply(response, { id: 77, user_id: 4, scopes: ['read_api'], active: true, revoked: false, access_level: 15 });
         if (route === 'projects') return reply(response, projects.filter(project => !hideProject || project.id !== 11 || profile === 'sync'));
-        if (route === 'issues') return reply(response, issues.filter(item => visible(item) && (!url.searchParams.has('state') || item.state === url.searchParams.get('state'))));
-        if (route === 'merge_requests') return reply(response, []);
+        if (route === 'milestones') return reply(response, [milestones[0]]);
+        if (route === 'milestones/30') {
+          const result = milestones[0];
+          if (request.method === 'PUT') {
+            if (profile !== 'owner') return reply(response, {}, 403);
+            const patch = JSON.parse(await body(request));
+            Object.assign(result, { title: patch.title, description: patch.description, start_date: patch.start_date, due_date: patch.due_date,
+              state: patch.state_event === 'close' ? 'closed' : patch.state_event === 'activate' ? 'active' : result.state, updated_at: after(result.updated_at) });
+          }
+          return reply(response, result);
+        }
+        if (route === 'issues') return reply(response, issues.filter(item => visible(item) &&
+          (!url.searchParams.has('state') || item.state === url.searchParams.get('state')) &&
+          (!url.searchParams.has('search') || item.description.includes(url.searchParams.get('search')!))));
+        if (route === 'merge_requests') return reply(response, url.searchParams.has('milestone') ? [merge()] : []);
       }
       const projectMatch = path.match(/^\/api\/v4\/projects\/(10|11)\/(.+)$/);
       if (projectMatch && member.has(profile)) {
         const project = Number(projectMatch[1]);
         const route = projectMatch[2];
+        if (project === 11 && hideProject && profile !== 'sync') return reply(response, {}, 404);
+        if (route.startsWith('members/all/')) return reply(response, { access_level: profile === 'owner' ? 50 : 10 });
         if (route === 'users') return reply(response, [profiles.owner, profiles.guest]);
+        if (route === 'labels') return reply(response, labels);
         if (route === 'milestones') return reply(response, milestones);
-        if (route === 'issues') return reply(response, issues.filter(item => item.project_id === project && visible(item) &&
-          (!url.searchParams.has('state') || item.state === url.searchParams.get('state'))));
-        const match = route.match(/^issues\/(\d+)(\/links)?$/);
+        if (project === 10 && route === 'milestones/31') return reply(response, milestones[1]);
+        if (route === 'merge_requests') return reply(response, project === 10 ? [merge()] : []);
+        if (project === 10 && route === 'merge_requests/7') {
+          if (request.method === 'PUT') {
+            if (profile !== 'owner') return reply(response, {}, 403);
+            const patch = JSON.parse(await body(request));
+            if ('title' in patch) mergeFields.title = patch.title;
+            if ('description' in patch) mergeFields.description = patch.description;
+            if (patch.state_event) mergeFields.state = patch.state_event === 'close' ? 'closed' : 'opened';
+            if ('assignee_ids' in patch) mergeFields.assignees = Object.values(profiles).filter(person => patch.assignee_ids.includes(person.id));
+            if ('reviewer_ids' in patch) mergeFields.reviewers = Object.values(profiles).filter(person => patch.reviewer_ids.includes(person.id));
+            if ('milestone_id' in patch) mergeFields.milestone = milestones.find(item => item.id === patch.milestone_id) ?? null;
+            mergeFields.labels = updateLabels(mergeFields.labels, patch);
+            mergeFields.updated_at = after(mergeFields.updated_at);
+          }
+          return reply(response, merge());
+        }
+        if (project === 10 && route === 'merge_requests/7/notes') return reply(response, [mergeNote]);
+        if (project === 10 && route === 'merge_requests/7/notes/42') return reply(response, mergeNote);
+        if (route === 'issues') {
+          if (request.method === 'POST') {
+            if (profile !== 'owner') return reply(response, {}, 403);
+            const patch = JSON.parse(await body(request));
+            const iid = Math.max(0, ...issues.filter(item => item.project_id === project).map(item => item.iid)) + 1;
+            const item = { ...issue(project, iid, patch.title), description: patch.description, due_date: patch.due_date,
+              web_url: `${gitlabUrl}/${projects.find(value => value.id === project)!.path_with_namespace}/-/issues/${iid}` };
+            issues.push(item);
+            return reply(response, item, 201);
+          }
+          return reply(response, issues.filter(item => item.project_id === project && visible(item) &&
+            (!url.searchParams.has('state') || item.state === url.searchParams.get('state'))));
+        }
+        const match = route.match(/^issues\/(\d+)(?:\/(links|notes)(?:\/(\d+))?)?$/);
         if (match) {
           const item = issues.find(item => item.project_id === project && item.iid === Number(match[1]));
           if (!item || !visible(item)) return reply(response, {}, 404);
-          if (match[2]) return reply(response, []);
+          if (match[2] === 'notes') {
+            const notes = project === 10 && item.iid === 1 && !hideIssueNote ? [issueNote] : [];
+            if (!match[3]) return reply(response, notes);
+            const note = notes.find(value => value.id === Number(match[3]));
+            return note ? reply(response, note) : reply(response, {}, 404);
+          }
+          if (match[2] === 'links') {
+            if (request.method === 'POST') {
+              const patch = JSON.parse(await body(request));
+              const target = issues.find(value => value.project_id === patch.target_project_id && value.iid === patch.target_issue_iid);
+              if (profile !== 'owner' || !target || !visible(target)) return reply(response, {}, 403);
+              issueLinks.push({ id: nextLink++, a: item, b: target });
+              return reply(response, {}, 201);
+            }
+            if (request.method === 'DELETE') {
+              const index = issueLinks.findIndex(link => link.id === Number(match[3]) && (link.a === item || link.b === item));
+              if (index < 0) return reply(response, {}, 404);
+              issueLinks.splice(index, 1);
+              return reply(response, {});
+            }
+            return reply(response, issueLinks.flatMap(({ id, a, b }) => {
+              const target = a === item ? b : b === item ? a : undefined;
+              return target && visible(target) ? [{ ...target, link_type: 'relates_to', issue_link_id: id }] : [];
+            }));
+          }
           if (request.method === 'PUT') {
             if (profile !== 'owner') return reply(response, {}, 403);
             const patch = JSON.parse(await body(request));
             if (patch.assignee_ids) item.assignees = Object.values(profiles).filter(person => patch.assignee_ids.includes(person.id));
             if ('milestone_id' in patch) item.milestone = milestones.find(milestone => milestone.id === patch.milestone_id) ?? null;
-            item.updated_at = new Date(Math.max(Date.now(), Date.parse(item.updated_at) + 1)).toISOString();
+            if ('title' in patch) item.title = patch.title;
+            if ('description' in patch) item.description = patch.description;
+            if ('due_date' in patch) item.due_date = patch.due_date;
+            item.labels = updateLabels(item.labels, patch);
+            if (patch.state_event) item.state = patch.state_event === 'close' ? 'closed' : 'opened';
+            item.updated_at = after(item.updated_at);
           }
           return reply(response, item);
         }
@@ -145,7 +289,7 @@ async function upstream() {
   gitlabUrl = `http://127.0.0.1:${address.port}`;
   for (const item of issues) item.web_url = `${gitlabUrl}/${projects.find(project => project.id === item.project_id)!.path_with_namespace}/-/issues/${item.iid}`;
   return { gitlabUrl, stop: () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())),
-    hide: () => { hideProject = true; }, issues, refreshes: () => refreshes };
+    hide: () => { hideProject = true; }, setNoteVisible: (visible: boolean) => { hideIssueNote = !visible; }, issues, refreshes: () => refreshes };
 }
 
 const db = process.env.PRISM_TEST_DATABASE_URL;
@@ -227,11 +371,35 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const managementData = await ready(token);
     assert.equal(managementData.sync.indexed, true);
     assert.equal(managementData.counts.open, 3);
-    assert.equal(managementData.epics[0].total, 4);
-    assert.equal(managementData.epics[0].closed, 1);
     assert.equal(managementData.medianDays, 0);
     assert.equal((await ready(guest)).counts.open, 2);
     assert.equal((await run(scope + '/issues?state=opened', { token: guest })).json().items.some((item: { confidential: boolean }) => item.confidential), false);
+
+    const epicPath = scope + '/epics';
+    const epicInput = { projectId: 10, title: 'Platform modernization', description: 'Modernize shared services.', startDate: yesterday, dueDate: yesterday };
+    assert.equal((await run(epicPath, { method: 'POST', token, origin: config.appUrl, payload: { ...epicInput, dueDate: '2000-01-01' } })).statusCode, 400);
+    assert.equal((await run(epicPath, { token })).json().length, 0);
+    const created = await run(epicPath, { method: 'POST', token, origin: config.appUrl, payload: epicInput });
+    assert.equal(created.statusCode, 201, created.body);
+    const epic = created.json();
+    assert.equal(epic.total, 0);
+    assert.equal(epic.startDate, yesterday);
+    assert.equal(source.issues.find(issue => issue.iid === epic.iid && issue.project_id === 10)?.description,
+      epicDescription(epicInput.description, yesterday));
+    const epicDetail = epicPath + '/10/' + epic.iid;
+    const changeMember = (projectId: number, iid: number, session = token, method: 'PUT' | 'DELETE' = 'PUT') =>
+      run(epicDetail + '/members', { method, token: session, origin: config.appUrl, payload: { projectId, iid } });
+    assert.equal((await changeMember(10, epic.iid)).statusCode, 422);
+    assert.equal((await changeMember(11, 1, guest)).statusCode, 403);
+    for (const [project, iid] of [[10, 2], [10, 3], [11, 1], [11, 1]]) {
+      assert.equal((await changeMember(project, iid)).statusCode, 204);
+    }
+    const epicList = (await run(epicPath, { token })).json();
+    assert.equal(epicList[0].total, 3);
+    assert.equal(epicList[0].closed, 1);
+    assert.equal((await run(epicDetail, { token: guest })).json().issues.length, 2);
+    assert.equal((await changeMember(11, 1, token, 'DELETE')).statusCode, 204);
+    assert.equal((await run(epicDetail, { token })).json().issues.length, 2);
 
     const planning = scope + '/issues/10/1/plan';
     const plan = { method: 'PATCH' as const, origin: config.appUrl, payload: { assigneeId: 2, milestoneId: 31, expectedUpdatedAt: date } };

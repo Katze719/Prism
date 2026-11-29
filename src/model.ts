@@ -5,8 +5,13 @@ export type Milestone = {
   title: string;
   startDate: string | null;
   dueDate: string | null;
+  scope?: MilestoneScope;
+  state?: 'active' | 'closed';
+  url?: string;
 };
+export type MilestoneScope = { namespace: 'project' | 'group'; ownerId: number };
 export type IssueRef = { projectId: number; iid: number };
+export type EpicMetadata = { startDate: string | null };
 export type Issue = IssueRef & {
   id: number;
   project: string;
@@ -21,9 +26,11 @@ export type Issue = IssueRef & {
   updatedAt: string;
   closedAt: string | null;
   confidential: boolean;
+  epic?: EpicMetadata;
 };
 export type MergeRequest = {
   id: number;
+  projectId?: number;
   iid: number;
   project: string;
   title: string;
@@ -41,6 +48,8 @@ export type Todo = {
   action: string;
   state: 'pending' | 'done';
   createdAt: string;
+  ref?: WorkRef;
+  noteId?: number;
 };
 export type TimelineItem = {
   id: string;
@@ -49,12 +58,13 @@ export type TimelineItem = {
   date: string;
   kind: 'issue' | 'milestone' | 'mention' | 'merge';
   url: string;
+  target?: WorkRef | MilestoneRef;
+  noteId?: number;
 };
 export type Group = {
   id: number;
   name: string;
   path: string;
-  epicPrefix: string;
   owner: boolean;
   indexed: boolean;
 };
@@ -73,19 +83,21 @@ export type PersonalOverview = {
   timeline: TimelineItem[];
   counts: { issues: number; mentions: number; reviews: number; overdue: number };
 };
-export type Epic = {
-  label: string;
+export type Epic = IssueRef & EpicMetadata & {
   title: string;
+  project: string;
+  url: string;
+  state: Issue['state'];
   total: number;
   closed: number;
-  startDate: string | null;
   dueDate: string | null;
 };
+export type EpicInput = EpicMetadata & { projectId: number; title: string; description: string; dueDate: string | null };
+export type EpicDetail = { epic: Epic; issues: Issue[]; editable: boolean };
 export type Workload = { person: Person | null; open: number; overdue: number };
 export type ActivityWeek = { week: string; opened: number; closed: number };
 export type ManagementOverview = {
   projects: Project[];
-  epics: Epic[];
   workload: Workload[];
   activity: ActivityWeek[];
   medianDays: number | null;
@@ -101,7 +113,41 @@ export type Dependency = {
 export type IssueDetail = { issue: Issue; editable: boolean; assignees: Person[]; milestones: Milestone[] };
 export type Filters = { project?: number; assignee?: number; milestone?: number; label?: string; q?: string };
 
+export type SearchParent = 'issue' | 'merge_request';
+export type WorkRef = IssueRef & { kind: SearchParent };
+export type MilestoneRef = MilestoneScope & { kind: 'milestone'; id: number };
+export type DetailRef = WorkRef | MilestoneRef;
+export type WorkState = 'opened' | 'closed' | 'merged' | 'locked';
+export type WorkDetail = WorkRef & {
+  title: string; description: string; project: string; projectPath: string; url: string; state: WorkState;
+  author: Person | null; createdAt: string; updatedAt: string; labels: string[]; assignees: Person[];
+  reviewers: Person[]; milestone: Milestone | null; dueDate: string | null; epic?: EpicMetadata;
+  branches?: { source: string; target: string; draft: boolean };
+  editable: boolean; canComment: boolean; canPlan: boolean;
+};
+export type WorkEdit = {
+  expectedUpdatedAt: string; title?: string; description?: string; state?: 'opened' | 'closed';
+  dueDate?: string | null; startDate?: string | null; draft?: boolean;
+  labels?: string[]; assigneeIds?: number[]; reviewerIds?: number[]; milestoneId?: number | null;
+};
+export type WorkOptions = { labels: { name: string; color: string }[]; people: Person[]; milestones: Milestone[] };
+export const canEditMetadata = (work: WorkDetail) => work.editable && (work.kind === 'merge_request' || work.canPlan);
+export type DiscussionNote = {
+  id: number; body: string; author: Person | null; createdAt: string; updatedAt: string; system: boolean;
+  internal: boolean; resolved: boolean; resolvable: boolean; position?: { path: string; line: number | null };
+};
+export type Discussion = { id: string; notes: DiscussionNote[] };
+export type MilestoneDetail = { milestone: Milestone; description: string; updatedAt: string; editable: boolean };
+export type MilestoneItems = { issues: Issue[]; merges: MergeRequest[] };
+export type MilestoneEdit = { title: string; description: string; startDate: string | null; dueDate: string | null;
+  state: 'active' | 'closed'; expectedUpdatedAt: string };
+export type SearchKind = SearchParent | 'comment' | 'epic';
+export type SearchHit = IssueRef & { kind: SearchKind; parent: SearchParent; noteId: number | null; title: string; project: string; url: string; snippet: string };
+export type SearchPage = Page<SearchHit> & { indexedProjects: number; totalProjects: number; state: 'ready' | 'indexing' | 'partial' };
+
 export const issueKey = ({ projectId, iid }: IssueRef) => `${projectId}:${iid}`;
+export const milestoneRef = (milestone: Milestone | null | undefined): MilestoneRef | undefined =>
+  milestone?.scope && { ...milestone.scope, kind: 'milestone', id: milestone.id };
 export const isMention = (todo: Todo) => ['mentioned', 'directly_addressed'].includes(todo.action);
 export const today = () => new Date().toISOString().slice(0, 10);
 export const isOverdue = (issue: Issue, date = today()) =>
@@ -113,14 +159,14 @@ export function timeline(issues: Issue[], merges: MergeRequest[], todos: Todo[])
   for (const issue of issues) {
     if (issue.dueDate) upcoming.push({
       id: `issue:${issue.id}`, title: issue.title, detail: `${issue.project} · #${issue.iid}`,
-      date: issue.dueDate, kind: 'issue', url: issue.url,
+      date: issue.dueDate, kind: 'issue', url: issue.url, target: { kind: 'issue', projectId: issue.projectId, iid: issue.iid },
     });
     const milestone = issue.milestone;
     if (milestone?.dueDate && !milestoneIds.has(milestone.id)) {
       milestoneIds.add(milestone.id);
       upcoming.push({
         id: `milestone:${milestone.id}`, title: milestone.title, detail: 'Milestone ends',
-        date: milestone.dueDate, kind: 'milestone', url: '',
+        date: milestone.dueDate, kind: 'milestone', url: milestone.url ?? '', target: milestoneRef(milestone),
       });
     }
   }
@@ -128,10 +174,11 @@ export function timeline(issues: Issue[], merges: MergeRequest[], todos: Todo[])
     ...merges.map(mr => ({
       id: `mr:${mr.id}`, title: mr.title, detail: `${mr.project} · !${mr.iid}`,
       date: mr.updatedAt, kind: 'merge' as const, url: mr.url,
+      target: mr.projectId ? { kind: 'merge_request' as const, projectId: mr.projectId, iid: mr.iid } : undefined,
     })),
     ...todos.map(todo => ({
       id: `todo:${todo.id}`, title: todo.title, detail: `@${todo.author.username} · ${todo.project}`,
-      date: todo.createdAt, kind: 'mention' as const, url: todo.url,
+      date: todo.createdAt, kind: 'mention' as const, url: todo.url, target: todo.ref, noteId: todo.noteId,
     })),
   ];
   return [

@@ -85,7 +85,9 @@ export function ItemDialog({ item, close }: { item: Todo | MergeRequest; close: 
   </div></Modal>;
 }
 
-export function SearchDialog({ close, group, onIssue }: { close: () => void; group?: Group; onIssue: (issue: Issue) => void }) {
+export function SearchDialog({ close, group, onIssue, title = 'Search issues', excluded }: {
+  close: () => void; group?: Group; onIssue: (issue: Issue) => void; title?: string; excluded?: IssueRef[];
+}) {
   const [query, setQuery] = useState('');
   const [items, setItems] = useState<Issue[]>([]);
   const [error, setError] = useState('');
@@ -96,12 +98,12 @@ export function SearchDialog({ close, group, onIssue }: { close: () => void; gro
     setBusy(true);
     const timer = window.setTimeout(() => {
       const operation = group ? api.managementIssues(group.id, { q: query }, 1) : api.personalIssues(1, query);
-      operation.then(page => { if (active) { setItems(page.items.slice(0, 8)); setError(''); } })
+      operation.then(page => { if (active) { setItems(page.items.filter(issue => !excluded?.some(ref => issueKey(ref) === issueKey(issue))).slice(0, 8)); setError(''); } })
         .catch(value => { if (active) setError(errorMessage(value)); }).finally(() => { if (active) setBusy(false); });
     }, 200);
     return () => { active = false; clearTimeout(timer); };
   }, [query, group]);
-  return <Modal title="Search issues" close={close}><div className="modal-body">
+  return <Modal title={title} close={close}><div className="modal-body">
     <label className="search-input"><Search size={17} /><input autoFocus placeholder="Search by title or issue number" aria-label="Search by title or issue number" value={query} onChange={event => setQuery(event.target.value)} /></label>
     {error && <Notice error>{error}</Notice>}
     {busy && <p className="loading-inline"><LoaderCircle size={15} /> Searching…</p>}
@@ -126,7 +128,7 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
   const [check, setCheck] = useState('');
   const [kind, setKind] = useState<'Issue' | 'MergeRequest'>('Issue');
   const group = owned.find(item => item.id === selected);
-  const queryGroup = activeGroup ?? viewer.groups[0];
+  const queryGroup = activeGroup?.id ? activeGroup : viewer.groups.find(group => group.id > 0);
   const run = async (operation: () => Promise<unknown>, success: string) => {
     setBusy(true); setError(''); setMessage('');
     try { await operation(); await onChange(); setPat(''); setGroupToken(''); setTokenId(''); setMessage(success); }
@@ -149,7 +151,11 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
     {viewer.direct ? <section><h3><KeyRound size={17} /> Direct GitLab connection</h3>
       <p>{viewer.gitlabUrl}</p>
       <p>{viewer.direct.oauth ? 'GitLab OAuth · ' : ''}{viewer.direct.writable ? 'Read and write access' : 'Read-only access'}</p>
-      <p>{viewer.direct.persisted ? 'Your read-only token is stored in your system keychain.' : 'Your token is kept for this session. Unlock your system keychain to save it next time.'}</p>
+      <p>{viewer.direct.persisted ? 'Your credentials are stored in your system keychain.' : 'Your credentials are kept for this session. Unlock your system keychain to save them next time.'}</p>
+      <form onSubmit={event => { event.preventDefault(); if (viewer.gitlabUrl) void run(() => api.connectDirect(viewer.gitlabUrl!, pat), 'GitLab token updated.'); }}>
+        <label>Replace personal access token<input type="password" autoComplete="off" value={pat} onChange={event => setPat(event.target.value)} placeholder="Paste an api or read_api token" /></label>
+        <button className="button" disabled={!viewer.gitlabUrl || !pat.trim() || busy}>Update token</button>
+      </form>
     </section> : <section><h3><KeyRound size={17} /> Personal GLQL token</h3><p>Optional. Use a GitLab personal access token with <code>read_api</code> for your account.</p>
       <form onSubmit={event => { event.preventDefault(); void run(() => api.personalToken(pat), 'Personal token saved.'); }}>
         <label>Personal access token<input type="password" autoComplete="off" value={pat} onChange={event => setPat(event.target.value)} placeholder={viewer.personalToken ? 'Token configured' : 'Paste a read_api token'} /></label>
@@ -184,7 +190,7 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
   </div></Modal>;
 }
 
-export function DependencyPanel({ group, issue, onIssue }: { group: Group; issue: Issue; onIssue: (issue: Issue) => void }) {
+export function DependencyPanel({ group, issue, onIssue, onDevice }: { group: Group; issue: Issue; onIssue: (issue: Issue) => void; onDevice?: boolean }) {
   const [links, setLinks] = useState<Dependency[]>();
   const [editable, setEditable] = useState(false);
   const [search, setSearch] = useState('');
@@ -219,6 +225,7 @@ export function DependencyPanel({ group, issue, onIssue }: { group: Group; issue
   };
   return <div className="dependency-panel">
     <div className="dependency-title"><Link2 size={17} /><h3>{issue.title}</h3></div>
+    {onDevice && <p className="muted">Blockers added here are stored on this device.</p>}
     {error && <Notice error>{error}</Notice>}
     {!links && !error && <p className="loading-inline"><LoaderCircle size={15} /> Loading dependencies…</p>}
     {links?.length === 0 && <Empty icon={Link2} title="No dependencies for this issue" />}

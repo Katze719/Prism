@@ -1,13 +1,15 @@
-import { Activity, AtSign, Bell, CalendarDays, ChevronDown, ChevronRight, CircleDot, CircleHelp, Code2, GitPullRequest, Inbox, Layers3, LayoutGrid, Link2, ListTodo, LoaderCircle, Menu, RefreshCw, Search, Settings, TriangleAlert, Users } from 'lucide-react';
+import { Activity, AtSign, Bell, CalendarDays, ChevronDown, ChevronRight, CircleDot, CircleHelp, Code2, GitPullRequest, Inbox, Layers3, LayoutGrid, Link2, ListTodo, LoaderCircle, Menu, Plus, RefreshCw, Search, Settings, TriangleAlert, Users } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, desktop, isDemo } from './api.ts';
-import { Dropdown } from './dropdown.tsx';
 import type { DesktopMode } from './api.ts';
-import { DependencyPanel, IssueDialog, ItemDialog, SearchDialog, SettingsDialog } from './dialogs.tsx';
-import type { Filters, Group, Issue, ManagementOverview, MergeRequest, Person, Todo, Viewer } from './model.ts';
+import { DependencyPanel, IssueDialog, ItemDialog, SettingsDialog } from './dialogs.tsx';
+import type { Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, Person, Todo, Viewer } from './model.ts';
 import { issueKey } from './model.ts';
-import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
+import { Dropdown } from './dropdown.tsx';
+import { CreateEpicDialog, EpicMembers } from './roadmap.tsx';
+import { useResource } from './resource.ts';
+import { ActivityChart, Avatar, Brand, Card, dateLabel, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 
 const personalNav = [
   { id: 'overview', title: 'Overview', icon: LayoutGrid },
@@ -33,33 +35,10 @@ type Location = { space: Space; view: View };
 const navigation = (space: Space) => space === 'personal' ? personalNav : managementNav;
 const spaceTitle = (space: Space) => space === 'personal' ? 'Personal' : 'Management';
 
-function readLocation(personalOnly = false): Location {
+function readLocation(): Location {
   const [spaceHash, viewHash] = location.hash.slice(1).split('/');
-  const space: Space = !personalOnly && spaceHash === 'management' ? 'management' : 'personal';
+  const space: Space = spaceHash === 'management' ? 'management' : 'personal';
   return { space, view: navigation(space).find(item => item.id === viewHash)?.id ?? 'overview' };
-}
-
-function useResource<T>(key: string, load: () => Promise<T>, enabled = true) {
-  const [value, setValue] = useState<{ key: string; data?: T; error?: string; denied?: boolean }>({ key });
-  const [version, setVersion] = useState(0);
-  const loader = useRef(load);
-  loader.current = load;
-  useEffect(() => {
-    let active = true;
-    if (enabled) loader.current().then(data => {
-      if (active) setValue({ key, data });
-    }).catch(error => {
-      const denied = error instanceof ApiError && [401, 403, 404].includes(error.status);
-      if (active) setValue(previous => ({ key, data: previous.key === key && !denied ? previous.data : undefined, error: errorMessage(error), denied }));
-    });
-    return () => { active = false; };
-  }, [key, version, enabled]);
-  return {
-    data: value.key === key ? value.data : undefined,
-    error: value.key === key ? value.error : undefined,
-    denied: value.key === key && value.denied,
-    reload: () => setVersion(n => n + 1),
-  };
 }
 
 function Title({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) {
@@ -146,8 +125,8 @@ function DirectLogin({ onLogin, gitlabUrl, switchMode, connectionError }: {
 
 const fullDate = new Intl.DateTimeFormat('en', { weekday: 'long', month: 'long', day: 'numeric' });
 
-function Sidebar({ current, user, go, settings, mobile, close, connected, personalOnly }: {
-  current: Location; user: Person; go: (view: View, space?: Space) => void; settings: () => void; mobile: boolean; close: () => void; connected: boolean; personalOnly: boolean;
+function Sidebar({ current, user, go, settings, mobile, close, connected }: {
+  current: Location; user: Person; go: (view: View, space?: Space) => void; settings: () => void; mobile: boolean; close: () => void; connected: boolean;
 }) {
   const [spaceMenu, setSpaceMenu] = useState(false);
   const ModeIcon = current.space === 'personal' ? Code2 : LayoutGrid;
@@ -156,13 +135,11 @@ function Sidebar({ current, user, go, settings, mobile, close, connected, person
     <aside className={`sidebar ${mobile ? 'sidebar-open' : ''}`}>
       <button className="brand-button" type="button" onClick={() => go('overview')} aria-label="Prism overview"><Brand /></button>
       <div className="workspace-switch">
-        {personalOnly ? <div className="mode-button static-mode"><span className="workspace-icon"><Code2 size={18} /></span>
-          <span><strong>Personal Workspace</strong><small>Direct GitLab connection</small></span>
-        </div> : <button className="mode-button" type="button" onClick={() => setSpaceMenu(value => !value)} aria-expanded={spaceMenu}>
+        <button className="mode-button" type="button" onClick={() => setSpaceMenu(value => !value)} aria-expanded={spaceMenu}>
           <span className="workspace-icon"><ModeIcon size={18} /></span>
           <span><strong>{spaceTitle(current.space)} Workspace</strong><small>{current.space === 'personal' ? 'Developer view' : 'Team planning'}</small></span>
           <ChevronDown size={15} className="muted" />
-        </button>}
+        </button>
         {spaceMenu && <div className="workspace-menu">
           {(['personal', 'management'] as const).map(space => {
             const Icon = space === 'personal' ? Code2 : LayoutGrid;
@@ -184,14 +161,13 @@ function Sidebar({ current, user, go, settings, mobile, close, connected, person
   </>;
 }
 
-function Header({ current, user, go, search, settings, menu }: {
-  current: Location; user: Person; go: (view: View, space?: Space) => void; search: () => void; settings: () => void; menu: () => void;
+function Header({ current, user, go, settings, menu }: {
+  current: Location; user: Person; go: (view: View, space?: Space) => void; settings: () => void; menu: () => void;
 }) {
   return <header className="topbar">
     <button className="icon-button mobile-menu" type="button" aria-label="Open navigation" onClick={menu}><Menu size={20} /></button>
     <div className="breadcrumbs"><button type="button" onClick={() => go('overview')}>{spaceTitle(current.space)}</button><ChevronRight size={13} /><span>{navigation(current.space).find(item => item.id === current.view)?.title}</span></div>
     <div className="header-actions">
-      <button className="search-trigger" type="button" onClick={search} aria-label="Search issues"><Search size={16} /><span>Search issues...</span><kbd>{navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'} K</kbd></button>
       <button className="icon-button notification" type="button" onClick={() => go('inbox', 'personal')} aria-label="Activity inbox"><Bell size={18} /></button>
       <span className="header-divider" />
       <button className="account" type="button" onClick={settings} aria-label={user.name + ' settings'}><Avatar user={user} small /><span>{user.name}</span><ChevronDown size={14} /></button>
@@ -292,15 +268,17 @@ function Personal({ view, user, go, onIssue, onItem, revision }: {
 
 const managementDetails: Record<string, string> = {
   overview: 'Track what’s moving, what’s blocked, and what’s coming next.',
-  roadmap: 'Plan larger initiatives across projects using GitLab labels and milestones.',
+  roadmap: 'Plan initiatives and track related issues across projects.',
   workload: 'See open, overdue, and unassigned issues across the team.',
   analytics: 'Follow issue creation and closures over the last eight calendar weeks.',
   sprints: 'Assign issues and plan work with GitLab milestones.',
   dependencies: 'Explore issue relationships and manage blockers across projects.',
 };
 
-function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
+function Management({ view, group, groups, onGroup, go, onIssue, revision, selectedEpic, onEpic, direct }: {
   view: View; group: Group; groups: Group[]; onGroup: (id: number) => void; go: (view: View) => void; onIssue: ShowIssue; revision: number;
+  selectedEpic?: IssueRef; onEpic: (epic: Epic) => void;
+  direct?: Viewer['direct'];
 }) {
   const [filters, setFilters] = useState<Filters>({});
   const [pool, setPool] = useState<ManagementOverview>();
@@ -310,6 +288,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
   const [draft, setDraft] = useState('');
   const [refreshError, setRefreshError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const [creatingEpic, setCreatingEpic] = useState(false);
   const filter = (update: Filters) => {
     setFilters(current => ({ ...current, ...update }));
     setPage(1);
@@ -325,12 +304,14 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
 
   const key = `${group.id}:${JSON.stringify(filters)}:${revision}`;
   const data = useResource(key, () => api.management(group.id, filters));
-  const hasTable = view === 'sprints' || view === 'dependencies' || Boolean(filters.label) || filters.assignee !== undefined && view === 'workload';
+  const epics = useResource(`epics:${group.id}:${revision}`, () => api.epics(group.id), view === 'overview' || view === 'roadmap');
+  const epic = useResource(`epic:${selectedEpic && issueKey(selectedEpic)}:${revision}`, () => api.epic(group.id, selectedEpic!), view === 'roadmap' && Boolean(selectedEpic));
+  const hasTable = view === 'sprints' || view === 'dependencies' || filters.assignee !== undefined && view === 'workload';
   const issues = useResource(`list:${key}:${page}:${showClosed}:${view}`, () => api.managementIssues(group.id, { ...filters, state: hasTable && !showClosed && ['sprints', 'workload'].includes(view) ? 'opened' : undefined }, page), hasTable);
   const requestData = data.reload;
   const requestIssues = issues.reload;
   useEffect(() => {
-    const interval = setInterval(() => { requestData(); requestIssues(); }, 30_000);
+    const interval = setInterval(() => { requestData(); requestIssues(); epics.reload(); epic.reload(); }, 30_000);
     return () => clearInterval(interval);
   }, [group.id, key]);
   useEffect(() => { if (data.data && !filters.project && filters.assignee === undefined && filters.milestone === undefined && !filters.label && !filters.q) setPool(data.data); }, [data.data, filters]);
@@ -338,7 +319,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
 
   const refresh = async () => {
     setRefreshing(true); setRefreshError('');
-    try { await api.management(group.id, filters, true); data.reload(); issues.reload(); }
+    try { await api.management(group.id, filters, true); data.reload(); issues.reload(); epics.reload(); epic.reload(); }
     catch (value) { setRefreshError(errorMessage(value)); }
     finally { setRefreshing(false); }
   };
@@ -349,14 +330,16 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
   const definition = managementNav.find(item => item.id === view);
   const title = view === 'overview' ? 'Management overview' : definition?.title ?? 'Management';
   const issueAction = (item: Issue) => onIssue(item, group);
+  const refreshEpic = () => { epics.reload(); epic.reload(); };
 
   return <>
     <Title title={title} detail={managementDetails[view] ?? ''}>
       <Dropdown label="Management group" className="group-dropdown" icon={<Users size={16} aria-hidden="true" />} value={group.id}
         options={groups.map(item => ({ value: item.id, label: item.name }))} onChange={onGroup} />
+      {view === 'roadmap' && (!direct || direct.writable) && <button className="button primary" type="button" disabled={!projects.length} onClick={() => setCreatingEpic(true)}><Plus size={16} /> New epic</button>}
       <button className="icon-button border" type="button" aria-label="Refresh management data" onClick={() => void refresh()} disabled={refreshing}><RefreshCw className={refreshing ? 'spin' : ''} size={16} /></button>
     </Title>
-    <div className="filter-bar">
+    {view !== 'roadmap' && <div className="filter-bar">
       <Dropdown label="Filter by project" caption="Project" value={filters.project ?? ''}
         options={[{ value: '', label: 'All projects' }, ...projects.map(project => ({ value: project.id, label: project.path }))]}
         onChange={project => filter({ project: project || undefined })} />
@@ -367,7 +350,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
         options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(item => ({ value: item.id, label: item.title }))]}
         onChange={milestone => filter({ milestone: milestone === '' ? undefined : milestone })} />
       <span className="sync-time"><i className={`connection-dot ${overview?.sync.state === 'ready' ? '' : 'offline'}`} />{overview?.sync.updatedAt ? `Synced ${relative(overview.sync.updatedAt)}` : 'Waiting for sync'}</span>
-    </div>
+    </div>}
     <ErrorNotice error={data.error ?? refreshError} retry={() => void refresh()} />
     {overview?.sync.state === 'stale' && <Notice>Showing the last synchronized data. A refresh is in progress.</Notice>}
     {overview?.sync.state === 'loading' && <Notice>GitLab data is loading. This view updates automatically.</Notice>}
@@ -377,11 +360,12 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
         <Stat icon={CircleDot} tone="blue" label="Open issues" value={overview.counts.open} detail="Across selected projects" onClick={() => go('sprints')} />
         <Stat icon={TriangleAlert} tone="orange" label="Overdue" value={overview.counts.overdue} detail="Past their due date" onClick={() => go('workload')} />
         <Stat icon={Users} tone="purple" label="Unassigned" value={overview.counts.unassigned} detail="Open issues without an owner" onClick={() => go('workload')} />
-        <Stat icon={Layers3} tone="green" label="Epics" value={overview.epics.length} detail="Labeled initiatives" onClick={() => go('roadmap')} />
+        <Stat icon={Layers3} tone="green" label="Epics" value={epics.data?.length ?? 0} detail="Across the group" onClick={() => go('roadmap')} />
       </div>
       <div className="dashboard-grid">
         <Card title="Epics & Roadmaps" icon={Layers3} action={<TextLink onClick={() => go('roadmap')}>View roadmap</TextLink>}>
-          <EpicList epics={overview.epics.slice(0, 5)} onEpic={label => filter({ label })} />
+          <ErrorNotice error={epics.error} retry={epics.reload} />
+          {epics.data && <EpicList epics={epics.data.slice(0, 5)} onEpic={onEpic} />}
         </Card>
         <Card title="Team Workload" icon={Users} action={<TextLink onClick={() => go('workload')}>View team</TextLink>}>
           <WorkloadList workload={overview.workload.slice(0, 6)} onPerson={id => filter({ assignee: id })} />
@@ -391,35 +375,46 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
         <ActivityChart weeks={overview.activity} medianDays={overview.medianDays} />
       </Card>
     </>}
-    {overview && view === 'roadmap' && <Card title="Roadmap" icon={Layers3} action={filters.label && <button type="button" className="button small-button" onClick={() => filter({ label: undefined })}>Show all epics</button>}>
-      <EpicList epics={overview.epics} onEpic={label => filter({ label })} />
-    </Card>}
+    {view === 'roadmap' && <>
+      <Card title="Roadmap" icon={Layers3}>
+        <ErrorNotice error={epics.error} retry={epics.reload} />
+        {epics.data ? <EpicList epics={epics.data} onEpic={onEpic} selected={selectedEpic && issueKey(selectedEpic)} /> : !epics.error && <Pending />}
+      </Card>
+      {selectedEpic && <Card title={epic.data?.epic.title ?? 'Epic issues'} icon={ListTodo}>
+        <ErrorNotice error={epic.error} retry={epic.reload} />
+        {epic.data ? <EpicMembers key={issueKey(selectedEpic)} group={group} detail={epic.data} onIssue={issueAction} onChange={refreshEpic} /> : !epic.error && <Pending />}
+      </Card>}
+      {creatingEpic && <CreateEpicDialog group={group} projects={projects} close={() => setCreatingEpic(false)} onCreate={created => {
+        setCreatingEpic(false); onEpic(created); refreshEpic();
+      }} />}
+    </>}
     {overview && view === 'workload' && <Card title="Open issues by assignee" icon={Users}>
       <WorkloadList workload={overview.workload} onPerson={id => filter({ assignee: id })} />
     </Card>}
     {overview && view === 'analytics' && <Card title="Issue activity" icon={Activity}><ActivityChart weeks={overview.activity} medianDays={overview.medianDays} /></Card>}
     {hasTable && <div className={view === 'dependencies' ? 'dashboard-grid dependency-grid' : undefined}>
-      <Card title={view === 'sprints' ? 'Sprint issues' : view === 'dependencies' ? 'Find an issue' : filters.label ?? 'Matching issues'} icon={view === 'dependencies' ? Link2 : ListTodo}
+      <Card title={view === 'sprints' ? 'Sprint issues' : view === 'dependencies' ? 'Find an issue' : 'Matching issues'} icon={view === 'dependencies' ? Link2 : ListTodo}
         action={<div className="table-actions">{['sprints', 'workload'].includes(view) && <label className="checkbox"><input type="checkbox" checked={showClosed} onChange={event => { setShowClosed(event.target.checked); setPage(1); }} /> Include closed</label>}
           <label className="search-input inline"><Search size={16} /><input placeholder="Search issues" aria-label="Filter group issues" value={draft} onChange={event => setDraft(event.target.value)} /></label></div>}>
         <ErrorNotice error={issues.error} retry={issues.reload} />
         {issues.data ? <><IssueTable compact={view === 'dependencies'} issues={issues.data.items} onIssue={view === 'dependencies' ? setSelected : issueAction} />
           <Pager page={page} data={issues.data} onPage={setPage} /></> : !issues.error && <Pending />}
       </Card>
-      {view === 'dependencies' && <Card title="Relationships" icon={Link2}>{selected ? <DependencyPanel key={issueKey(selected)} group={group} issue={selected} onIssue={setSelected} /> :
+      {view === 'dependencies' && <Card title="Relationships" icon={Link2}>{selected ? <DependencyPanel key={issueKey(selected)} group={group} issue={selected} onIssue={setSelected} onDevice={Boolean(direct)} /> :
         <Empty icon={Link2} title="Choose an issue" detail="Select an issue to see what it blocks and what it depends on." />}</Card>}
     </div>}
   </>;
 }
 
 function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: () => void }) {
-  const personalOnly = mode === 'direct';
+  const direct = mode === 'direct';
   const [viewer, setViewer] = useState<Viewer>();
   const [error, setError] = useState('');
-  const [current, setCurrent] = useState(() => readLocation(personalOnly));
+  const [current, setCurrent] = useState(readLocation);
   const [groupId, setGroupId] = useState<number>();
+  const [epicSelection, setEpicSelection] = useState<{ group: number; ref: IssueRef }>();
   const [mobile, setMobile] = useState(false);
-  const [dialog, setDialog] = useState<'search' | 'settings'>();
+  const [dialog, setDialog] = useState<'settings'>();
   const [issue, setIssue] = useState<{ issue: Issue; group?: Group }>();
   const [item, setItem] = useState<Todo | MergeRequest>();
   const [revision, setRevision] = useState(0);
@@ -430,18 +425,11 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   };
   useEffect(() => { void reloadViewer(); }, []);
   useEffect(() => {
-    const handleHash = () => setCurrent(readLocation(personalOnly));
-    const handleExpiry = () => { setIssue(undefined); setItem(undefined); setDialog(undefined); void reloadViewer(); };
-    const handleKey = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        setDialog(value => value === 'search' ? undefined : 'search');
-      }
-    };
+    const handleHash = () => setCurrent(readLocation());
+    const handleExpiry = () => { setIssue(undefined); setItem(undefined); setDialog(undefined); setEpicSelection(undefined); void reloadViewer(); };
     window.addEventListener('hashchange', handleHash);
-    window.addEventListener('keydown', handleKey);
     window.addEventListener('prism-session-expired', handleExpiry);
-    return () => { window.removeEventListener('hashchange', handleHash); window.removeEventListener('keydown', handleKey); window.removeEventListener('prism-session-expired', handleExpiry); };
+    return () => { window.removeEventListener('hashchange', handleHash); window.removeEventListener('prism-session-expired', handleExpiry); };
   }, []);
   const go = (view: View, space = current.space) => {
     location.hash = `${space}/${view}`;
@@ -449,36 +437,43 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     window.scrollTo(0, 0);
   };
   const logout = async () => {
-    try { await api.logout(); setDialog(undefined); void reloadViewer(); }
+    try { await api.logout(); setDialog(undefined); setIssue(undefined); setItem(undefined); void reloadViewer(); }
     catch (value) { setError(errorMessage(value)); }
   };
   if (!viewer) return <main className="login-shell">{error || switchMode ? <div className="login-card"><Brand />
     {error ? <><Notice error>{error}</Notice><button className="button" type="button" onClick={() => void reloadViewer()}>Try again</button></> :
       <p className="loading-inline" role="status"><LoaderCircle size={16} /> Connecting…</p>}
-    {error && personalOnly && <button className="text-link" type="button" onClick={() => setViewer({ user: null, groups: [], personalToken: false, gitlabUrl: null })}>Use a different GitLab connection</button>}
-    {switchMode && <button className="text-link" type="button" onClick={switchMode}>{personalOnly ? 'Connect through Prism server' : 'Connect directly to GitLab'}</button>}
+    {error && direct && <button className="text-link" type="button" onClick={() => setViewer({ user: null, groups: [], personalToken: false, gitlabUrl: null })}>Use a different GitLab connection</button>}
+    {switchMode && <button className="text-link" type="button" onClick={switchMode}>{direct ? 'Connect through Prism server' : 'Connect directly to GitLab'}</button>}
   </div> : <Pending />}</main>;
-  if (!viewer.user) return personalOnly
+  if (!viewer.user) return direct
     ? <DirectLogin gitlabUrl={viewer.gitlabUrl} onLogin={reloadViewer} switchMode={switchMode} connectionError={error} />
     : <Login gitlabUrl={viewer.gitlabUrl} onLogin={() => void reloadViewer()} switchMode={switchMode} />;
   const group = viewer.groups.find(value => value.id === groupId) ?? viewer.groups[0];
-  const showIssue: ShowIssue = (value, scope) => setIssue({ issue: value, group: scope });
+  const recordGroup = direct && current.space === 'personal' ? viewer.groups.find(value => value.id === 0) ?? group : group;
+  const showIssue: ShowIssue = (value, scope) => setIssue({ issue: value, group: scope ?? recordGroup });
   const openSettings = () => { setMobile(false); setDialog('settings'); };
 
   return <div className="app-shell">
-    <Sidebar current={current} user={viewer.user} go={go} settings={openSettings} mobile={mobile} close={() => setMobile(false)} connected={!error} personalOnly={personalOnly} />
+    <Sidebar current={current} user={viewer.user} go={go} settings={openSettings} mobile={mobile} close={() => setMobile(false)} connected={!error} />
     <div className="workspace-shell">
-      <Header current={current} user={viewer.user} go={go} search={() => setDialog('search')} settings={openSettings} menu={() => setMobile(true)} />
+      <Header current={current} user={viewer.user} go={go} settings={openSettings} menu={() => setMobile(true)} />
       <main className="workspace-content" id="workspace">
         {error && <ErrorNotice error={error} retry={() => void reloadViewer()} />}
         {current.space === 'personal' ? <Personal key={current.view} view={current.view} user={viewer.user} go={go} onIssue={showIssue} onItem={setItem} revision={revision} /> :
-          group ? <Management key={`${group.id}:${current.view}`} view={current.view} group={group} groups={viewer.groups} onGroup={setGroupId} go={go} onIssue={showIssue} revision={revision} /> :
+          group ? <Management key={`${viewer.user.id}:${group.id}:${current.view}`} view={current.view} group={group} groups={viewer.groups} onGroup={setGroupId} go={go} onIssue={showIssue} revision={revision} direct={viewer.direct}
+            selectedEpic={epicSelection?.group === group.id ? epicSelection.ref : undefined} onEpic={epic => {
+              setEpicSelection({ group: group.id, ref: epic });
+              if (current.view !== 'roadmap') go('roadmap');
+            }} /> :
             <><Title title="Management Workspace" detail="Plan work across your GitLab groups." /><Card title="Groups" icon={Users}><Empty icon={Users} title="No configured groups are visible" detail="Ask your Prism administrator to configure a GitLab group your account can access." /></Card></>}
       </main>
     </div>
-    {dialog === 'search' && <SearchDialog group={current.space === 'management' ? group : undefined} close={() => setDialog(undefined)} onIssue={value => showIssue(value, current.space === 'management' ? group : undefined)} />}
-    {dialog === 'settings' && <SettingsDialog viewer={viewer} activeGroup={group} close={() => setDialog(undefined)} onChange={async () => { await reloadViewer(); setRevision(n => n + 1); }} onLogout={() => void logout()} switchMode={switchMode} />}
-    {issue && <IssueDialog key={issueKey(issue.issue)} issue={issue.issue} group={issue.group} close={() => setIssue(undefined)} onChange={() => setRevision(value => value + 1)} />}
+    {issue && <IssueDialog issue={issue.issue} group={issue.group} close={() => setIssue(undefined)} onChange={() => setRevision(value => value + 1)} />}
+    {dialog === 'settings' && <SettingsDialog viewer={viewer} activeGroup={group} close={() => setDialog(undefined)} onChange={async () => {
+      if (direct) { setIssue(undefined); setItem(undefined); setEpicSelection(undefined); }
+      await reloadViewer(); setRevision(n => n + 1);
+    }} onLogout={() => void logout()} switchMode={switchMode} />}
     {item && <ItemDialog item={item} close={() => setItem(undefined)} />}
   </div>;
 }
@@ -499,7 +494,7 @@ function DesktopApp() {
       const info = await api.desktopInfo();
       setHasServer(Boolean(info.server));
       const preferred = localStorage.getItem('prism-desktop-mode');
-      choose(info.server && (preferred === 'server' || !preferred && info.serverSession) ? 'server' : 'direct');
+      choose(info.server && preferred === 'server' ? 'server' : 'direct');
     } catch (value) { setError(errorMessage(value)); }
   };
   useEffect(() => { void load(); }, []);

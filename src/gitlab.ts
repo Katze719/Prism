@@ -1,4 +1,6 @@
-import type { Dependency, Group, Project, Issue, IssueRef, MergeRequest, Milestone, Page, Person, Todo } from './model.ts';
+import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueRef, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchParent, Todo, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
+import { canEditMetadata } from './model.ts';
+import { epicDescription, epicMarker, epicMetadata, visibleEpicDescription } from './epics.ts';
 
 export class HttpError extends Error {
   readonly status: number;
@@ -11,24 +13,39 @@ export class HttpError extends Error {
 
 type Query = Record<string, string | number | boolean | undefined>;
 export type RawPerson = Person & { state?: string; bot?: boolean };
-export type RawMilestone = { id: number; title: string; start_date: string | null; due_date: string | null; state: string };
+export type RawMilestone = { id: number; title: string; start_date: string | null; due_date: string | null; state: string;
+  group_id?: number | null; project_id?: number | null; web_url?: string; description?: string | null; updated_at?: string };
 export type RawIssue = {
   id: number; iid: number; project_id: number; title: string; web_url: string;
   state: 'opened' | 'closed'; labels: string[]; assignees?: RawPerson[]; assignee?: RawPerson | null;
   milestone: RawMilestone | null; due_date: string | null; created_at: string; updated_at: string; closed_at: string | null;
-  confidential: boolean; moved_to_id?: number | null; references?: { full: string };
+  confidential: boolean; moved_to_id?: number | null; references?: { full: string }; description?: string | null; author?: RawPerson;
 };
-type RawMerge = {
+export type RawMerge = {
   id: number; iid: number; title: string; web_url: string; draft?: boolean; work_in_progress?: boolean;
   updated_at: string; references?: { full: string }; author?: RawPerson; assignees?: RawPerson[]; reviewers?: RawPerson[];
+  project_id?: number; target_project_id?: number; created_at?: string; state?: WorkState; description?: string | null;
+  source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[];
 };
-type RawProject = { id: number; name: string; path_with_namespace: string; archived?: boolean; issues_enabled?: boolean; issues_access_level?: string; namespace?: { full_path: string } };
 type RawTodo = {
-  id: number; target: { title?: string; name?: string } | null; target_url: string; author: RawPerson;
-  project: { name: string } | null; group?: { name: string }; action_name: string; state: 'pending' | 'done'; created_at: string;
+  id: number; target: { title?: string; name?: string; iid?: number } | null; target_url: string; author: RawPerson;
+  project: { id?: number; name: string } | null; group?: { name: string }; action_name: string; state: 'pending' | 'done'; created_at: string;
 };
+type RawDiscussionNote = { id: number; body: string; author?: RawPerson; created_at: string; updated_at: string; system?: boolean;
+  internal?: boolean; confidential?: boolean; resolved?: boolean; resolvable?: boolean;
+  position?: { new_path?: string; old_path?: string; new_line?: number; old_line?: number } | null };
+type RawDiscussion = { id: string; notes: RawDiscussionNote[] };
 
+type RawProject = { id: number; name: string; path_with_namespace: string; archived?: boolean; issues_enabled?: boolean; issues_access_level?: string; namespace?: { full_path: string } };
+type RawLink = RawIssue & { link_type: string; issue_link_id: number };
+export type SearchItem = {
+  iid: number; title: string; description: string | null; web_url: string; updated_at: string;
+  user_notes_count: number; moved_to_id?: number | null;
+};
+export type SearchNote = { id: number; body: string; system: boolean; updated_at: string };
 const asProject = ({ id, name, path_with_namespace }: RawProject): Project => ({ id, name, path: path_with_namespace });
+const itemPath = (project: number, parent: SearchParent) =>
+  `projects/${project}/${parent === 'issue' ? 'issues' : 'merge_requests'}`;
 
 const gqlPermission = `query PrismIssuePermissions($path: ID!, $iid: String!) {
   project(fullPath: $path) { issue(iid: $iid) { userPermissions { readIssue updateIssue adminIssue } } }
@@ -53,7 +70,14 @@ export class GitLabError extends HttpError {
 }
 
 export const asPerson = ({ id, name, username }: RawPerson): Person => ({ id, name, username });
-export const asMilestone = (raw: RawMilestone): Milestone => ({ id: raw.id, title: raw.title, startDate: raw.start_date, dueDate: raw.due_date });
+export const asMilestone = (raw: RawMilestone): Milestone => ({
+  id: raw.id, title: raw.title, startDate: raw.start_date ?? null, dueDate: raw.due_date ?? null,
+  state: raw.state === 'closed' ? 'closed' : 'active',
+  scope: raw.group_id ? { namespace: 'group', ownerId: raw.group_id } :
+    raw.project_id ? { namespace: 'project', ownerId: raw.project_id } : undefined,
+});
+export const workPath = (ref: WorkRef) => `projects/${ref.projectId}/${ref.kind === 'issue' ? 'issues' : 'merge_requests'}/${ref.iid}`;
+export const milestonePath = (ref: MilestoneRef) => `${ref.namespace}s/${ref.ownerId}/milestones/${ref.id}`;
 
 function listHeaders(response: { headers: Headers }, length: number, size: number, keyset: boolean) {
   const next = response.headers.get('link')?.match(/<([^>]+)>;\s*rel="?next"?/)?.[1];
@@ -161,15 +185,22 @@ export abstract class GitLabReader {
     try { return at === -1 ? '' : decodeURIComponent(path.slice(0, at)); } catch { return ''; }
   }
 
+  private workProjectPath(url: string, kind: SearchParent) {
+    if (kind === 'merge_request') return this.projectFromUrl(url, '/-/merge_requests/');
+    return this.projectFromUrl(url, '/-/work_items/') || this.projectFromUrl(url, '/-/issues/');
+  }
+
   normalizeIssue(raw: RawIssue, projectName?: string): Issue {
     const project = projectName || raw.references?.full?.split('#')[0]?.split('/').at(-1) ||
-      this.projectFromUrl(raw.web_url, '/-/issues/').split('/').at(-1) || String(raw.project_id);
+      this.workProjectPath(raw.web_url, 'issue').split('/').at(-1) || String(raw.project_id);
+    const epic = raw.moved_to_id ? undefined : epicMetadata(raw.description);
     return {
       id: raw.id, iid: raw.iid, projectId: raw.project_id, project, title: raw.title, url: this.link(raw.web_url),
       state: raw.state, labels: raw.labels ?? [], assignees: (raw.assignees ?? (raw.assignee ? [raw.assignee] : [])).map(asPerson),
-      milestone: raw.milestone ? asMilestone(raw.milestone) : null, dueDate: raw.due_date ?? null,
+      milestone: raw.milestone ? this.normalizeMilestone(raw.milestone) : null, dueDate: raw.due_date ?? null,
       createdAt: raw.created_at, updatedAt: raw.updated_at, closedAt: raw.closed_at ?? null,
       confidential: Boolean(raw.confidential),
+      ...(epic ? { epic } : {}),
     };
   }
 
@@ -177,6 +208,40 @@ export abstract class GitLabReader {
 
   async issue(ref: IssueRef) {
     return this.normalizeIssue(await this.rest<RawIssue>(`projects/${ref.projectId}/issues/${ref.iid}`));
+  }
+
+  normalizeMilestone(raw: RawMilestone): Milestone {
+    return { ...asMilestone(raw), url: this.link(raw.web_url ?? '') };
+  }
+
+  normalizeMerge(raw: RawMerge, roles: string[] = []): MergeRequest {
+    return {
+      id: raw.id, iid: raw.iid, projectId: raw.target_project_id ?? raw.project_id, title: raw.title,
+      draft: raw.draft ?? Boolean(raw.work_in_progress), roles, updatedAt: raw.updated_at, url: this.link(raw.web_url),
+      project: this.projectFromUrl(raw.web_url, '/-/merge_requests/').split('/').at(-1) ||
+        raw.references?.full?.split('!')[0]?.split('/').at(-1) || String(raw.target_project_id ?? raw.project_id ?? ''),
+    };
+  }
+
+  normalizeWork(ref: WorkRef, raw: RawIssue | RawMerge): WorkDetail {
+    const issue = ref.kind === 'issue' ? this.normalizeIssue(raw as RawIssue) : undefined;
+    const merge = ref.kind === 'merge_request' ? raw as RawMerge : undefined;
+    const projectPath = this.workProjectPath(raw.web_url, ref.kind) ||
+      raw.references?.full?.split(ref.kind === 'issue' ? '#' : '!')[0] || '';
+    return {
+      ...ref, title: raw.title, description: issue?.epic ? visibleEpicDescription(raw.description ?? '') : raw.description ?? '',
+      state: raw.state ?? 'opened', project: projectPath.split('/').at(-1) || String(ref.projectId), projectPath,
+      url: this.link(raw.web_url), author: raw.author ? asPerson(raw.author) : null,
+      createdAt: raw.created_at ?? raw.updated_at, updatedAt: raw.updated_at, labels: raw.labels ?? [],
+      assignees: issue?.assignees ?? (merge?.assignees ?? []).map(asPerson), reviewers: (merge?.reviewers ?? []).map(asPerson),
+      milestone: raw.milestone ? this.normalizeMilestone(raw.milestone) : null, dueDate: issue?.dueDate ?? null, epic: issue?.epic,
+      ...(merge ? { branches: { source: merge.source_branch ?? '', target: merge.target_branch ?? '', draft: Boolean(merge.draft ?? merge.work_in_progress) } } : {}),
+      editable: false, canComment: false, canPlan: false,
+    };
+  }
+
+  async workDetail(ref: WorkRef) {
+    return this.normalizeWork(ref, await this.rest<RawIssue | RawMerge>(workPath(ref)));
   }
 
   async personalIssues(options: { all: true }): Promise<Issue[]>;
@@ -195,9 +260,13 @@ export abstract class GitLabReader {
     return result.flatMap(raw => {
       const title = raw.target?.title ?? raw.target?.name;
       const url = this.link(raw.target_url);
+      const kind = url.includes('/-/merge_requests/') ? 'merge_request' : url.includes('/-/issues/') || url.includes('/-/work_items/') ? 'issue' : undefined;
+      const noteId = url.match(/#note_(\d+)$/)?.[1];
       return title && url ? [{
         id: raw.id, title, url, project: raw.project?.name ?? raw.group?.name ?? 'GitLab',
         author: asPerson(raw.author), action: raw.action_name, state: raw.state, createdAt: raw.created_at,
+        ref: kind && raw.project?.id && raw.target?.iid ? { kind, projectId: raw.project.id, iid: raw.target.iid } : undefined,
+        noteId: noteId ? Number(noteId) : undefined,
       } satisfies Todo] : [];
     });
   }
@@ -210,11 +279,7 @@ export abstract class GitLabReader {
         for (const raw of batch) {
           const current = items.get(raw.id);
           if (current) { current.roles.push(role); continue; }
-          items.set(raw.id, {
-            id: raw.id, iid: raw.iid, title: raw.title, draft: raw.draft ?? Boolean(raw.work_in_progress),
-            project: raw.references?.full?.split('!')[0].split('/').at(-1) || this.projectFromUrl(raw.web_url, '/-/merge_requests/').split('/').at(-1) || 'GitLab',
-            updatedAt: raw.updated_at, url: this.link(raw.web_url), roles: [role],
-          });
+          items.set(raw.id, this.normalizeMerge(raw, [role]));
         }
       }
     }));
@@ -243,6 +308,10 @@ export abstract class GitLabReader {
       project.path_with_namespace.startsWith(group.path + '/')).map(asProject);
   }
 
+  async searchProjects() {
+    return (await this.all<RawProject>('projects', { membership: true, order_by: 'id', sort: 'asc' }, true)).map(asProject);
+  }
+
   async fullAccessProjects(projects: Project[]): Promise<number[]> {
     const ids = new Set(projects.map(project => project.id));
     if (!ids.size) return [];
@@ -262,6 +331,27 @@ export abstract class GitLabReader {
     return result.data.data?.project?.issue?.userPermissions;
   }
 
+  async workPermissions(work: WorkDetail) {
+    if (!work.projectPath) return { editable: false, canComment: false, canPlan: false };
+    const field = work.kind === 'issue' ? 'issue' : 'mergeRequest';
+    const edit = work.kind === 'issue' ? 'updateIssue' : 'updateMergeRequest';
+    const result = await this.http<{ data?: { project?: { item?: { userPermissions?: Record<string, boolean> } } }; errors?: object[] }>(
+      new URL('api/graphql', this.base), 'POST', {
+        query: `query PrismWorkPermissions($path: ID!, $iid: String!) {
+          project(fullPath: $path) { item: ${field}(iid: $iid) { userPermissions { ${edit} createNote ${work.kind === 'issue' ? 'adminIssue' : ''} } } }
+        }`,
+        variables: { path: work.projectPath, iid: String(work.iid) },
+      });
+    if (result.data.errors?.length) throw new HttpError(502, 'GitLab could not check item permissions.');
+    const permissions = result.data.data?.project?.item?.userPermissions;
+    return { editable: Boolean(permissions?.[edit]), canComment: Boolean(permissions?.createNote), canPlan: Boolean(permissions?.adminIssue) };
+  }
+
+  async groupMilestones(group: number) {
+    const rows = await this.all<RawMilestone>(`groups/${group}/milestones`);
+    return rows.map(raw => this.normalizeMilestone({ group_id: group, ...raw }));
+  }
+
   async *projectIssues(project: Project, options: { after?: string; before?: string; state?: 'opened' | 'closed' } = {}) {
     for await (const batch of this.batches<RawIssue>(`projects/${project.id}/issues`, {
       scope: 'all', issue_type: 'issue', order_by: 'created_at', sort: 'asc',
@@ -269,7 +359,7 @@ export abstract class GitLabReader {
     }, true)) yield batch.map(raw => ({ issue: this.normalizeIssue(raw, project.name), moved: Boolean(raw.moved_to_id) }));
   }
 
-  async *groupIssues(group: number, projects: Project[], after: string, before: string) {
+  async *groupIssues(group: number, projects: Project[], after: string | undefined, before: string) {
     const byId = new Map(projects.map(project => [project.id, project]));
     for await (const batch of this.batches<RawIssue>(`groups/${group}/issues`, { scope: 'all', issue_type: 'issue', order_by: 'updated_at', sort: 'asc', updated_after: after, updated_before: before })) {
       yield batch.filter(raw => byId.has(raw.project_id)).map(raw => ({ issue: this.normalizeIssue(raw, byId.get(raw.project_id)?.name), moved: Boolean(raw.moved_to_id) }));
@@ -281,7 +371,8 @@ export abstract class GitLabReader {
   }
 
   async milestones(project: number) {
-    return (await this.all<RawMilestone>(`projects/${project}/milestones`, { include_ancestors: true })).map(asMilestone);
+    return (await this.all<RawMilestone>(`projects/${project}/milestones`, { include_ancestors: true }))
+      .map(raw => this.normalizeMilestone(raw.group_id ? raw : { ...raw, project_id: raw.project_id ?? project }));
   }
 
   async updateIssue(ref: IssueRef, fields: { assignee_ids?: number[]; milestone_id?: number }) {
@@ -289,8 +380,47 @@ export abstract class GitLabReader {
     return this.normalizeIssue(result);
   }
 
+  async createEpic(input: EpicInput) {
+    const result = await this.rest<RawIssue>(`projects/${input.projectId}/issues`, {}, 'POST', {
+      title: input.title, description: epicDescription(input.description, input.startDate),
+      ...(input.dueDate && { due_date: input.dueDate }),
+    });
+    return this.normalizeIssue(result);
+  }
+
+  async groupEpics(group: number, projects: Project[]) {
+    const byId = new Map(projects.map(project => [project.id, project.name]));
+    if (!byId.size) return [];
+    const items = await this.all<RawIssue>(`groups/${group}/issues`, {
+      scope: 'all', issue_type: 'issue', search: epicMarker, in: 'description',
+    });
+    return items.filter(item => byId.has(item.project_id))
+      .map(item => this.normalizeIssue(item, byId.get(item.project_id))).filter(issue => issue.epic);
+  }
+
+  private linkedIssues(ref: IssueRef) {
+    return this.rest<RawLink[]>(`projects/${ref.projectId}/issues/${ref.iid}/links`);
+  }
+
+  async epicMembers(ref: IssueRef, projects: Project[]) {
+    const byId = new Map(projects.map(project => [project.id, project.name]));
+    return (await this.linkedIssues(ref)).filter(item => item.link_type === 'relates_to' && byId.has(item.project_id) && !item.moved_to_id)
+      .map(item => ({ linkId: item.issue_link_id, issue: this.normalizeIssue(item, byId.get(item.project_id)) }))
+      .filter(item => !item.issue.epic);
+  }
+
+  async addEpicMember(ref: IssueRef, target: IssueRef) {
+    await this.rest(`projects/${ref.projectId}/issues/${ref.iid}/links`, {}, 'POST', {
+      target_project_id: target.projectId, target_issue_iid: target.iid, link_type: 'relates_to',
+    });
+  }
+
+  async removeEpicMember(ref: IssueRef, linkId: number) {
+    await this.rest(`projects/${ref.projectId}/issues/${ref.iid}/links/${linkId}`, {}, 'DELETE');
+  }
+
   async links(ref: IssueRef): Promise<Dependency[]> {
-    const links = await this.all<RawIssue & { link_type: string }>(`projects/${ref.projectId}/issues/${ref.iid}/links`);
+    const links = await this.linkedIssues(ref);
     return links.map(link => ({
       issue: this.normalizeIssue(link), local: false,
       kind: link.link_type === 'blocks' ? 'blocks' : link.link_type === 'is_blocked_by' ? 'blocked_by' : 'related',
@@ -299,6 +429,7 @@ export abstract class GitLabReader {
 
   async glqlRefs(groupPath: string, type: 'Issue' | 'MergeRequest', firstPage = false) {
     const query = `fields: id,title\nlimit: ${firstPage ? 25 : 100}\nsort: updated desc\nquery: type = ${type} AND group = ${JSON.stringify(groupPath)} AND state = opened`;
+    const kind = type === 'Issue' ? 'issue' : 'merge_request';
     const items: { id: number; iid: number; path: string; title: string; url: string }[] = [];
     let total: number | null = null;
     let hasMore = false;
@@ -311,7 +442,7 @@ export abstract class GitLabReader {
       for (const node of result.data.nodes) {
         const id = Number(node.id.split('/').at(-1));
         const iid = Number(node.iid);
-        const path = this.workProjectPath(node.webUrl, type);
+        const path = this.workProjectPath(node.webUrl, kind);
         if (!id || !iid || !path || !node.title) throw new HttpError(502, 'GitLab GLQL returned an incomplete item.');
         items.push({ id, iid, path, title: node.title, url: this.link(node.webUrl) });
       }
@@ -333,21 +464,29 @@ export abstract class GitLabReader {
     const response = await this.page<RawIssue>(`groups/${group}/issues`, {
       scope: 'all', issue_type: 'issue', state: 'opened', order_by: 'updated_at', sort: 'desc', search: options.q,
     }, options.page ?? 1);
-    const items = response.items.filter(raw => byId.has(raw.project_id) && !raw.moved_to_id);
+    const items = response.items.filter(raw => byId.has(raw.project_id) && !raw.moved_to_id)
+      .map(raw => this.normalizeIssue(raw, byId.get(raw.project_id))).filter(issue => !issue.epic);
     return {
       ...response, total: items.length === response.items.length ? response.total : null,
-      items: items.map(raw => this.normalizeIssue(raw, byId.get(raw.project_id))),
+      items,
     };
-  }
-
-  private workProjectPath(url: string, type: 'Issue' | 'MergeRequest') {
-    if (type === 'MergeRequest') return this.projectFromUrl(url, '/-/merge_requests/');
-    return this.projectFromUrl(url, '/-/work_items/') || this.projectFromUrl(url, '/-/issues/');
   }
 
   async groupOpenRefs(group: number, type: 'Issue' | 'MergeRequest') {
     const path = `groups/${group}/${type === 'Issue' ? 'issues' : 'merge_requests'}`;
     const rows = await this.all<{ iid: number; web_url: string }>(path, { scope: 'all', state: 'opened', issue_type: type === 'Issue' ? 'issue' : undefined });
-    return rows.map(row => `${this.workProjectPath(row.web_url, type)}:${row.iid}`).sort();
+    const kind = type === 'Issue' ? 'issue' : 'merge_request';
+    return rows.map(row => `${this.workProjectPath(row.web_url, kind)}:${row.iid}`).sort();
   }
+
+  async matchedIssues(project: Project, iids: number[]) {
+    if (!iids.length) return [];
+    const query = new URLSearchParams({ scope: 'all', state: 'opened', per_page: '100' });
+    for (const iid of iids) query.append('iids[]', String(iid));
+    const url = this.url(`projects/${project.id}/issues`);
+    url.search = query.toString();
+    const { data } = await this.http<RawIssue[]>(url);
+    return data.filter(raw => !raw.moved_to_id).map(raw => this.normalizeIssue(raw, project.name));
+  }
+
 }

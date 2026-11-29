@@ -1,8 +1,8 @@
-import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, ListTodo, Tag } from 'lucide-react';
+import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, Tag, ListTodo } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { api } from './api.ts';
-import type { ActivityWeek, Epic, Issue, MergeRequest, Page, Person, TimelineItem, Todo, Workload } from './model.ts';
+import type { ActivityWeek, DetailRef, Epic, Issue, MergeRequest, Page, Person, TimelineItem, Todo, Workload } from './model.ts';
 import { isOverdue, issueKey, today } from './model.ts';
 
 const shortDate = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', timeZone: 'UTC' });
@@ -78,7 +78,7 @@ export function IssueTable({ issues, onIssue, compact = false }: { issues: Issue
         <span><button className="row-title" type="button" onClick={event => { event.stopPropagation(); onIssue(issue); }}>{issue.title}</button>
           <small>{issue.project} <span className="tiny-dot">·</span> #{issue.iid}</small></span>
       </span></td>
-      <td><Tags values={issue.labels.filter(label => !label.startsWith('epic:')).slice(0, compact ? 2 : 3)} /></td>
+      <td><Tags values={issue.labels.slice(0, compact ? 2 : 3)} /></td>
       <td><span className={`due ${isOverdue(issue) ? 'overdue' : ''}`}>{dateLabel(issue.dueDate)}</span></td>
       {!compact && <td>{issue.assignees[0] ? <span className="assignee"><Avatar small user={issue.assignees[0]} />{issue.assignees[0].name}</span> : <span className="muted">Unassigned</span>}</td>}
       <td><ChevronRight className="row-chevron" size={15} /></td>
@@ -114,14 +114,16 @@ export function MRList({ items, onMerge }: { items: MergeRequest[]; onMerge: (it
 }
 
 const timelineIcon = { issue: CircleDot, milestone: CalendarDays, mention: AtSign, merge: GitMerge };
-export function Timeline({ items }: { items: TimelineItem[] }) {
+export function Timeline({ items, onNavigate }: { items: TimelineItem[]; onNavigate?: (target: DetailRef, noteId?: number) => void }) {
   if (!items.length) return <Empty icon={CalendarDays} title="Your timeline is clear" />;
   return <ul className="feed timeline">{items.map(item => {
     const Icon = timelineIcon[item.kind];
     const className = `event-icon ${item.kind === 'issue' ? 'blue' : item.kind === 'mention' ? 'orange' : 'purple'}`;
     const content = <><span className={className}><Icon size={16} /></span><span className="feed-text"><strong>{item.title}</strong><small>{item.detail}</small></span>
-      <span className="feed-time">{dateLabel(item.date)}</span>{item.url && <ExternalLink size={14} className="muted" />}</>;
-    return <li key={item.id}>{item.url ? <button className="feed-row" onClick={() => void api.open(item.url)} type="button">{content}</button> : <div className="feed-row static">{content}</div>}</li>;
+      <span className="feed-time">{dateLabel(item.date)}</span>{item.target && onNavigate ? <ChevronRight size={14} className="muted" /> :
+        item.url && <ExternalLink size={14} className="muted" />}</>;
+    const open = item.target && onNavigate ? () => onNavigate(item.target!, item.noteId) : item.url ? () => void api.open(item.url) : undefined;
+    return <li key={item.id}>{open ? <button className="feed-row" onClick={open} type="button">{content}</button> : <div className="feed-row static">{content}</div>}</li>;
   })}</ul>;
 }
 
@@ -135,13 +137,14 @@ export function Pager({ page, data, onPage }: { page: number; data: Page<unknown
   </div>;
 }
 
-export function EpicList({ epics, onEpic }: { epics: Epic[]; onEpic: (label: string) => void }) {
-  if (!epics.length) return <Empty icon={Layers3} title="No labeled epics" detail="Add the group’s epic label to issues in GitLab." />;
+export function EpicList({ epics, onEpic, selected }: { epics: Epic[]; onEpic: (epic: Epic) => void; selected?: string }) {
+  if (!epics.length) return <Empty icon={Layers3} title="No epics yet" />;
   return <ul className="epics">{epics.map(epic => {
-    const percent = Math.round(100 * epic.closed / epic.total);
-    return <li key={epic.label}><button className="epic-row" type="button" onClick={() => onEpic(epic.label)}>
+    const key = issueKey(epic);
+    const percent = epic.total ? Math.round(100 * epic.closed / epic.total) : 0;
+    return <li key={key}><button className="epic-row" type="button" aria-current={selected === key || undefined} onClick={() => onEpic(epic)}>
       <span className="event-icon purple"><Layers3 size={17} /></span>
-      <span className="epic-main"><strong>{epic.title}</strong><small>{epic.dueDate ? `${epic.startDate ? dateLabel(epic.startDate) + ' – ' : 'Due '}${dateLabel(epic.dueDate)}` : 'Unscheduled'}</small>
+      <span className="epic-main"><strong>{epic.title}</strong><small>{epic.project} · #{epic.iid} · {epic.state === 'closed' ? 'Closed' : epic.dueDate ? `${epic.startDate ? dateLabel(epic.startDate) + ' – ' : 'Due '}${dateLabel(epic.dueDate)}` : epic.startDate ? `Starts ${dateLabel(epic.startDate)}` : 'Unscheduled'}</small>
         <span className="progress" role="progressbar" aria-label={epic.title + ' progress'} aria-valuenow={percent}><span style={{ width: percent + '%' }} /></span>
       </span><span className="epic-count"><b>{percent}%</b><small>{num(epic.closed)} / {num(epic.total)} closed</small></span>
       <ChevronRight size={15} className="row-chevron" />
@@ -179,6 +182,9 @@ export function ActivityChart({ weeks, medianDays }: { weeks: ActivityWeek[]; me
 }
 
 export const issueTerm = (issue: Issue) => `${issue.project} · #${issue.iid}`;
+
+export const dependencyIcon = { related: Link2, blocks: ArrowRight, blocked_by: ArrowDown };
+
 export function IssueMeta({ issue }: { issue: Issue }) {
   return <div className="issue-meta">
     <span><Tag size={15} /><Tags values={issue.labels} /></span>
@@ -186,5 +192,3 @@ export function IssueMeta({ issue }: { issue: Issue }) {
     <span><Layers3 size={15} />{issue.milestone?.title ?? 'No milestone'}</span>
   </div>;
 }
-
-export const dependencyIcon = { related: Link2, blocks: ArrowRight, blocked_by: ArrowDown };

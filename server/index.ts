@@ -5,7 +5,7 @@ import fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Issue, MergeRequest, Person, Todo, Viewer } from '../src/model.ts';
-import { isMention, pageOf, personalOverview } from '../src/model.ts';
+import { isMention, issueKey, pageOf, personalOverview } from '../src/model.ts';
 import { configuration, HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import { GitLab, GitLabError } from './gitlab.ts';
@@ -23,6 +23,11 @@ const filters = z.object({
 const scopeParams = z.object({ group: id });
 const issueParams = z.object({ projectId: id, iid: id });
 const scopedRef = scopeParams.extend(issueParams.shape);
+const epicInput = z.object({
+  projectId: id, title: z.string().trim().min(1).max(255), description: z.string().max(50_000).default(''),
+  startDate: z.iso.date().nullable().default(null), dueDate: z.iso.date().nullable().default(null),
+}).refine(input => !input.startDate || !input.dueDate || input.startDate <= input.dueDate,
+  { message: 'The due date must be on or after the start date.', path: ['dueDate'] });
 const tokenBody = z.object({ token: z.string().trim().min(12).max(512) });
 const opaque = z.string().regex(/^[a-zA-Z0-9_-]{32,100}$/);
 const cookieName = 'prism_session';
@@ -311,6 +316,35 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     const { user, gitlab } = await authed(request);
     const { page, state, ...query } = filters.extend({ page: pagination, state: z.enum(['opened', 'closed']).optional() }).parse(request.query);
     return management.issues(group, user, gitlab, query, state, page);
+  });
+
+  app.get('/api/groups/:group/epics', async request => {
+    const { group } = scopeParams.parse(request.params);
+    const { user, gitlab } = await authed(request);
+    return management.epics(group, user, gitlab);
+  });
+
+  app.post('/api/groups/:group/epics', { bodyLimit: 350_000 }, async (request, reply) => {
+    const { group } = scopeParams.parse(request.params);
+    const { user, gitlab } = await authed(request);
+    attempt(`create-epic:${user.id}`, 30, 60_000);
+    return reply.code(201).send(await management.createEpic(group, epicInput.parse(request.body), user, gitlab));
+  });
+
+  app.get('/api/groups/:group/epics/:projectId/:iid', async request => {
+    const { group, ...ref } = scopedRef.parse(request.params);
+    const { user, gitlab } = await authed(request);
+    return management.epic(group, ref, user, gitlab);
+  });
+
+  app.route({
+    method: ['PUT', 'DELETE'], url: '/api/groups/:group/epics/:projectId/:iid/members',
+    handler: async (request, reply) => {
+      const { group, ...ref } = scopedRef.parse(request.params);
+      const { user, gitlab } = await authed(request);
+      await management.setEpicMember(group, ref, issueParams.parse(request.body), user, gitlab, request.method === 'DELETE');
+      return reply.code(204).send();
+    },
   });
 
   app.post('/api/groups/:group/refresh', async (request, reply) => {
