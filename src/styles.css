@@ -388,6 +388,32 @@ form label textarea { resize: vertical; }
 .login-card h1 { font-size: 26px; letter-spacing: -.02em; }
 .login-card p { color: var(--muted); }
 .login-card .login-instance { font: 12px/1.65 ui-monospace, monospace; color: var(--accent); }
+.sign-in-help-link { justify-self: start; }
+.sign-in-guide { width: 830px; max-height: 92dvh; }
+.sign-in-guide .modal-inner > header, .sign-in-screenshot-modal .modal-inner > header { position: sticky; top: 0; z-index: 1; background: var(--panel); }
+.sign-in-guide-content { gap: 15px; padding: 18px clamp(14px, 3vw, 28px) 24px; }
+.sign-in-methods { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.sign-in-methods .button { width: 100%; min-height: 37px; }
+.sign-in-methods .button[aria-pressed="true"] { background: var(--accent-bg); border-color: #7770b7; color: #ece7ff; }
+.sign-in-steps { display: grid; gap: 16px; margin: 0; padding-inline-start: 22px; }
+.sign-in-steps > li { padding-inline-start: 3px; min-width: 0; }
+.sign-in-steps > li::marker { color: var(--accent); font-weight: 650; }
+.sign-in-steps h3 { margin-block: 0 4px; font-size: 15px; }
+.sign-in-guide p { font-size: 14px; }
+.sign-in-guide strong { color: var(--text); }
+.sign-in-guide code { overflow-wrap: anywhere; color: #d2ccff; }
+.sign-in-screenshot { display: grid; gap: 7px; justify-items: start; margin: 10px 0 0; }
+.sign-in-screenshot img { display: block; max-width: 100%; height: auto; border: 1px solid #383b50; border-radius: 8px; }
+.sign-in-screenshot .text-link { font-size: 12px; }
+.sign-in-admin { padding: 10px 12px; border: 1px solid #383b50; border-radius: 8px; }
+.sign-in-admin summary { color: var(--text); cursor: pointer; font-weight: 600; }
+.sign-in-admin p { margin-top: 8px; }
+.sign-in-screenshot-modal { width: max-content; max-height: 92dvh; }
+.sign-in-image-scroll { overflow: auto; max-width: calc(100vw - 28px); max-height: calc(92dvh - 50px); }
+.sign-in-image-scroll img { display: block; }
+@media (max-width: 620px) {
+  .sign-in-methods { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .connection-form { display: grid; gap: 12px; width: 100%; }
 .settings-body section p { overflow-wrap: anywhere; }
 

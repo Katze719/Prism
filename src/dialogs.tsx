@@ -10,7 +10,7 @@ import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from
 export function Modal({ title, close, children, width = '' }: { title: string; close: () => void; children: ReactNode; width?: string }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog ref={ref} className={`modal ${width}`} aria-label={title} onCancel={event => { event.preventDefault(); close(); }}
+  return <dialog ref={ref} className={`modal ${width}`} aria-label={title} onCancel={event => { event.stopPropagation(); event.preventDefault(); close(); }}
     onClick={event => { if (event.target === event.currentTarget) close(); }}>
     <div className="modal-inner">
       <header><h2>{title}</h2><button className="icon-button" aria-label="Close dialog" onClick={close} type="button"><X size={19} /></button></header>
@@ -58,8 +58,8 @@ export function SearchDialog({ close, group, onIssue, title = 'Search issues', e
   </div></Modal>;
 }
 
-export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout, switchMode }: {
-  close: () => void; viewer: Viewer; activeGroup?: Group; onChange: () => Promise<void>; onLogout: () => void; switchMode?: () => void;
+export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout, switchMode, signInHelp }: {
+  close: () => void; viewer: Viewer; activeGroup?: Group; onChange: () => Promise<void>; onLogout: () => void; switchMode?: () => void; signInHelp: ReactNode;
 }) {
   const owned = viewer.groups.filter(group => group.owner);
   const [selected, setSelected] = useState(activeGroup?.owner ? activeGroup.id : owned[0]?.id ?? 0);
@@ -129,6 +129,7 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
     </section>}
     {error && <Notice error>{error}</Notice>}
     {message && <p className="success" role="status">{message}</p>}
+    {signInHelp}
     {!isDemo && <button className="button" type="button" onClick={onLogout}><LogOut size={16} /> {viewer.direct ? 'Disconnect GitLab' : 'Sign out'}</button>}
     {switchMode && <button className="text-link" type="button" onClick={switchMode}>{viewer.direct ? 'Connect through Prism server' : 'Connect directly to GitLab'}</button>}
   </div></Modal>;

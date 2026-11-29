@@ -11,6 +11,7 @@ import { Dropdown } from './dropdown.tsx';
 import { CreateEpicDialog, EpicMembers } from './roadmap.tsx';
 import { GlobalSearchDialog } from './search-dialog.tsx';
 import { useResource } from './resource.ts';
+import { SignInHelpLauncher } from './sign-in-help.tsx';
 import { ActivityChart, Avatar, Brand, Card, dateLabel, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 
 const personalNav = [
@@ -78,6 +79,7 @@ function Login({ onLogin, gitlabUrl, switchMode }: { onLogin: () => void; gitlab
     </button>
     {code && <Notice>Check that the code in your browser is <strong>{code}</strong>, then confirm the connection.</Notice>}
     {error && <Notice error>{error}</Notice>}
+    <SignInHelpLauncher initial={desktop ? 'pair' : 'web'} />
     {switchMode && <button className="text-link" type="button" onClick={switchMode}>Connect directly to GitLab</button>}
   </div></main>;
 }
@@ -121,6 +123,7 @@ function DirectLogin({ onLogin, gitlabUrl, switchMode, connectionError }: {
       {oauth && busy && <button type="button" className="button" onClick={() => void api.cancelDirectOauth().catch(value => setError(errorMessage(value)))}>Cancel browser sign-in</button>}
     </form>
     {(error || connectionError) && <Notice error>{error || connectionError}</Notice>}
+    <SignInHelpLauncher initial={oauth ? 'oauth' : 'token'} />
     {gitlabUrl && <button className="text-link" type="button" disabled={busy} onClick={() => void update(true)}>Remove saved GitLab connection</button>}
     {switchMode && <button className="text-link" type="button" disabled={busy} onClick={switchMode}>Connect through Prism server</button>}
   </div></main>;
@@ -474,6 +477,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
       <p className="loading-inline" role="status"><LoaderCircle size={16} /> Connecting…</p>}
     {error && direct && <button className="text-link" type="button" onClick={() => setViewer({ user: null, groups: [], personalToken: false, gitlabUrl: null })}>Use a different GitLab connection</button>}
     {switchMode && <button className="text-link" type="button" onClick={switchMode}>{direct ? 'Connect through Prism server' : 'Connect directly to GitLab'}</button>}
+    {error && <SignInHelpLauncher initial={direct ? 'token' : desktop ? 'pair' : 'web'} />}
   </div> : <Pending />}</main>;
   if (!viewer.user) return direct
     ? <DirectLogin gitlabUrl={viewer.gitlabUrl} onLogin={reloadViewer} switchMode={switchMode} connectionError={error} />
@@ -519,7 +523,8 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
       <WorkDialog key={JSON.stringify([record.target, record.noteId])} target={record.target} noteId={record.noteId} group={record.group}
         viewerId={viewer.user.id} {...detailNavigation} />)}
     {dialog === 'search' && <GlobalSearchDialog close={() => setDialog(undefined)} onSelect={hit => openRecord({ kind: hit.parent, projectId: hit.projectId, iid: hit.iid }, hit.noteId ?? undefined)} />}
-    {dialog === 'settings' && <SettingsDialog viewer={viewer} activeGroup={group} close={() => setDialog(undefined)} onChange={async () => {
+    {dialog === 'settings' && <SettingsDialog viewer={viewer} activeGroup={group} close={() => setDialog(undefined)}
+      signInHelp={<SignInHelpLauncher initial={direct ? viewer.direct?.oauth ? 'oauth' : 'token' : desktop ? 'pair' : 'web'} />} onChange={async () => {
       if (direct) { setHistory([]); setItem(undefined); setEpicSelection(undefined); }
       await reloadViewer(); setRevision(n => n + 1);
     }} onLogout={() => void logout()} switchMode={switchMode} />}
@@ -549,6 +554,7 @@ function DesktopApp() {
   useEffect(() => { void load(); }, []);
   if (!mode) return <main className="login-shell">{error ? <div className="login-card"><Brand /><Notice error>{error}</Notice>
     <button className="button" type="button" onClick={() => void load()}>Try again</button>
+    <SignInHelpLauncher initial="token" />
   </div> : <Pending />}</main>;
   return <WorkspaceApp key={mode} mode={mode} switchMode={hasServer ? () => choose(mode === 'direct' ? 'server' : 'direct') : undefined} />;
 }
