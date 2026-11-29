@@ -1,10 +1,11 @@
-import { AtSign, ChevronRight, CircleDot, ExternalLink, GitPullRequest, KeyRound, Link2, LoaderCircle, LogOut, Plus, Search, Settings, Timer, Trash2, X } from 'lucide-react';
+import { AtSign, ChevronRight, CircleDot, ExternalLink, GitPullRequest, KeyRound, Link2, LoaderCircle, LogOut, Monitor, Moon, Palette, Plus, Search, Settings, Sun, Timer, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, isDemo, sameIssue } from './api.ts';
 import { Dropdown } from './dropdown.tsx';
 import type { Dependency, Group, Issue, IssueRef, MergeRequest, Todo, Viewer } from './model.ts';
 import { issueKey } from './model.ts';
+import { setThemePreference, useThemeSettings } from './theme.ts';
 import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
 
 export function Modal({ title, close, children, width = '' }: { title: string; close: () => void; children: ReactNode; width?: string }) {
@@ -61,6 +62,7 @@ export function SearchDialog({ close, group, onIssue, title = 'Search issues', e
 export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout, switchMode, signInHelp }: {
   close: () => void; viewer: Viewer; activeGroup?: Group; onChange: () => Promise<void>; onLogout: () => void; switchMode?: () => void; signInHelp: ReactNode;
 }) {
+  const theme = useThemeSettings();
   const owned = viewer.groups.filter(group => group.owner);
   const [selected, setSelected] = useState(activeGroup?.owner ? activeGroup.id : owned[0]?.id ?? 0);
   const [pat, setPat] = useState('');
@@ -92,6 +94,14 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
     finally { setBusy(false); }
   };
   return <Modal title="Workspace settings" close={close}><div className="modal-body settings-body">
+    <section>
+      <h3><Palette size={17} aria-hidden="true" /> Appearance</h3>
+      <div className="segments theme-options" role="group" aria-label="Theme">
+        <button type="button" aria-pressed={theme === 'system'} onClick={() => setThemePreference('system')}><Monitor size={15} aria-hidden="true" /> System</button>
+        <button type="button" aria-pressed={theme === 'light'} onClick={() => setThemePreference('light')}><Sun size={15} aria-hidden="true" /> Light</button>
+        <button type="button" aria-pressed={theme === 'dark'} onClick={() => setThemePreference('dark')}><Moon size={15} aria-hidden="true" /> Dark</button>
+      </div>
+    </section>
     {viewer.direct ? <section><h3><KeyRound size={17} /> Direct GitLab connection</h3>
       <p>{viewer.gitlabUrl}</p>
       <p>{viewer.direct.oauth ? 'GitLab OAuth · ' : ''}{viewer.direct.writable ? 'Read and write access' : 'Read-only access'}</p>

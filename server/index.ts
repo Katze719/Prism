@@ -65,10 +65,14 @@ function compare(a: string, b: string) {
 
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
 const pairHtml = (content: string) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Prism Desktop</title><style>body{margin:0;background:#101117;color:#e9eaf2;font:16px/1.5 system-ui;display:grid;place-items:center;min-height:100vh}
+  <meta name="color-scheme" content="light dark"><title>Prism Desktop</title><style>:root{color-scheme:dark}
+  body{margin:0;background:#101117;color:#e9eaf2;font:16px/1.5 system-ui;display:grid;place-items:center;min-height:100vh}
   main{max-width:29rem;margin:1rem;padding:1.5rem;border:1px solid #383b50;border-radius:.75rem;background:#191b26}h1{font-size:1.6rem}
   code{display:block;font-size:1.8rem;letter-spacing:.1em;color:#b8b1ff}button,a{font:inherit;display:inline-block;background:#a8a2ff;color:#191730;
-  text-decoration:none;padding:.45rem .7rem;border:0;border-radius:.4rem;cursor:pointer}</style><main>${content}</main></html>`;
+  text-decoration:none;padding:.45rem .7rem;border:0;border-radius:.4rem;cursor:pointer}
+  @media(prefers-color-scheme:light){:root{color-scheme:light}body{background:#f5f6fb;color:#22243a}
+  main{background:#fff;border-color:#c4c8d9}code{color:#5545bd}button,a{background:#5848c4;color:#fff}}
+  </style><main>${content}</main></html>`;
 
 function readOnlyMissing(error: unknown) { return error instanceof GitLabError && [401, 403, 404].includes(error.status); }
 
