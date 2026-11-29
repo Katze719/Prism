@@ -2,8 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { mapLimit } from './concurrency.ts';
 import { summarizeEpic } from './epics.ts';
 import { GitLabError, GitLabReader, HttpError } from './gitlab.ts';
+import { LocalSearch } from './local-search.ts';
 import { summarize } from './metrics.ts';
-import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Project, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
+import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Project, SearchKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
 import { canEditMetadata, issueKey, pageOf, personalOverview } from './model.ts';
 import { Recent } from './recent.ts';
 
@@ -37,6 +38,7 @@ export class DirectReader extends GitLabReader {
   private readonly roadmap = new Recent<Epic[]>(15_000, 24);
   private readonly catalog = new Recent<Milestone[]>(60_000, 24);
   private readonly writes = new Map<string, Promise<unknown>>();
+  private readonly searchIndex = new LocalSearch(this, () => this.myProjects());
 
   constructor(readonly info: DirectInfo, private readonly transport = invoke<DirectResponse>) {
     super(info.gitlabUrl!);
@@ -51,6 +53,7 @@ export class DirectReader extends GitLabReader {
     return { data: response.body as T, response: { headers } };
   }
 
+  stop() { this.searchIndex.stop(); }
 
   private writeAccess() {
     if (!this.info.writable) throw new HttpError(403, 'Connect with GitLab API write access to make changes.');
@@ -151,6 +154,7 @@ export class DirectReader extends GitLabReader {
     return this.serialize(ref.kind + issueKey(ref), async () => {
       const changed = await this.editWork(await this.work(ref), patch);
       this.recache();
+      this.searchIndex.invalidate(ref.projectId);
       return changed;
     });
   }
@@ -158,11 +162,13 @@ export class DirectReader extends GitLabReader {
   async comment(ref: WorkRef, body: string, thread?: string) {
     this.writeAccess();
     await this.postComment(ref, body, thread);
+    this.searchIndex.invalidate(ref.projectId);
   }
 
   async saveComment(ref: WorkRef, thread: string, note: number, body: string) {
     this.writeAccess();
     await this.editComment(ref, thread, note, body);
+    this.searchIndex.invalidate(ref.projectId);
   }
 
   async milestone(ref: MilestoneRef) {
@@ -266,6 +272,7 @@ export class DirectReader extends GitLabReader {
     const issue = await this.createEpic(input);
     if (!issue.epic) throw new HttpError(502, 'GitLab did not save the epic metadata.');
     this.recache();
+    this.searchIndex.invalidate(input.projectId);
     return summarizeEpic(issue, []);
   }
 
@@ -359,6 +366,8 @@ export class DirectReader extends GitLabReader {
     }
   }
 
+  search(q: string, kind: SearchKind | undefined, page: number) { return this.searchIndex.find(q, kind, page); }
+  refreshSearch() { return this.searchIndex.refresh(); }
 }
 
 let active: Promise<{ info: DirectInfo; reader?: DirectReader }> | undefined;
@@ -375,7 +384,9 @@ async function reader() {
 }
 
 async function replace(info?: DirectInfo) {
+  const previous = active;
   active = info ? Promise.resolve(connection(info)) : undefined;
+  (await previous?.catch(() => undefined))?.reader?.stop();
 }
 
 export const standalone = {

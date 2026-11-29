@@ -10,6 +10,7 @@ import { configuration, HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import { GitLab, GitLabError } from './gitlab.ts';
 import { Management } from './management.ts';
+import { Search } from './search.ts';
 import { Recent } from '../src/recent.ts';
 import { digest, random, Store } from './store.ts';
 
@@ -78,6 +79,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     bodyLimit: 16_384,
   });
   const management = new Management(cfg, store, app.log);
+  const search = new Search(store, app.log);
   const assigned = new Recent<Issue[]>(25_000);
   const todoLists = new Recent<Todo[]>(25_000);
   const mergeLists = new Recent<MergeRequest[]>(25_000);
@@ -431,6 +433,23 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     });
   });
 
+  app.get('/api/search', async request => {
+    const { user, gitlab } = await authed(request);
+    const { q, kind, page } = z.object({
+      q: z.string().trim().min(2).max(200),
+      kind: z.enum(['issue', 'merge_request', 'comment', 'epic']).optional(), page: pagination.refine(value => value <= 1000),
+    }).parse(request.query);
+    attempt(`search:${user.id}`, 120, 60_000);
+    return search.find(user, gitlab, q, kind, page);
+  });
+
+  app.post('/api/search/refresh', async (request, reply) => {
+    const { user, gitlab } = await authed(request);
+    attempt(`search-refresh:${user.id}`, 3, 60_000);
+    await search.refresh(user, gitlab);
+    return reply.code(202).send({ status: 'queued' });
+  });
+
   app.get('/api/groups/:group/epics', async request => {
     const { group } = scopeParams.parse(request.params);
     const { user, gitlab } = await authed(request);
@@ -544,7 +563,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     } catch { throw new HttpError(503, 'Build the Prism frontend or start the Vite development server.'); }
   });
 
-  app.addHook('onClose', async () => { await management.stop(); await store.pool.end(); });
+  app.addHook('onClose', async () => { await Promise.all([management.stop(), search.stop()]); await store.pool.end(); });
   return { app, store, management };
 }
 

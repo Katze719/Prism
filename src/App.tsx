@@ -9,6 +9,7 @@ import { issueKey, milestoneRef } from './model.ts';
 import { MilestoneDialog, WorkDialog } from './details.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { CreateEpicDialog, EpicMembers } from './roadmap.tsx';
+import { GlobalSearchDialog } from './search-dialog.tsx';
 import { useResource } from './resource.ts';
 import { ActivityChart, Avatar, Brand, Card, dateLabel, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 
@@ -163,13 +164,14 @@ function Sidebar({ current, user, go, settings, mobile, close, connected }: {
   </>;
 }
 
-function Header({ current, user, go, settings, menu }: {
-  current: Location; user: Person; go: (view: View, space?: Space) => void; settings: () => void; menu: () => void;
+function Header({ current, user, go, search, settings, menu }: {
+  current: Location; user: Person; go: (view: View, space?: Space) => void; search: () => void; settings: () => void; menu: () => void;
 }) {
   return <header className="topbar">
     <button className="icon-button mobile-menu" type="button" aria-label="Open navigation" onClick={menu}><Menu size={20} /></button>
     <div className="breadcrumbs"><button type="button" onClick={() => go('overview')}>{spaceTitle(current.space)}</button><ChevronRight size={13} /><span>{navigation(current.space).find(item => item.id === current.view)?.title}</span></div>
     <div className="header-actions">
+      <button className="search-trigger" type="button" onClick={search} aria-label="Search GitLab"><Search size={16} /><span>Search GitLab...</span><kbd>{navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'} K</kbd></button>
       <button className="icon-button notification" type="button" onClick={() => go('inbox', 'personal')} aria-label="Activity inbox"><Bell size={18} /></button>
       <span className="header-divider" />
       <button className="account" type="button" onClick={settings} aria-label={user.name + ' settings'}><Avatar user={user} small /><span>{user.name}</span><ChevronDown size={14} /></button>
@@ -434,7 +436,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const [groupId, setGroupId] = useState<number>();
   const [epicSelection, setEpicSelection] = useState<{ group: number; ref: IssueRef }>();
   const [mobile, setMobile] = useState(false);
-  const [dialog, setDialog] = useState<'settings'>();
+  const [dialog, setDialog] = useState<'search' | 'settings'>();
   const [history, setHistory] = useState<{ target: DetailRef; noteId?: number; group?: Group }[]>([]);
   const [item, setItem] = useState<Todo | MergeRequest>();
   const [revision, setRevision] = useState(0);
@@ -447,9 +449,16 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   useEffect(() => {
     const handleHash = () => setCurrent(readLocation());
     const handleExpiry = () => { setHistory([]); setItem(undefined); setDialog(undefined); setEpicSelection(undefined); void reloadViewer(); };
+    const handleKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setDialog(value => value === 'search' ? undefined : 'search');
+      }
+    };
     window.addEventListener('hashchange', handleHash);
+    window.addEventListener('keydown', handleKey);
     window.addEventListener('prism-session-expired', handleExpiry);
-    return () => { window.removeEventListener('hashchange', handleHash); window.removeEventListener('prism-session-expired', handleExpiry); };
+    return () => { window.removeEventListener('hashchange', handleHash); window.removeEventListener('keydown', handleKey); window.removeEventListener('prism-session-expired', handleExpiry); };
   }, []);
   const go = (view: View, space = current.space) => {
     location.hash = `${space}/${view}`;
@@ -493,7 +502,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   return <div className="app-shell">
     <Sidebar current={current} user={viewer.user} go={go} settings={openSettings} mobile={mobile} close={() => setMobile(false)} connected={!error} />
     <div className="workspace-shell">
-      <Header current={current} user={viewer.user} go={go} settings={openSettings} menu={() => setMobile(true)} />
+      <Header current={current} user={viewer.user} go={go} search={() => setDialog('search')} settings={openSettings} menu={() => setMobile(true)} />
       <main className="workspace-content" id="workspace">
         {error && <ErrorNotice error={error} retry={() => void reloadViewer()} />}
         {current.space === 'personal' ? <Personal key={current.view} view={current.view} user={viewer.user} go={go} onIssue={showIssue} onItem={showItem} onRecord={openRecord} revision={revision} /> :
@@ -509,6 +518,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
       <MilestoneDialog key={JSON.stringify(record.target)} target={record.target} {...detailNavigation} /> :
       <WorkDialog key={JSON.stringify([record.target, record.noteId])} target={record.target} noteId={record.noteId} group={record.group}
         viewerId={viewer.user.id} {...detailNavigation} />)}
+    {dialog === 'search' && <GlobalSearchDialog close={() => setDialog(undefined)} onSelect={hit => openRecord({ kind: hit.parent, projectId: hit.projectId, iid: hit.iid }, hit.noteId ?? undefined)} />}
     {dialog === 'settings' && <SettingsDialog viewer={viewer} activeGroup={group} close={() => setDialog(undefined)} onChange={async () => {
       if (direct) { setHistory([]); setItem(undefined); setEpicSelection(undefined); }
       await reloadViewer(); setRevision(n => n + 1);

@@ -1,7 +1,8 @@
-import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
+import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
 import { isMention, isOverdue, issueKey, pageOf, timeline } from './model.ts';
 import { summarizeEpic } from './epics.ts';
 import { mergeRequestTitle } from './gitlab.ts';
+import { isFuzzyMatch, searchReference, searchSnippet, searchTerms } from './search.ts';
 
 export const demoUser: Person = { id: 1, name: 'Alex Morgan', username: 'alex.morgan' };
 const sam: Person = { id: 2, name: 'Sam Rivera', username: 'sam.rivera' };
@@ -115,6 +116,21 @@ const conversations = new Map<string, Discussion[]>(commentSearchHits.map(item =
 
 export const demo = {
   viewer: (): Viewer => ({ user: demoUser, groups: [group], personalToken: demoToken, gitlabUrl: null }),
+  search: (q: string, kind: SearchKind | undefined, page: number): SearchPage => {
+    const ref = searchReference(q);
+    const documents = [...issues.map(issueSearchHit), ...demoEpics.map(issueSearchHit), ...mergeSearchHits.map(hit => ({
+      ...hit, title: merges.find(item => item.iid === hit.iid && item.projectId === hit.projectId)?.title ?? hit.title,
+    }))].map(hit => ({
+      ...hit, snippet: descriptions.get(workKey({ ...hit, kind: hit.parent })) ?? hit.snippet,
+    }));
+    const items = documents.flatMap(item => [item, ...(conversations.get(workKey({ ...item, kind: item.parent })) ?? [])
+      .flatMap(thread => thread.notes.map(note => ({ ...item, kind: 'comment' as const, noteId: note.id, snippet: note.body })))])
+      .filter(item => (!kind || item.kind === kind) && (ref
+        ? item.noteId === null && item.parent === ref.parent && item.iid === ref.iid
+        : searchTerms(q).length > 0 && isFuzzyMatch(item.kind === 'comment' ? item.snippet : `${item.title} ${item.snippet}`, q)));
+    return { ...pageOf(items.map(item => ({ ...item, snippet: searchSnippet(item.snippet, q) })), page, 20),
+      state: 'ready', indexedProjects: projects.length, totalProjects: projects.length };
+  },
   work: (ref: WorkRef): WorkDetail => {
     const issue = ref.kind === 'issue' ? [...issues, ...demoEpics].find(item => issueKey(item) === issueKey(ref)) : undefined;
     const merge = ref.kind === 'merge_request' ? merges.find(item => item.projectId === ref.projectId && item.iid === ref.iid) : undefined;

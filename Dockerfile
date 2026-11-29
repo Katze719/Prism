@@ -12,7 +12,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY --from=build /app/dist ./dist
 COPY server ./server
-COPY src/model.ts src/metrics.ts src/gitlab.ts src/recent.ts src/epics.ts src/concurrency.ts ./src/
+COPY src/model.ts src/metrics.ts src/gitlab.ts src/recent.ts src/epics.ts src/search.ts src/concurrency.ts ./src/
 USER node
 EXPOSE 3000
 CMD ["npm", "run", "server"]

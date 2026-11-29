@@ -361,6 +361,21 @@ export abstract class GitLabReader {
     return (await this.all<RawProject>('projects', { membership: true, order_by: 'id', sort: 'asc' }, true)).map(asProject);
   }
 
+  searchItems(project: number, parent: SearchParent, after: string | undefined, before: string) {
+    return this.batches<SearchItem>(itemPath(project, parent), {
+      scope: 'all', order_by: 'created_at', sort: 'asc',
+      updated_after: after, updated_before: before,
+    }, parent === 'issue');
+  }
+
+  searchItem(project: number, parent: SearchParent, iid: number) {
+    return this.rest<SearchItem>(`${itemPath(project, parent)}/${iid}`);
+  }
+
+  searchNote(project: number, parent: SearchParent, iid: number, note: number) {
+    return this.rest<SearchNote>(`${itemPath(project, parent)}/${iid}/notes/${note}`);
+  }
+
   async fullAccessProjects(projects: Project[]): Promise<number[]> {
     const ids = new Set(projects.map(project => project.id));
     if (!ids.size) return [];

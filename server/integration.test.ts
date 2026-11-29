@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { createApp } from './index.ts';
 import { configuration } from './config.ts';
 import { epicDescription } from '../src/epics.ts';
+import type { SearchPage } from '../src/model.ts';
 
 const group = 1906;
 const profiles = {
@@ -340,6 +341,18 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     throw new Error('Group did not synchronize');
   }
 
+  async function searchReady(token: string, query: string, kind?: string) {
+    const params = new URLSearchParams({ q: query, ...(kind && { kind }) });
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const response = await run('/api/search?' + params, { token });
+      assert.equal(response.statusCode, 200, response.body);
+      const result = response.json<SearchPage>();
+      if (result.state === 'ready') return result;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    throw new Error('GitLab projects were not indexed for search.');
+  }
+
   try {
     await store.migrate();
     assert.equal((await run('/api/viewer')).json().user, null);
@@ -400,6 +413,22 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal((await run(epicDetail, { token: guest })).json().issues.length, 2);
     assert.equal((await changeMember(11, 1, token, 'DELETE')).statusCode, 204);
     assert.equal((await run(epicDetail, { token })).json().issues.length, 2);
+
+    assert.equal((await run('/api/search?q=telemetry')).statusCode, 401);
+    const fuzzy = await searchReady(token, 'telemtry contract', 'comment');
+    assert.equal(fuzzy.items[0]?.noteId, 41);
+    assert.match(fuzzy.items[0].url, /issues\/1#note_41$/);
+    assert.equal((await searchReady(token, 'burst throttling', 'issue')).items[0]?.iid, 1);
+    assert.equal((await searchReady(token, 'pagination protocol', 'merge_request')).items[0]?.iid, 7);
+    assert.match((await searchReady(token, 'idempotency', 'comment')).items[0].url, /merge_requests\/7#note_42$/);
+    assert.equal((await searchReady(token, '!7')).items[0]?.kind, 'merge_request');
+    assert.equal((await searchReady(token, 'modernization', 'epic')).items[0]?.iid, epic.iid);
+    assert.equal((await searchReady(token, 'clockwork')).items.length, 1);
+    assert.equal((await searchReady(guest, 'clockwork')).items.length, 0);
+    assert.equal((await searchReady(token, 'zircon')).items.length, 1);
+    source.setNoteVisible(false);
+    assert.equal((await searchReady(token, 'telemtry contract', 'comment')).items.length, 0);
+    source.setNoteVisible(true);
 
     const planning = scope + '/issues/10/1/plan';
     const plan = { method: 'PATCH' as const, origin: config.appUrl, payload: { assigneeId: 2, milestoneId: 31, expectedUpdatedAt: date } };
@@ -480,6 +509,11 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
       const edited = (await run(conversation, { token })).json()[0].notes[1];
       assert.equal(edited.body, 'Propose a **graphite checklist**.');
     }
+    assert.equal((await run('/api/search/refresh', { method: 'POST', token, origin: config.appUrl, payload: {} })).statusCode, 202);
+    const replies = await searchReady(token, 'graphte checklist', 'comment');
+    assert.equal(replies.items.length, 2);
+    assert.ok(replies.items.every(hit => hit.noteId && hit.url.includes('#note_')));
+
     const milestonePath = '/api/milestones/group/' + group + '/30';
     const milestone = (await run(milestonePath, { token })).json();
     assert.equal(milestone.description, 'Group delivery plan.');
@@ -524,6 +558,7 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal((await run(links, { token })).json()[0].kind, 'blocks');
     source.hide();
     management.invalidateGroup(group);
+    assert.equal((await searchReady(token, 'zircon')).items.length, 0);
     assert.equal((await run(links, { token })).json().length, 0);
     assert.equal((await run(scope + '/issues?state=opened', { token })).json().items.some((item: { projectId: number }) => item.projectId === 11), false);
     assert.equal((await run(scope + '/token', { method: 'DELETE', token, origin: config.appUrl })).statusCode, 204);

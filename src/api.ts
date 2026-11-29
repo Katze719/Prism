@@ -1,4 +1,4 @@
-import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Todo, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
+import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
 import { isMention, issueKey, pageOf } from './model.ts';
 import type { DirectReader } from './standalone.ts';
 
@@ -70,6 +70,10 @@ export const api = {
   connectDirectOauth: async (url: string, clientId: string) => (await local()).connectOauth(url, clientId),
   cancelDirectOauth: async () => (await local()).cancelOauth(),
   viewer: async () => direct() ? (await local()).viewer() : isDemo ? (await sample()).viewer() : request<Viewer>('/api/viewer'),
+  search: async (q: string, kind: SearchKind | undefined, page: number) =>
+    direct() ? directRead(client => client.search(q, kind, page)) :
+      isDemo ? (await sample()).search(q, kind, page) : request<SearchPage>('/api/search' + params({ q, kind, page })),
+  refreshSearch: () => direct() ? directRead(client => client.refreshSearch()) : request('/api/search/refresh', 'POST', {}),
   work: async (ref: WorkRef) => direct() ? directRead(client => client.work(ref)) :
     isDemo ? (await sample()).work(ref) : request<WorkDetail>(workPath(ref)),
   workEditOptions: async (ref: WorkRef) => direct() ? directRead(client => client.workEditOptions(ref)) :

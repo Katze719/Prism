@@ -109,6 +109,24 @@ export class Store {
         group_id bigint NOT NULL, viewer_id bigint NOT NULL, type text NOT NULL, enabled boolean NOT NULL,
         checked_at timestamptz NOT NULL, PRIMARY KEY (group_id, viewer_id, type)
       );
+      CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+      CREATE TABLE IF NOT EXISTS prism_search_projects (
+        viewer_id bigint NOT NULL, project_id bigint NOT NULL,
+        scanned_at timestamptz NOT NULL, reconciled_at timestamptz NOT NULL,
+        PRIMARY KEY (viewer_id, project_id)
+      );
+      CREATE TABLE IF NOT EXISTS prism_search_documents (
+        viewer_id bigint NOT NULL, project_id bigint NOT NULL, parent text NOT NULL, iid bigint NOT NULL, note_id bigint NOT NULL,
+        kind text NOT NULL, title text NOT NULL, content text NOT NULL, updated_at timestamptz NOT NULL,
+        scanned_at timestamptz NOT NULL,
+        vector tsvector GENERATED ALWAYS AS
+          (setweight(to_tsvector('simple', title), 'A') || setweight(to_tsvector('simple', content), 'B')) STORED,
+        PRIMARY KEY (viewer_id, project_id, parent, iid, note_id)
+      );
+      ALTER TABLE prism_search_documents ADD COLUMN IF NOT EXISTS thread text;
+      CREATE INDEX IF NOT EXISTS prism_search_text ON prism_search_documents USING gin (vector);
+      CREATE INDEX IF NOT EXISTS prism_search_fuzzy ON prism_search_documents USING gin (content public.gin_trgm_ops);
+      CREATE INDEX IF NOT EXISTS prism_search_reference ON prism_search_documents (viewer_id, parent, iid) WHERE note_id=0;
     `));
   }
 
@@ -408,6 +426,8 @@ export class Store {
         SELECT 1 FROM prism_issue_sync s WHERE s.group_id=prism_issues.group_id AND s.viewer_id=prism_issues.viewer_id AND s.updated_at<now()-interval '1 day'
       );
       DELETE FROM prism_issue_sync WHERE viewer_id<>0 AND updated_at<now()-interval '1 day';
+      DELETE FROM prism_search_documents WHERE scanned_at<now()-interval '7 days';
+      DELETE FROM prism_search_projects WHERE scanned_at<now()-interval '7 days';
     `);
   }
 }
