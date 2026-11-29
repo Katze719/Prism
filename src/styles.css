@@ -339,6 +339,10 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .metadata-choices { display: grid; gap: 2px; max-height: 145px; overflow: auto; overscroll-behavior: contain; }
 .metadata-choices label { display: flex; align-items: center; gap: 6px; padding: 4px 2px; overflow-wrap: anywhere; }
 .metadata-choices input { width: auto; margin: 0; flex: none; accent-color: var(--accent); }
+.review-checklist { display: grid; gap: 5px; }
+.review-checklist li { display: flex; justify-content: space-between; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.review-checklist li label { display: flex; align-items: center; gap: 6px; }
+.review-checklist li input { width: auto; margin: 0; flex: none; accent-color: var(--accent); }
 .label-swatch { flex: 0 0 9px; height: 9px; border-radius: 50%; }
 .markdown-editor { min-width: 0; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }
 .markdown-editor textarea { display: block; width: calc(100% - 16px); margin: 6px 8px 8px; resize: vertical; font-size: 13px; }

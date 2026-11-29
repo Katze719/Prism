@@ -118,10 +118,12 @@ export type WorkRef = IssueRef & { kind: SearchParent };
 export type MilestoneRef = MilestoneScope & { kind: 'milestone'; id: number };
 export type DetailRef = WorkRef | MilestoneRef;
 export type WorkState = 'opened' | 'closed' | 'merged' | 'locked';
+export type ReviewChecklistEntry = { username: string; completed: boolean };
 export type WorkDetail = WorkRef & {
   title: string; description: string; project: string; projectPath: string; url: string; state: WorkState;
   author: Person | null; createdAt: string; updatedAt: string; labels: string[]; assignees: Person[];
   reviewers: Person[]; milestone: Milestone | null; dueDate: string | null; epic?: EpicMetadata;
+  reviewChecklist?: ReviewChecklistEntry[];
   branches?: { source: string; target: string; draft: boolean };
   editable: boolean; canComment: boolean; canPlan: boolean;
 };
@@ -129,6 +131,7 @@ export type WorkEdit = {
   expectedUpdatedAt: string; title?: string; description?: string; state?: 'opened' | 'closed';
   dueDate?: string | null; startDate?: string | null; draft?: boolean;
   labels?: string[]; assigneeIds?: number[]; reviewerIds?: number[]; milestoneId?: number | null;
+  reviewChecklist?: ReviewChecklistEntry[];
 };
 export type WorkOptions = { labels: { name: string; color: string }[]; people: Person[]; milestones: Milestone[] };
 export const canEditMetadata = (work: WorkDetail) => work.editable && (work.kind === 'merge_request' || work.canPlan);

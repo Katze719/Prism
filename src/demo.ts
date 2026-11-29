@@ -2,6 +2,7 @@ import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDet
 import { isMention, isOverdue, issueKey, pageOf, timeline } from './model.ts';
 import { summarizeEpic } from './epics.ts';
 import { mergeRequestTitle } from './gitlab.ts';
+import { readReviewChecklist, writeReviewChecklist } from './review-checklist.ts';
 import { isFuzzyMatch, searchReference, searchSnippet, searchTerms } from './search.ts';
 
 export const demoUser: Person = { id: 1, name: 'Alex Morgan', username: 'alex.morgan' };
@@ -68,8 +69,8 @@ const mentions: Todo[] = [
   { id: 6, author: nina, title: 'Fix session timeout in settings flow', project: 'web-app', url: '', action: 'assigned', state: 'pending', createdAt: fromNow(-1) },
 ];
 const merges: MergeRequest[] = [
-  { id: 1, iid: 93, project: 'platform-api', title: 'Add structured request logging', url: '', draft: false, roles: ['Review requested'], updatedAt: fromNow(0, -1) },
-  { id: 2, iid: 121, project: 'web-app', title: 'Refactor workspace navigation', url: '', draft: false, roles: ['Review requested'], updatedAt: fromNow(0, -6) },
+  { id: 1, iid: 93, project: 'platform-api', title: 'Add structured request logging', url: '', draft: false, roles: [], updatedAt: fromNow(0, -1) },
+  { id: 2, iid: 121, project: 'web-app', title: 'Refactor workspace navigation', url: '', draft: false, roles: [], updatedAt: fromNow(0, -6) },
   { id: 3, iid: 42, project: 'design-system', title: 'Add pill and status variants', url: '', draft: true, roles: ['Authored'], updatedAt: fromNow(-1) },
 ];
 for (const merge of merges) merge.projectId = projects.find(project => project.name === merge.project)?.id;
@@ -95,7 +96,7 @@ const issueSearchHit = (issue: Issue): SearchHit => ({
 const mergeSearchHits = merges.map((merge): SearchHit => ({
   projectId: projects.find(project => project.name === merge.project)!.id, iid: merge.iid, parent: 'merge_request',
   kind: 'merge_request', noteId: null, title: merge.title, url: merge.url, project: merge.project,
-  snippet: merge.id === 1 ? 'Add request IDs to the audit logging pipeline.' : '',
+  snippet: merge.id === 1 ? `Add request IDs to the audit logging pipeline.\n\n# Needs Review\n- [ ] @${demoUser.username}` : '',
 }));
 const commentSearchHits: SearchHit[] = [
   { ...issueSearchHit(issues[0]), kind: 'comment', noteId: 1, snippet: 'A burst allowance will keep integrations from hitting the throttling limit.' },
@@ -105,6 +106,19 @@ const workKey = (ref: WorkRef) => `${ref.kind}:${issueKey(ref)}`;
 const descriptions = new Map<string, string>();
 const mergeStates = new Map<number, 'opened' | 'closed'>();
 const mergeMetadata = new Map<number, Pick<WorkDetail, 'labels' | 'assignees' | 'reviewers' | 'milestone'>>();
+
+function personalMerges() {
+  return merges.filter(merge => mergeStates.get(merge.id) !== 'closed').flatMap(merge => {
+    const work = demo.work({ kind: 'merge_request', projectId: merge.projectId!, iid: merge.iid });
+    const roles = [...merge.roles];
+    if (work.reviewers.some(person => person.id === demoUser.id) ||
+        work.reviewChecklist?.some(entry => !entry.completed && entry.username.toLowerCase() === demoUser.username)) {
+      roles.push('Review requested');
+    }
+    return roles.length ? [{ ...merge, roles }] : [];
+  });
+}
+
 const milestoneEdits = new Map<number, { description: string; updatedAt: string }>();
 let nextNote = 3;
 function demoNote(id: number, body: string, author: Person) {
@@ -141,8 +155,9 @@ export const demo = {
     return { ...ref, title: item.title, description, state: issue?.state ?? mergeStates.get(item.id) ?? 'opened',
       project: item.project, projectPath: projects.find(project => project.id === ref.projectId)?.path ?? item.project, url: item.url,
       author: demoUser, createdAt: issue?.createdAt ?? fromNow(-4), updatedAt: item.updatedAt, labels: issue?.labels ?? [],
-      assignees: issue?.assignees ?? [], reviewers: merge ? [nina] : [], milestone: issue?.milestone ?? null, dueDate: issue?.dueDate ?? null,
+      assignees: issue?.assignees ?? [], reviewers: merge ? [merge.id === 2 ? demoUser : nina] : [], milestone: issue?.milestone ?? null, dueDate: issue?.dueDate ?? null,
       epic: issue?.epic, ...(merge && { ...mergeMetadata.get(merge.id),
+        reviewChecklist: readReviewChecklist(description),
         branches: { source: 'feature/request-logging', target: 'main', draft: merge.draft } }),
       editable: true, canComment: true, canPlan: Boolean(issue) };
   },
@@ -154,7 +169,10 @@ export const demo = {
     const current = demo.work(ref);
     if (current.updatedAt !== patch.expectedUpdatedAt) throw new Error('This item changed. Reload it before saving.');
     const now = fromNow(0);
-    if (patch.description !== undefined) descriptions.set(workKey(ref), patch.description);
+    if (patch.description !== undefined || patch.reviewChecklist) {
+      const description = patch.description ?? current.description;
+      descriptions.set(workKey(ref), patch.reviewChecklist ? writeReviewChecklist(description, patch.reviewChecklist) : description);
+    }
     const assignees = patch.assigneeIds ? people.filter(person => patch.assigneeIds!.includes(person.id)) : current.assignees;
     const milestone = patch.milestoneId === undefined ? current.milestone : milestones.find(item => item.id === patch.milestoneId) ?? null;
     const labels = patch.labels ?? current.labels;
@@ -220,15 +238,16 @@ export const demo = {
   personal: (): PersonalOverview => {
     const assigned = issues.filter(issue => issue.state === 'opened' && issue.assignees.some(user => user.id === demoUser.id));
     const pending = mentions.filter(todo => todo.state === 'pending' && isMention(todo));
-    const reviews = merges.filter(mr => mr.roles.includes('Review requested'));
+    const relatedMerges = personalMerges();
+    const reviews = relatedMerges.filter(mr => mr.roles.includes('Review requested'));
     return {
-      issues: assigned, mentions: pending, reviews, timeline: timeline(assigned, merges, pending),
+      issues: assigned, mentions: pending, reviews, timeline: timeline(assigned, relatedMerges, pending),
       counts: { issues: assigned.length, mentions: pending.length, reviews: reviews.length, overdue: assigned.filter(issue => isOverdue(issue)).length },
     };
   },
   mentions: (view: 'mentions' | 'inbox', state: string, page: number): Page<Todo> =>
     pageOf(mentions.filter(todo => todo.state === state && (view === 'inbox' || isMention(todo))), page),
-  merges: (page: number) => pageOf(merges.filter(merge => mergeStates.get(merge.id) !== 'closed'), page),
+  merges: (page: number) => pageOf(personalMerges(), page),
   management: (filters: Filters) => {
     const matches = issues.filter(issue =>
       (!filters.project || issue.projectId === filters.project) &&

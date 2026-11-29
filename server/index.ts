@@ -12,6 +12,7 @@ import { GitLab, GitLabError } from './gitlab.ts';
 import { Management } from './management.ts';
 import { Search } from './search.ts';
 import { Recent } from '../src/recent.ts';
+import { reviewUsername } from '../src/review-checklist.ts';
 import { digest, random, Store } from './store.ts';
 
 const id = z.coerce.number().int().positive().safe();
@@ -271,7 +272,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     return todoLists.get(`${user.id}:${state}`, () => gitlab.todos(state));
   }
   function myMerges(user: Person, gitlab: GitLab) {
-    return mergeLists.get(`${user.id}:open`, () => gitlab.personalMerges());
+    return mergeLists.get(`${user.id}:open`, () => gitlab.personalMerges(user.username));
   }
 
   app.get('/api/personal', async request => {
@@ -360,6 +361,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
       dueDate: z.iso.date().nullable().optional(), startDate: z.iso.date().nullable().optional(),
       labels: z.array(z.string().min(1).max(255)).max(1000).optional(),
       assigneeIds: z.array(id).max(100).optional(), reviewerIds: z.array(id).max(100).optional(), milestoneId: id.nullable().optional(),
+      reviewChecklist: z.array(z.object({ username: z.string().regex(reviewUsername), completed: z.boolean() })).max(1000).optional(),
     }).parse(request.body);
     const updated = await store.lock(ref.kind === 'issue' ? `plan:${issueKey(ref)}` : `merge:${issueKey(ref)}`, async () => {
       const current = await gitlab.workDetail(ref);

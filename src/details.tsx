@@ -1,10 +1,10 @@
-import { ArrowLeft, ArrowRight, CalendarDays, CircleDot, ExternalLink, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarDays, CircleDot, ExternalLink, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from './api.ts';
 import { Modal } from './dialogs.tsx';
 import { Dropdown } from './dropdown.tsx';
-import type { DetailRef, Discussion, DiscussionNote, Group, MilestoneRef, Person, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
+import type { DetailRef, Discussion, DiscussionNote, Group, MilestoneRef, Person, ReviewChecklistEntry, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
 import { canEditMetadata, milestoneRef } from './model.ts';
 import { MarkdownEditor, RichText } from './markdown-editor.tsx';
 import { useResource } from './resource.ts';
@@ -181,6 +181,31 @@ function MetadataPicker<T extends string | number>({ label, options, selected, o
   </fieldset>;
 }
 
+function ReviewChecklistEditor({ entries, people, onChange }: {
+  entries: ReviewChecklistEntry[]; people: Person[]; onChange: (entries: ReviewChecklistEntry[]) => void;
+}) {
+  const handles = new Set(entries.map(entry => entry.username.toLowerCase()));
+  const available = people.filter(person => !handles.has(person.username.toLowerCase()));
+  return <fieldset className="metadata-picker">
+    <legend>Needs Review</legend>
+    {entries.length > 0 && <ul className="review-checklist">
+      {entries.map(entry => <li key={entry.username}>
+        <label><input type="checkbox" checked={entry.completed} aria-label={`Review by @${entry.username} completed`}
+          onChange={event => {
+            const completed = event.target.checked;
+            onChange(entries.map(item => item === entry ? { ...item, completed } : item));
+          }} /> @{entry.username}</label>
+        <button className="icon-button" type="button" aria-label={`Remove @${entry.username} from Needs Review`}
+          onClick={() => onChange(entries.filter(item => item !== entry))}><X size={14} aria-hidden="true" /></button>
+      </li>)}
+    </ul>}
+    <Dropdown label="Add reviewer to Needs Review" value="" disabled={!available.length}
+      options={[{ value: '', label: 'Add reviewer…' }, ...available.map(person => ({
+        value: person.username, label: `${person.name} (@${person.username})`,
+      }))]} onChange={username => { if (username) onChange([...entries, { username, completed: false }]); }} />
+  </fieldset>;
+}
+
 function MetadataEditor({ work, options, onSave, cancel }: {
   work: WorkDetail; options: WorkOptions; onSave: (patch: WorkEdit) => Promise<void>; cancel: () => void;
 }) {
@@ -188,6 +213,8 @@ function MetadataEditor({ work, options, onSave, cancel }: {
   const [labels, setLabels] = useState(original.labels);
   const [assignees, setAssignees] = useState(original.assignees.map(person => person.id));
   const [reviewers, setReviewers] = useState(original.reviewers.map(person => person.id));
+  const originalChecklist = original.reviewChecklist ?? [];
+  const [checklist, setChecklist] = useState(originalChecklist);
   const [milestone, setMilestone] = useState(original.milestone?.id ?? 0);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -196,12 +223,14 @@ function MetadataEditor({ work, options, onSave, cancel }: {
     labels: same(labels, original.labels) ? undefined : labels,
     assigneeIds: same(assignees, original.assignees.map(person => person.id)) ? undefined : assignees,
     reviewerIds: same(reviewers, original.reviewers.map(person => person.id)) ? undefined : reviewers,
+    reviewChecklist: same(checklist, originalChecklist) ? undefined : checklist,
     milestoneId: milestone === (original.milestone?.id ?? 0) ? undefined : milestone || null,
   };
   const labelOptions = new Map(original.labels.map(name => [name, { value: name, text: name, color: '' }]));
   for (const { name, color } of options.labels) labelOptions.set(name, { value: name, text: name, color });
-  const people = [...new Map([...options.people, ...original.assignees, ...original.reviewers].map(person => [person.id, person])).values()]
-    .sort((a, b) => a.name.localeCompare(b.name)).map(person => ({ value: person.id, text: `${person.name} (@${person.username})` }));
+  const members = [...new Map([...options.people, ...original.assignees, ...original.reviewers].map(person => [person.id, person])).values()]
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const people = members.map(person => ({ value: person.id, text: `${person.name} (@${person.username})` }));
   const milestones = [...new Map([...options.milestones.filter(item => item.state !== 'closed'), ...(original.milestone ? [original.milestone] : [])]
     .map(item => [item.id, item])).values()].sort((a, b) => a.title.localeCompare(b.title));
   const submit = async (event: FormEvent) => {
@@ -221,7 +250,10 @@ function MetadataEditor({ work, options, onSave, cancel }: {
         <label>Assignee<Dropdown label="Assignee" value={assignees[0] ?? 0} disabled={pending}
           onChange={assignee => setAssignees(assignee ? [assignee] : [])}
           options={[{ value: 0, label: 'Unassigned' }, ...people.map(person => ({ value: person.value, label: person.text }))]} /></label>}
-      {work.kind === 'merge_request' && <MetadataPicker label="Reviewers" options={people} selected={reviewers} onChange={setReviewers} />}
+      {work.kind === 'merge_request' && <>
+        <ReviewChecklistEditor entries={checklist} people={members} onChange={setChecklist} />
+        <MetadataPicker label="GitLab reviewers" options={people} selected={reviewers} onChange={setReviewers} />
+      </>}
       <label>Milestone<Dropdown label="Milestone" value={milestone} onChange={setMilestone} disabled={pending}
         options={[{ value: 0, label: 'No milestone' }, ...milestones.map(item => ({
           value: item.id, label: item.title + (item.scope?.namespace === 'group' ? ' (group)' : ''),
@@ -326,7 +358,14 @@ export function WorkDialog({ target, group, noteId, viewerId, ...nav }: Navigati
           </section>}
           {!metadata && <>
           <section><h4>Assignees</h4><People values={work.assignees} /></section>
-          {work.kind === 'merge_request' && <section><h4>Reviewers</h4><People values={work.reviewers} /></section>}
+          {work.kind === 'merge_request' && <>
+            <section><h4>Needs Review</h4>{work.reviewChecklist?.length ? <ul className="review-checklist">
+              {work.reviewChecklist.map(entry => <li key={entry.username}>
+                <span>@{entry.username}</span><span className={entry.completed ? 'success' : 'muted'}>{entry.completed ? 'Completed' : 'Requested'}</span>
+              </li>)}
+            </ul> : <p className="muted">None</p>}</section>
+            <section><h4>GitLab reviewers</h4><People values={work.reviewers} /></section>
+          </>}
           <section><h4>Labels</h4>{work.labels.length ? <Tags values={work.labels} /> : <p className="muted">None</p>}</section>
           <section><h4>Milestone</h4>{linkedMilestone ?
             <button className="text-link" onClick={() => nav.onNavigate(linkedMilestone)} type="button"><CalendarDays size={14} />{work.milestone?.title}</button> :

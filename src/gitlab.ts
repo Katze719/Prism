@@ -1,6 +1,7 @@
 import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueRef, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchParent, Todo, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
 import { canEditMetadata } from './model.ts';
 import { epicDescription, epicMarker, epicMetadata, visibleEpicDescription } from './epics.ts';
+import { readReviewChecklist, reviewUsername, writeReviewChecklist } from './review-checklist.ts';
 
 export class HttpError extends Error {
   readonly status: number;
@@ -241,7 +242,8 @@ export abstract class GitLabReader {
       createdAt: raw.created_at ?? raw.updated_at, updatedAt: raw.updated_at, labels: raw.labels ?? [],
       assignees: issue?.assignees ?? (merge?.assignees ?? []).map(asPerson), reviewers: (merge?.reviewers ?? []).map(asPerson),
       milestone: raw.milestone ? this.normalizeMilestone(raw.milestone) : null, dueDate: issue?.dueDate ?? null, epic: issue?.epic,
-      ...(merge ? { branches: { source: merge.source_branch ?? '', target: merge.target_branch ?? '', draft: Boolean(merge.draft ?? merge.work_in_progress) } } : {}),
+      ...(merge ? { reviewChecklist: readReviewChecklist(merge.description ?? ''),
+        branches: { source: merge.source_branch ?? '', target: merge.target_branch ?? '', draft: Boolean(merge.draft ?? merge.work_in_progress) } } : {}),
       editable: false, canComment: false, canPlan: false,
     };
   }
@@ -320,18 +322,31 @@ export abstract class GitLabReader {
     });
   }
 
-  async personalMerges() {
+  async personalMerges(username?: string) {
     const scopes = { created_by_me: 'Authored', assigned_to_me: 'Assigned', reviews_for_me: 'Review requested' };
     const items = new Map<number, MergeRequest>();
-    await Promise.all(Object.entries(scopes).map(async ([scope, role]) => {
-      for await (const batch of this.batches<RawMerge>('merge_requests', { state: 'opened', scope, order_by: 'updated_at', sort: 'desc', non_archived: false })) {
+    const query = { state: 'opened', order_by: 'updated_at', sort: 'desc', non_archived: false };
+    const add = (raw: RawMerge, role: string) => {
+      const current = items.get(raw.id);
+      if (!current) items.set(raw.id, this.normalizeMerge(raw, [role]));
+      else if (!current.roles.includes(role)) current.roles.push(role);
+    };
+    const checklist = async () => {
+      const handle = (username ?? (await this.user()).username).toLowerCase();
+      // Search for candidates, then match the exact pending username in the Markdown section.
+      for await (const batch of this.batches<RawMerge>('merge_requests', { ...query, scope: 'all', search: 'Needs', in: 'description' })) {
         for (const raw of batch) {
-          const current = items.get(raw.id);
-          if (current) { current.roles.push(role); continue; }
-          items.set(raw.id, this.normalizeMerge(raw, [role]));
+          if (readReviewChecklist(raw.description ?? '').some(entry => !entry.completed && entry.username.toLowerCase() === handle)) {
+            add(raw, 'Review requested');
+          }
         }
       }
-    }));
+    };
+    await Promise.all([checklist(), ...Object.entries(scopes).map(async ([scope, role]) => {
+      for await (const batch of this.batches<RawMerge>('merge_requests', { ...query, scope })) {
+        for (const raw of batch) add(raw, role);
+      }
+    })]);
     for (const item of items.values()) item.roles.sort();
     return [...items.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id - a.id);
   }
@@ -432,8 +447,8 @@ export abstract class GitLabReader {
     if (patch.draft !== undefined && (work.kind !== 'merge_request' || work.state !== 'opened')) {
       throw new HttpError(422, 'Only open merge requests can change their draft status.');
     }
-    if (patch.reviewerIds !== undefined && work.kind !== 'merge_request') throw new HttpError(422, 'Only merge requests have reviewers.');
-    if ((patch.labels || patch.assigneeIds || patch.reviewerIds || patch.milestoneId !== undefined) && !canEditMetadata(work)) {
+    if ((patch.reviewerIds || patch.reviewChecklist) && work.kind !== 'merge_request') throw new HttpError(422, 'Only merge requests have reviewers.');
+    if ((patch.labels || patch.assigneeIds || patch.reviewerIds || patch.reviewChecklist || patch.milestoneId !== undefined) && !canEditMetadata(work)) {
       throw new HttpError(403, 'Your GitLab role cannot edit this metadata.');
     }
     const start = patch.startDate === undefined ? work.epic?.startDate : patch.startDate;
@@ -442,8 +457,14 @@ export abstract class GitLabReader {
       throw new HttpError(422, 'The due date must be on or after the start date.');
     }
     const stateEvent = patch.state && patch.state !== work.state ? patch.state === 'closed' ? 'close' : 'reopen' : undefined;
-    const description = work.epic && (patch.description !== undefined || patch.startDate !== undefined) ?
+    let description = work.epic && (patch.description !== undefined || patch.startDate !== undefined) ?
       epicDescription(patch.description ?? work.description, start ?? null) : patch.description;
+    if (patch.reviewChecklist) {
+      if (patch.reviewChecklist.some(entry => !reviewUsername.test(entry.username))) throw new HttpError(422, 'Use valid GitLab usernames for review requests.');
+      const updated = writeReviewChecklist(description ?? work.description, patch.reviewChecklist);
+      if (updated !== work.description) description = updated;
+      if (description !== undefined && description.length > 50_000) throw new HttpError(422, 'The description is too long to save this review checklist.');
+    }
     const title = patch.draft === undefined ? patch.title : mergeRequestTitle(patch.title ?? work.title, patch.draft);
     if (title !== undefined && (!title.trim() || title.length > 255)) {
       throw new HttpError(422, 'The title must contain between 1 and 255 characters, including any draft prefix.');

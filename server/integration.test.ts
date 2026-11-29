@@ -128,7 +128,14 @@ async function upstream() {
           project: { name: 'api', id: item.project_id }, author: profiles.guest, action_name: 'mentioned', created_at: date }]);
       }
       if (path === '/api/v4/merge_requests') {
-        return reply(response, url.searchParams.get('scope') === 'assigned_to_me' ? [] : [merge()]);
+        const scope = url.searchParams.get('scope');
+        const search = url.searchParams.get('search')?.toLowerCase();
+        const matches = member.has(profile) && mergeFields.state === 'opened' &&
+          (scope === 'all' || scope === 'created_by_me' && profile === 'owner' ||
+           scope === 'assigned_to_me' && mergeFields.assignees.some(person => person.id === user.id) ||
+           scope === 'reviews_for_me' && mergeFields.reviewers.some(person => person.id === user.id)) &&
+          (!search || mergeFields.description.toLowerCase().includes(search));
+        return reply(response, matches ? [merge()] : []);
       }
       if (path === '/api/v4/issues') {
         return reply(response, issues.filter(item => visible(item) && item.state === 'opened' && item.assignees.some(person => person.id === user.id) &&
@@ -365,7 +372,7 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const personal = await run('/api/personal', { token });
     assert.equal(personal.statusCode, 200, personal.body);
     assert.equal(personal.json().counts.issues, 2);
-    assert.deepEqual(personal.json().reviews[0].roles, ['Authored', 'Review requested']);
+    assert.deepEqual(personal.json().reviews[0].roles, ['Assigned', 'Authored', 'Review requested']);
     assert.match((await run('/api/personal/mentions?state=done', { token })).json().items[0].url, /#note_41$/);
     assert.equal((await run('/api/personal/inbox', { token })).json().items.length, 1);
 
@@ -490,6 +497,20 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const assignMilestone = await editMerge({ milestoneId: milestones[0].id, expectedUpdatedAt: readyMerge.json().updatedAt });
     assert.equal(assignMilestone.statusCode, 200, assignMilestone.body);
     assert.equal(assignMilestone.json().milestone.id, milestones[0].id);
+    const checklist = [{ username: 'alex', completed: false }, { username: 'sam', completed: false }];
+    const requested = await editMerge({ reviewChecklist: checklist, expectedUpdatedAt: assignMilestone.json().updatedAt });
+    assert.equal(requested.statusCode, 200, requested.body);
+    assert.equal(requested.json().description, 'Document API pagination.\n\n# Needs Review\n- [ ] @alex\n- [ ] @sam');
+    assert.deepEqual(requested.json().reviewChecklist, checklist);
+    assert.equal(requested.json().reviewers[0].id, profiles.guest.id);
+    assert.deepEqual((await run('/api/personal', { token })).json().reviews[0].roles, ['Authored', 'Review requested']);
+    assert.deepEqual((await run('/api/personal/merges', { token: guest })).json().items[0].roles, ['Review requested']);
+    const completed = await editMerge({ reviewChecklist: [{ username: 'alex', completed: true }, { username: '123456', completed: false }],
+      expectedUpdatedAt: requested.json().updatedAt });
+    assert.equal(completed.statusCode, 200, completed.body);
+    assert.equal(completed.json().description, 'Document API pagination.\n\n# Needs Review\n- [ ] @123456\n- [x] @alex\n');
+    assert.equal((await run('/api/personal', { token })).json().counts.reviews, 0);
+    assert.equal((await run('/api/personal', { token: guest })).json().counts.reviews, 1);
     for (const [path, thread] of [[issueWork, 'fixture-issue-thread'], [mrWork, 'fixture-merge-thread']]) {
       const conversation = path + '/discussions';
       const comment = (payload: object, session = token) => run(conversation, { method: 'POST', token: session, origin: config.appUrl, payload });
