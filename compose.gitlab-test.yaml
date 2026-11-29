@@ -1,0 +1,74 @@
+name: prism-gitlab-test
+
+services:
+  gitlab:
+    image: ${GITLAB_TEST_IMAGE:-gitlab/gitlab-ce:19.6.2-ce.0}
+    hostname: gitlab
+    shm_size: 256m
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://127.0.0.1:${GITLAB_TEST_PORT:-8929}'
+        letsencrypt['enable'] = false
+        gitlab_kas['enable'] = false
+        prometheus_monitoring['enable'] = false
+        puma['worker_processes'] = 0
+    ports:
+      - "127.0.0.1:${GITLAB_TEST_PORT:-8929}:${GITLAB_TEST_PORT:-8929}"
+      # Prism shares GitLab's network namespace, so its port is published here.
+      - "127.0.0.1:${PRISM_TEST_PORT:-3300}:3000"
+    volumes:
+      - gitlab-config:/etc/gitlab
+      - gitlab-logs:/var/log/gitlab
+      - gitlab-data:/var/opt/gitlab
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "5", "http://127.0.0.1:${GITLAB_TEST_PORT:-8929}/-/readiness"]
+      start_period: 5m
+      interval: 10s
+      timeout: 6s
+      retries: 18
+
+  app:
+    profiles: [prism]
+    build: .
+    # Sharing loopback lets Prism and the browser use the same GitLab URL.
+    network_mode: service:gitlab
+    environment:
+      PRISM_APP_URL: http://127.0.0.1:${PRISM_TEST_PORT:-3300}
+      GITLAB_URL: http://127.0.0.1:${GITLAB_TEST_PORT:-8929}
+      GITLAB_CLIENT_ID: ${PRISM_TEST_CLIENT_ID:-}
+      GITLAB_CLIENT_SECRET: ${PRISM_TEST_CLIENT_SECRET:-}
+      PRISM_ENCRYPTION_KEY: ${PRISM_TEST_ENCRYPTION_KEY:-}
+      PRISM_GROUPS: ${PRISM_TEST_GROUPS:-[]}
+      DATABASE_URL: postgresql://prism:${PRISM_TEST_DB_PASSWORD:-}@db:5432/prism
+    depends_on:
+      gitlab:
+        condition: service_healthy
+        restart: true
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(response => { if (!response.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  db:
+    profiles: [prism]
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: prism
+      POSTGRES_USER: prism
+      POSTGRES_PASSWORD: ${PRISM_TEST_DB_PASSWORD:-}
+    volumes:
+      - prism-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "prism", "-d", "prism"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  gitlab-config:
+  gitlab-logs:
+  gitlab-data:
+  prism-db:
