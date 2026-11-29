@@ -4,12 +4,14 @@ import { rmSync } from 'node:fs';
 import { open, readFile, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
+import { epicDescription } from '../src/epics.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const envFile = '.env.gitlab-test.local';
 const lockFile = root + '.env.gitlab-test-setup.lock.local';
 const project = 'prism-gitlab-test';
 const groupPath = 'prism-demo-workspace';
+const gitlabOnly = process.argv.includes('--gitlab-only');
 const demo = { username: 'prism-demo', name: 'Alex Demo', email: 'alex@prism.example.test' };
 const teammate = { username: 'prism-teammate', name: 'Sam Demo', email: 'sam@prism.example.test' };
 const random = (bytes = 24) => randomBytes(bytes).toString('hex');
@@ -124,8 +126,7 @@ async function ensureProject(admin, group, path, name) {
 async function ensurePlanning(admin, group) {
   const labelsPath = `groups/${group.id}/labels`;
   const labels = await admin.list(labelsPath);
-  for (const [name, color] of [['epic: Platform refresh', '#694CC0'], ['epic: Developer experience', '#1068BF'],
-    ['In progress', '#145B95'], ['Bug', '#C21E36'], ['Documentation', '#0B6B52']]) {
+  for (const [name, color] of [['In progress', '#145B95'], ['Bug', '#C21E36'], ['Documentation', '#0B6B52']]) {
     if (!labels.some(label => label.name === name)) await admin.post(labelsPath, { name, color });
   }
 
@@ -139,14 +140,14 @@ async function ensurePlanning(admin, group) {
 async function ensureIssues(admin, platform, web, alex, sam, milestones, completing) {
   const [current, upcoming] = milestones;
   const fixtures = [
-    [platform, 'rate-limit', 'Implement API rate limiting', alex.id, current, 2, 'epic: Platform refresh,In progress'],
-    [platform, 'audit-log', 'Document audit log events', sam.id, current, 5, 'epic: Platform refresh,Documentation'],
-    [platform, 'request-tracing', 'Add request tracing to background jobs', null, upcoming, null, 'epic: Platform refresh'],
-    [platform, 'health-check', 'Publish the API health endpoint', alex.id, current, null, 'epic: Platform refresh', true],
-    [web, 'login-timeout', 'Fix the settings session timeout', alex.id, current, -2, 'Bug,epic: Developer experience'],
-    [web, 'keyboard', 'Improve keyboard navigation in the sidebar', alex.id, upcoming, 12, 'epic: Developer experience'],
-    [web, 'empty-state', 'Design the empty activity view', sam.id, null, null, 'epic: Developer experience'],
-    [web, 'onboarding', 'Update the onboarding checklist', sam.id, current, null, 'Documentation,epic: Developer experience', true],
+    [platform, 'rate-limit', 'Implement API rate limiting', alex.id, current, 2, 'In progress'],
+    [platform, 'audit-log', 'Document audit log events', sam.id, current, 5, 'Documentation'],
+    [platform, 'request-tracing', 'Add request tracing to background jobs', null, upcoming, null, ''],
+    [platform, 'health-check', 'Publish the API health endpoint', alex.id, current, null, '', true],
+    [web, 'login-timeout', 'Fix the settings session timeout', alex.id, current, -2, 'Bug'],
+    [web, 'keyboard', 'Improve keyboard navigation in the sidebar', alex.id, upcoming, 12, ''],
+    [web, 'empty-state', 'Design the empty activity view', sam.id, null, null, ''],
+    [web, 'onboarding', 'Update the onboarding checklist', sam.id, current, null, 'Documentation', true],
   ];
   const existing = new Map();
   for (const project of [platform, web]) {
@@ -163,6 +164,8 @@ async function ensureIssues(admin, platform, web, alex, sam, milestones, complet
       ...(milestone ? { milestone_id: milestone.id } : {}),
       ...(due !== null ? { due_date: timestamp(due) } : {}),
     });
+    const legacy = found?.labels.filter(label => ['epic: Platform refresh', 'epic: Developer experience'].includes(label));
+    if (legacy?.length) await admin.put(`${path}/${issue.iid}`, { remove_labels: legacy.join(',') });
     if (closed && issue.state !== 'closed' && (!found || completing)) await admin.put(`${path}/${issue.iid}`, { state_event: 'close' });
     seeded[key] = issue;
   }
@@ -177,6 +180,21 @@ async function ensureLink(admin, source, target) {
   }
 }
 
+async function ensureEpics(admin, platform, web, issues) {
+  const fixtures = [
+    [platform, 'platform-epic', 'Platform refresh', -6, 7, ['rate-limit', 'audit-log', 'request-tracing', 'health-check']],
+    [web, 'experience-epic', 'Developer experience', 8, 21, ['login-timeout', 'keyboard', 'empty-state', 'onboarding']],
+  ];
+  for (const [project, key, title, start, due, members] of fixtures) {
+    const path = `projects/${project.id}/issues`;
+    const existing = await admin.list(path, { scope: 'all' });
+    const epic = existing.find(issue => issue.description?.includes(marker(key))) ?? await admin.post(path, {
+      title, description: epicDescription(`Seeded for the Prism roadmap.\n\n${marker(key)}`, timestamp(start)), due_date: timestamp(due),
+    });
+    for (const member of members) await ensureLink(admin, epic, issues[member]);
+  }
+}
+
 async function ensureActivity(admin, base, sam, alex, platform, issue) {
   const notePath = `projects/${issue.project_id}/issues/${issue.iid}/notes`;
   const reviewBranch = 'prism-fixture/review-checklist';
@@ -184,8 +202,11 @@ async function ensureActivity(admin, base, sam, alex, platform, issue) {
   const [notes, requests] = await Promise.all([
     admin.list(notePath), admin.list(projectPath + '/merge_requests', { scope: 'all', source_branch: reviewBranch }),
   ]);
+  let request = requests[0];
+  const reviewNotes = item => `${projectPath}/merge_requests/${item.iid}/notes`;
   const mentionExists = notes.some(note => note.body.includes(marker('mention')));
-  if (mentionExists && requests.length) return;
+  const reviewCommentExists = request && (await admin.list(reviewNotes(request))).some(note => note.body.includes(marker('review-comment')));
+  if (mentionExists && reviewCommentExists) return;
 
   const credential = await admin.post(`users/${sam.id}/personal_access_tokens`, {
     name: 'Prism fixture activity setup', scopes: ['api'], expires_at: timestamp(1),
@@ -197,32 +218,35 @@ async function ensureActivity(admin, base, sam, alex, platform, issue) {
         body: `@${alex.username} could you review the sample audit log events?\n\n${marker('mention')}`,
       });
     }
-    if (!requests.length) {
+    if (!request) {
       if (!await author.get(projectPath + '/repository/branches/' + encodeURIComponent(reviewBranch), true)) {
         await author.post(projectPath + '/repository/commits', {
           branch: reviewBranch, start_branch: platform.default_branch, commit_message: 'Add demo review checklist',
           actions: [{ action: 'create', file_path: 'review-checklist.md', content: '# Review checklist\n\n- Check audit events.\n' }],
         });
       }
-      await author.post(projectPath + '/merge_requests', {
+      request = await author.post(projectPath + '/merge_requests', {
         title: 'Review the audit log checklist', source_branch: reviewBranch, target_branch: platform.default_branch,
         description: 'A sample review request for the Prism demo workspace.', reviewer_ids: [alex.id],
       });
     }
+    if (!reviewCommentExists) await author.post(reviewNotes(request), {
+      body: `Check that the correlation identifier appears in the response headers.\n\n${marker('review-comment')}`,
+    });
   } finally {
     await author.revoke().catch(() => console.error('The temporary activity token will expire tomorrow.'));
   }
 }
 
-async function ensureReadToken(admin, base, user, existing) {
+async function ensureDemoToken(admin, base, user, existing, scope) {
   if (existing) {
     try {
       const info = await gitlab(base, existing).get('personal_access_tokens/self');
-      if (info.active && info.user_id === user.id && info.scopes.length === 1 && info.scopes[0] === 'read_api') return existing;
+      if (info.active && info.user_id === user.id && info.scopes.length === 1 && info.scopes[0] === scope) return existing;
     } catch (error) { if (![401, 403, 404].includes(error.status)) throw error; }
   }
   const token = await admin.post(`users/${user.id}/personal_access_tokens`, {
-    name: 'Prism local Desktop demo', scopes: ['read_api'], expires_at: timestamp(30),
+    name: `Prism local Desktop demo (${scope})`, scopes: [scope], expires_at: timestamp(30),
   });
   return token.token;
 }
@@ -254,6 +278,15 @@ async function ensureOAuth(admin, state, callback) {
   }
 }
 
+async function ensureDesktopOAuth(admin, state) {
+  const name = 'Prism Local Desktop ' + state.PRISM_TEST_FIXTURE_ID;
+  const existing = (await admin.list('applications')).find(item => item.application_name === name);
+  const application = existing ?? await admin.post('applications', {
+    name, redirect_uri: 'http://127.0.0.1:48173/auth/callback', scopes: 'api', confidential: false,
+  });
+  state.PRISM_TEST_DESKTOP_CLIENT_ID = application.application_id;
+}
+
 async function setup() {
   const state = await readState();
   const gitlabPort = port(state, 'GITLAB_TEST_PORT', 8929);
@@ -281,7 +314,8 @@ async function setup() {
   if (!token) throw new Error('GitLab did not return the temporary setup token.');
   const admin = gitlab(base, token);
   try {
-    await ensureOAuth(admin, state, callback);
+    if (!gitlabOnly) await ensureOAuth(admin, state, callback);
+    await ensureDesktopOAuth(admin, state);
     const alex = await ensureUser(admin, demo, state.PRISM_TEST_DEMO_PASSWORD);
     const sam = await ensureUser(admin, teammate, state.PRISM_TEST_TEAMMATE_PASSWORD);
     const group = await ensureGroup(admin);
@@ -291,9 +325,11 @@ async function setup() {
     const web = await ensureProject(admin, group, 'web', 'Web Experience');
     const milestones = await ensurePlanning(admin, group);
     const issues = await ensureIssues(admin, platform, web, alex, sam, milestones, state.PRISM_TEST_FIXTURES_READY !== '1');
+    await ensureEpics(admin, platform, web, issues);
     await ensureLink(admin, issues['rate-limit'], issues['login-timeout']);
     await ensureActivity(admin, base, sam, alex, platform, issues['audit-log']);
-    state.PRISM_TEST_DEMO_TOKEN = await ensureReadToken(admin, base, alex, state.PRISM_TEST_DEMO_TOKEN);
+    state.PRISM_TEST_DEMO_TOKEN = await ensureDemoToken(admin, base, alex, state.PRISM_TEST_DEMO_TOKEN, 'read_api');
+    state.PRISM_TEST_DESKTOP_TOKEN = await ensureDemoToken(admin, base, alex, state.PRISM_TEST_DESKTOP_TOKEN, 'api');
     if (!groups.some(item => item.id === group.id)) groups.push({ id: group.id });
     state.PRISM_TEST_GROUPS = JSON.stringify(groups);
     state.PRISM_TEST_FIXTURES_READY = '1';
@@ -302,9 +338,11 @@ async function setup() {
     await admin.revoke().catch(() => console.error('The temporary setup token will expire tomorrow.'));
   }
 
-  console.error('Starting Prism with the seeded GitLab instance.');
-  compose(['--profile', 'prism', 'up', '-d', '--build', '--wait', '--wait-timeout', '180']);
-  console.log(`\nPrism      ${prism}\nGitLab     ${base}\nUsername   ${demo.username}\nPassword   ${state.PRISM_TEST_DEMO_PASSWORD}\nDesktop token (read_api)   ${state.PRISM_TEST_DEMO_TOKEN}\n\nSaved locally in ${envFile}.`);
+  if (!gitlabOnly) {
+    console.error('Starting Prism with the seeded GitLab instance.');
+    compose(['--profile', 'prism', 'up', '-d', '--build', '--wait', '--wait-timeout', '180']);
+  }
+  console.log(`\n${gitlabOnly ? '' : `Prism      ${prism}\n`}GitLab     ${base}\nUsername   ${demo.username}\nPassword   ${state.PRISM_TEST_DEMO_PASSWORD}\nDesktop token (api)   ${state.PRISM_TEST_DESKTOP_TOKEN}\nDesktop token (read_api)   ${state.PRISM_TEST_DEMO_TOKEN}\nDesktop OAuth application ID   ${state.PRISM_TEST_DESKTOP_CLIENT_ID}\n\nSaved locally in ${envFile}.`);
 }
 
 try {
