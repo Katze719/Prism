@@ -1,0 +1,87 @@
+name: Publish Prism release
+on:
+  workflow_run:
+    workflows: [Prism Desktop packages]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful desktop build run ID for an existing release tag
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event != 'pull_request' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: ${{ github.event.workflow_run.id || inputs.run_id }}
+    steps:
+      - name: Verify the build is for the release tag
+        id: build
+        shell: bash
+        run: |
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          workflow_id=$(gh api "repos/$GH_REPO/actions/workflows/desktop.yml" --jq .id)
+          build=$(gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN")
+          jq -e --arg repo "$GH_REPO" --argjson workflow "$workflow_id" '
+            .workflow_id == $workflow and .head_repository.full_name == $repo and
+            .status == "completed" and .conclusion == "success" and
+            (.event == "push" or .event == "workflow_dispatch")
+          ' <<< "$build" > /dev/null
+          tag=$(jq -er .head_branch <<< "$build")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag_sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
+          [[ "$tag_sha" == "$(jq -er .head_sha <<< "$build")" ]]
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - name: Download and verify the installers
+        env:
+          TAG: ${{ steps.build.outputs.tag }}
+        shell: bash
+        run: |
+          packages="$RUNNER_TEMP/prism-packages"
+          gh run download "$BUILD_RUN" --dir "$packages" \
+            --name prism-linux-x64 --name prism-windows-x64 --name prism-macos-universal
+          shopt -s globstar nullglob
+          for package in prism-linux-x64:deb prism-linux-x64:rpm prism-windows-x64:exe prism-macos-universal:dmg; do
+            matches=("$packages/${package%:*}"/**/*.${package#*:})
+            if [[ ${#matches[@]} != 1 || ! -s "${matches[0]}" || "${matches[0]##*/}" != *"${TAG#v}"* ]]; then
+              echo "Expected one installer for $TAG in $package" >&2
+              exit 1
+            fi
+            printf '%s\n' "${matches[0]}" >> "$RUNNER_TEMP/prism-assets"
+          done
+      - name: Publish the GitHub Release
+        env:
+          TAG: ${{ steps.build.outputs.tag }}
+        shell: bash
+        run: |
+          release="$RUNNER_TEMP/prism-release.json"
+          if ! gh release view "$TAG" --json assets,isDraft > "$release"; then
+            gh release create "$TAG" --title "Prism $TAG" --verify-tag --generate-notes --draft
+            gh release view "$TAG" --json assets,isDraft > "$release"
+          fi
+          while IFS= read -r asset; do
+            name=${asset##*/}
+            size=$(stat -c %s "$asset")
+            if ! jq -e --arg name "$name" --argjson size "$size" '
+              any(.assets[]; .name == $name and .size == $size)
+            ' "$release" > /dev/null; then
+              gh release upload "$TAG" "$asset"
+            fi
+          done < "$RUNNER_TEMP/prism-assets"
+          if jq -e .isDraft "$release" > /dev/null; then
+            gh release edit "$TAG" --draft=false
+          fi
+          gh release view "$TAG" --json url,isDraft,assets --jq '{url, isDraft, assets: [.assets[].name]}'
