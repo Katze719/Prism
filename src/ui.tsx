@@ -1,9 +1,9 @@
-import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, Tag, ListTodo } from 'lucide-react';
+import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, ListTodo } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { api } from './api.ts';
 import type { ActivityWeek, DetailRef, Epic, Issue, MergeRequest, Page, Person, TimelineItem, Todo, Workload } from './model.ts';
-import { isOverdue, issueKey, today } from './model.ts';
+import { isOverdue, issueKey } from './model.ts';
 
 const shortDate = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 export const dateLabel = (date: string | null) => date ? shortDate.format(new Date(date)) : '—';
@@ -184,11 +184,3 @@ export function ActivityChart({ weeks, medianDays }: { weeks: ActivityWeek[]; me
 export const issueTerm = (issue: Issue) => `${issue.project} · #${issue.iid}`;
 
 export const dependencyIcon = { related: Link2, blocks: ArrowRight, blocked_by: ArrowDown };
-
-export function IssueMeta({ issue }: { issue: Issue }) {
-  return <div className="issue-meta">
-    <span><Tag size={15} /><Tags values={issue.labels} /></span>
-    <span><CalendarDays size={15} />{issue.dueDate && issue.dueDate < today() && issue.state === 'opened' ? 'Overdue ' : 'Due '}{dateLabel(issue.dueDate)}</span>
-    <span><Layers3 size={15} />{issue.milestone?.title ?? 'No milestone'}</span>
-  </div>;
-}

@@ -142,6 +142,62 @@ export class DirectReader extends GitLabReader {
     return this.info.writable ? { ...work, ...await this.workPermissions(work) } : work;
   }
 
+  async workEditOptions(ref: WorkRef) {
+    if (!canEditMetadata(await this.work(ref))) throw new HttpError(403, 'Your GitLab role cannot edit this metadata.');
+    return this.workOptions(ref.projectId);
+  }
+
+  saveWork(ref: WorkRef, patch: WorkEdit) {
+    return this.serialize(ref.kind + issueKey(ref), async () => {
+      const changed = await this.editWork(await this.work(ref), patch);
+      this.recache();
+      return changed;
+    });
+  }
+
+  async comment(ref: WorkRef, body: string, thread?: string) {
+    this.writeAccess();
+    await this.postComment(ref, body, thread);
+  }
+
+  async saveComment(ref: WorkRef, thread: string, note: number, body: string) {
+    this.writeAccess();
+    await this.editComment(ref, thread, note, body);
+  }
+
+  async milestone(ref: MilestoneRef) {
+    const detail = await this.milestoneDetail(ref);
+    return { ...detail, editable: this.info.writable && await this.canEditMilestone(ref, (await this.user()).id) };
+  }
+
+  saveMilestone(ref: MilestoneRef, patch: MilestoneEdit) {
+    return this.serialize('milestone:' + ref.namespace + ':' + ref.ownerId + ':' + ref.id, async () => {
+      const current = await this.milestone(ref);
+      if (!current.editable) throw new HttpError(403, 'Your GitLab role cannot edit this milestone.');
+      sameTime(current.updatedAt, patch.expectedUpdatedAt);
+      if (patch.startDate && patch.dueDate && patch.startDate > patch.dueDate) throw new HttpError(422, 'The due date must be on or after the start date.');
+      const changed = await this.editMilestone(ref, patch, current.milestone.state);
+      this.recache();
+      return { ...changed, editable: true };
+    });
+  }
+
+  milestoneCatalog(group: number) {
+    return this.catalog.get(String(group), async () => {
+      const projects = await this.scope(group);
+      const [groupItems, projectItems] = await Promise.all([
+        group === 0 ? [] : this.groupMilestones(group).catch(error => { if (!denied(error)) throw error; return []; }),
+        mapLimit(projects, 4, async project => {
+          try { return await this.milestones(project.id); }
+          catch (error) { if (!denied(error)) throw error; return []; }
+        }),
+      ]);
+      return [...new Map([...groupItems, ...projectItems.flat()].map(item => [item.id, item])).values()]
+        .sort((a,b) => Number(a.state === 'closed') - Number(b.state === 'closed') ||
+          (a.dueDate ?? '9999').localeCompare(b.dueDate ?? '9999') || a.title.localeCompare(b.title));
+    });
+  }
+
   async detail(ref: IssueRef, group?: number): Promise<IssueDetail> {
     if (group !== undefined) await this.requireProject(group, ref.projectId);
     const issue = await this.issue(ref);

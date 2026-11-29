@@ -5,7 +5,7 @@ import fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Issue, MergeRequest, Person, Todo, Viewer } from '../src/model.ts';
-import { isMention, issueKey, pageOf, personalOverview } from '../src/model.ts';
+import { canEditMetadata, isMention, issueKey, pageOf, personalOverview } from '../src/model.ts';
 import { configuration, HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import { GitLab, GitLabError } from './gitlab.ts';
@@ -23,6 +23,15 @@ const filters = z.object({
 const scopeParams = z.object({ group: id });
 const issueParams = z.object({ projectId: id, iid: id });
 const scopedRef = scopeParams.extend(issueParams.shape);
+const workParams = issueParams.extend({ kind: z.enum(['issue', 'merge_request']) });
+const discussionId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+const commentText = z.string().max(50_000).refine(value => value.trim().length > 0);
+const milestoneParams = z.object({ namespace: z.enum(['project', 'group']), ownerId: id, id });
+const timestamp = z.iso.datetime({ offset: true });
+const detailsLimit = { bodyLimit: 350_000 };
+const documentFields = {
+  title: z.string().trim().min(1).max(255), description: z.string().max(50_000), expectedUpdatedAt: timestamp,
+};
 const epicInput = z.object({
   projectId: id, title: z.string().trim().min(1).max(255), description: z.string().max(50_000).default(''),
   startDate: z.iso.date().nullable().default(null), dueDate: z.iso.date().nullable().default(null),
@@ -316,6 +325,110 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     const { user, gitlab } = await authed(request);
     const { page, state, ...query } = filters.extend({ page: pagination, state: z.enum(['opened', 'closed']).optional() }).parse(request.query);
     return management.issues(group, user, gitlab, query, state, page);
+  });
+
+  app.get('/api/work/:kind/:projectId/:iid', async request => {
+    const ref = workParams.parse(request.params);
+    const { gitlab } = await authed(request);
+    const work = await gitlab.workDetail(ref);
+    return { ...work, ...await gitlab.workPermissions(work) };
+  });
+
+  app.get('/api/work/:kind/:projectId/:iid/edit-options', async request => {
+    const ref = workParams.parse(request.params);
+    const { gitlab } = await authed(request);
+    const work = await gitlab.workDetail(ref);
+    if (!canEditMetadata({ ...work, ...await gitlab.workPermissions(work) })) {
+      throw new HttpError(403, 'Your GitLab role cannot edit this metadata.');
+    }
+    return gitlab.workOptions(ref.projectId);
+  });
+
+  app.put('/api/work/:kind/:projectId/:iid', detailsLimit, async request => {
+    const ref = workParams.parse(request.params);
+    const { user, gitlab } = await authed(request);
+    const { group } = z.object({ group: id.optional() }).parse(request.query);
+    const patch = z.object({
+      title: documentFields.title.optional(), description: documentFields.description.optional(), expectedUpdatedAt: timestamp,
+      state: z.enum(['opened', 'closed']).optional(), draft: z.boolean().optional(),
+      dueDate: z.iso.date().nullable().optional(), startDate: z.iso.date().nullable().optional(),
+      labels: z.array(z.string().min(1).max(255)).max(1000).optional(),
+      assigneeIds: z.array(id).max(100).optional(), reviewerIds: z.array(id).max(100).optional(), milestoneId: id.nullable().optional(),
+    }).parse(request.body);
+    const updated = await store.lock(ref.kind === 'issue' ? `plan:${issueKey(ref)}` : `merge:${issueKey(ref)}`, async () => {
+      const current = await gitlab.workDetail(ref);
+      return gitlab.editWork({ ...current, ...await gitlab.workPermissions(current) }, patch);
+    });
+    if (ref.kind === 'issue') assigned.clear(); else mergeLists.clear();
+    if (group && ref.kind === 'issue') {
+      await management.refresh(group, user, gitlab).catch(() => app.log.warn({ group }, 'GitLab saved the issue. The group index will refresh.'));
+    }
+    return updated;
+  });
+
+  app.get('/api/work/:kind/:projectId/:iid/discussions', async request => {
+    const { gitlab } = await authed(request);
+    return gitlab.discussions(workParams.parse(request.params));
+  });
+
+  app.post('/api/work/:kind/:projectId/:iid/discussions', detailsLimit, async (request, reply) => {
+    const ref = workParams.parse(request.params);
+    const { gitlab, user } = await authed(request);
+    const { body, thread } = z.object({
+      body: commentText,
+      thread: discussionId.optional(),
+    }).parse(request.body);
+    attempt(`comment:${user.id}`, 60, 60_000);
+    await gitlab.postComment(ref, body, thread);
+    return reply.code(204).send();
+  });
+
+  app.put('/api/work/:kind/:projectId/:iid/discussions/:thread/notes/:note', detailsLimit, async (request, reply) => {
+    const { thread, note, ...ref } = workParams.extend({ thread: discussionId, note: id }).parse(request.params);
+    const { gitlab, user } = await authed(request);
+    const { body } = z.object({ body: commentText }).parse(request.body);
+    attempt(`comment:${user.id}`, 60, 60_000);
+    await gitlab.editComment(ref, thread, note, body);
+    return reply.code(204).send();
+  });
+
+  app.get('/api/groups/:group/milestones', async request => {
+    const { group } = scopeParams.parse(request.params);
+    const { gitlab, user } = await authed(request);
+    return management.milestoneCatalog(group, user, gitlab);
+  });
+
+  app.get('/api/milestones/:namespace/:ownerId/:id', async request => {
+    const ref = { kind: 'milestone' as const, ...milestoneParams.parse(request.params) };
+    const { gitlab, user } = await authed(request);
+    const [detail, editable] = await Promise.all([gitlab.milestoneDetail(ref), gitlab.canEditMilestone(ref, user.id)]);
+    return { ...detail, editable };
+  });
+
+  app.get('/api/milestones/:namespace/:ownerId/:id/items', async request => {
+    const ref = { kind: 'milestone' as const, ...milestoneParams.parse(request.params) };
+    const { gitlab } = await authed(request);
+    const detail = await gitlab.milestoneDetail(ref);
+    return gitlab.milestoneItems(ref, detail.milestone.title);
+  });
+
+  app.put('/api/milestones/:namespace/:ownerId/:id', detailsLimit, async request => {
+    const ref = { kind: 'milestone' as const, ...milestoneParams.parse(request.params) };
+    const { gitlab, user } = await authed(request);
+    const patch = z.object({ ...documentFields, startDate: z.iso.date().nullable(), dueDate: z.iso.date().nullable(),
+      state: z.enum(['active', 'closed']),
+    }).parse(request.body);
+    if (patch.startDate && patch.dueDate && patch.startDate > patch.dueDate) throw new HttpError(422, 'The due date must be on or after the start date.');
+    return store.lock(`milestone:${ref.namespace}:${ref.ownerId}:${ref.id}`, async () => {
+      const [current, editable] = await Promise.all([gitlab.milestoneDetail(ref), gitlab.canEditMilestone(ref, user.id)]);
+      if (!editable) throw new HttpError(403, 'Your GitLab role cannot edit this milestone.');
+      if (Date.parse(current.updatedAt) !== Date.parse(patch.expectedUpdatedAt)) {
+        throw new HttpError(409, 'This milestone changed in GitLab. Reload it before saving.');
+      }
+      const updated = await gitlab.editMilestone(ref, patch, current.milestone.state);
+      assigned.clear();
+      return { ...updated, editable };
+    });
   });
 
   app.get('/api/groups/:group/epics', async request => {

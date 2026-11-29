@@ -257,9 +257,92 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 
 .modal { max-width: calc(100vw - 24px); width: 535px; max-height: 88vh; padding: 0; background: #191b26; border: 1px solid #383b50; border-radius: 12px; color: var(--text); box-shadow: 0 20px 75px #000a; }
 .wide-modal { width: 690px; }
+.record-modal { width: 1120px; max-height: 92dvh; background: var(--bg); }
+.record-modal .modal-inner > header { position: sticky; top: 0; z-index: 1; background: var(--panel); }
+.record-content { padding: 25px clamp(15px, 3vw, 36px) 32px; display: grid; gap: 18px; }
+.record-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.record-heading-main, .record-main, .record-sidebar { min-width: 0; }
+.record-context, .record-subtitle, .record-branches, .record-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.record-context { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.record-context svg { color: var(--accent); }
+.record-context > span { color: var(--dim); }
+.record-heading h3 { margin: 5px 0 9px; font-size: clamp(22px, 3vw, 35px); line-height: 1.16; font-weight: 650; overflow-wrap: anywhere; }
+.record-heading h3 span { color: var(--dim); font-weight: 450; white-space: nowrap; }
+.record-subtitle { color: var(--muted); font-size: 13px; }
+.record-subtitle strong { color: var(--text); font-weight: 600; }
+.record-state { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 20px; background: #242633; color: var(--muted); font-size: 12px; font-weight: 650; }
+.record-state.opened, .record-state.active { background: #19332e; color: var(--green); }
+.record-state.closed { background: #3b2531; color: var(--red); }
+.record-state.merged { background: var(--accent-bg); color: var(--purple); }
+.record-branches { margin-top: 10px; color: var(--muted); }
+.record-branches code { padding: 2px 6px; border-radius: 5px; background: var(--accent-bg); color: var(--purple); overflow-wrap: anywhere; }
+.record-actions { flex: 0 0 auto; justify-content: end; }
+.record-back { justify-self: start; }
+.record-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 228px); align-items: start; gap: 22px; border-top: 1px solid var(--border); padding-top: 18px; }
+.record-main, .record-conversation, .record-editor { display: grid; gap: 13px; min-width: 0; }
+.record-sidebar { border-left: 1px solid var(--border); padding-left: 18px; }
+.record-sidebar section { display: grid; gap: 8px; padding: 12px 0; font-size: 13px; }
+.record-sidebar section:first-child { padding-top: 0; }
+.record-sidebar section + section { border-top: 1px solid var(--border); }
+.record-sidebar h4, .record-card h4 { color: var(--muted); font-size: 13px; font-weight: 660; }
+.record-sidebar .text-link { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.record-people { display: grid; gap: 6px; }
+.record-people li { display: flex; align-items: center; gap: 7px; }
+.record-card, .record-thread, .system-thread, .record-composer { border: 1px solid var(--border); border-radius: 9px; background: var(--panel); min-width: 0; }
+.record-card { padding: 14px 16px; }
+.record-card > h4 { margin-bottom: 9px; }
+.record-card > .epic-members { padding: 0; }
 .record-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); }
 .record-tabs button { display: inline-flex; align-items: center; gap: 6px; background: none; border: 0; border-bottom: 2px solid transparent; padding: 7px 10px; color: var(--muted); font-size: 13px; }
 .record-tabs button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.record-thread, .system-thread { overflow: hidden; }
+.record-note > header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 9px 12px; background: var(--panel-hover); color: var(--muted); font-size: 13px; }
+.record-note strong { color: var(--text); font-weight: 620; }
+.note-edit { margin-left: auto; width: 27px; height: 27px; }
+.record-note > .record-composer { border: 0; }
+.record-note + .record-note { border-top: 1px solid var(--border); }
+.record-note > .markdown { padding: 12px 14px; }
+.record-note.anchored-note { box-shadow: inset 3px 0 var(--accent); background: #211f37; }
+.system-thread .record-note > .markdown { color: var(--muted); font-size: 13px; }
+.record-reply { margin: 0 14px 12px; }
+.record-empty { color: var(--muted); font-size: 14px; }
+.note-badge { padding: 1px 6px; border: 1px solid #3b3d54; border-radius: 12px; font-size: 11px; }
+.note-path { padding: 6px 14px; border-bottom: 1px solid var(--border); color: var(--muted); overflow-wrap: anywhere; }
+.record-composer { display: grid; gap: 9px; padding: 10px 12px; }
+.record-thread > .record-composer { border-radius: 0; border-width: 1px 0 0; }
+.record-editor .form-actions, .record-composer .form-actions { justify-content: flex-end; }
+.record-description-field, .metadata-fields, .metadata-picker { display: grid; gap: 7px; min-width: 0; }
+.record-description-field > span { color: var(--muted); font-size: 13px; }
+.metadata-fields, .metadata-picker { border: 0; padding: 0; margin: 0; }
+.metadata-fields { gap: 13px; }
+.metadata-picker legend { padding: 0; margin-bottom: 5px; color: var(--muted); font-size: 13px; }
+.metadata-picker > input, .markdown-editor textarea { padding: 7px 8px; background: #11131c; border: 1px solid #323448; border-radius: 6px; color: var(--text); font: inherit; }
+.metadata-picker > input { width: 100%; min-width: 0; }
+.metadata-choices { display: grid; gap: 2px; max-height: 145px; overflow: auto; overscroll-behavior: contain; }
+.metadata-choices label { display: flex; align-items: center; gap: 6px; padding: 4px 2px; overflow-wrap: anywhere; }
+.metadata-choices input { width: auto; margin: 0; flex: none; accent-color: var(--accent); }
+.label-swatch { flex: 0 0 9px; height: 9px; border-radius: 50%; }
+.markdown-editor { min-width: 0; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }
+.markdown-editor textarea { display: block; width: calc(100% - 16px); margin: 6px 8px 8px; resize: vertical; font-size: 13px; }
+.markdown-tools { display: flex; flex-wrap: wrap; gap: 3px; padding: 5px 7px 0; }
+.markdown-tools button { width: 29px; height: 29px; }
+.markdown-preview { min-height: 85px; padding: 10px 12px; }
+.markdown { min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.markdown > * + * { margin-top: .65em; }
+.markdown a { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; }
+.markdown ul, .markdown ol { padding-left: 1.55em; }
+.markdown ul { list-style: disc; }
+.markdown blockquote { margin-left: 0; border-left: 3px solid #4d486a; padding-left: .7em; color: var(--muted); }
+.markdown pre { overflow: auto; padding: 9px 12px; background: #11131c; border: 1px solid var(--border); border-radius: 6px; }
+.markdown :not(pre) > code { padding: 2px 5px; border-radius: 5px; background: #222339; }
+.markdown table { display: block; overflow-x: auto; border-collapse: collapse; }
+.markdown td, .markdown th { border: 1px solid var(--border); padding: 4px 8px; }
+@media (max-width: 720px) {
+  .record-layout { grid-template-columns: minmax(0, 1fr); gap: 17px; }
+  .record-heading { flex-direction: column; }
+  .record-actions { justify-content: start; }
+  .record-sidebar { border-left: 0; border-top: 1px solid var(--border); padding: 11px 0 0; }
+}
 .modal::backdrop { background: #070811b8; backdrop-filter: blur(3px); }
 .modal-inner > header { padding: 9px 14px 9px 18px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #303244; }
 .modal h2 { font-size: 16px; font-weight: 680; }
@@ -270,7 +353,7 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .edit-form, .dependency-form, .settings-body section form { display: grid; gap: 10px; border-top: 1px solid var(--border); padding-top: 11px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
 form label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; font-weight: 590; min-width: 0; }
-form label input, form label select, form label textarea { min-width: 0; width: 100%; padding: 7px 8px; background: #11131c; border: 1px solid #323448; border-radius: 6px; color: var(--text); font: inherit; font-size: 13px; }
+form label input, form label textarea { min-width: 0; width: 100%; padding: 7px 8px; background: #11131c; border: 1px solid #323448; border-radius: 6px; color: var(--text); font: inherit; font-size: 13px; }
 form label textarea { resize: vertical; }
 .form-actions { display: flex; align-items: center; gap: 9px; }
 .form-actions .success { font-size: 13px; }

@@ -1,6 +1,7 @@
 import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
 import { isMention, isOverdue, issueKey, pageOf, timeline } from './model.ts';
 import { summarizeEpic } from './epics.ts';
+import { mergeRequestTitle } from './gitlab.ts';
 
 export const demoUser: Person = { id: 1, name: 'Alex Morgan', username: 'alex.morgan' };
 const sam: Person = { id: 2, name: 'Sam Rivera', username: 'sam.rivera' };
@@ -84,9 +85,120 @@ const epicMembers = new Map([
 ]);
 const membersOf = (ref: IssueRef) => issues.filter(issue => epicMembers.get(issueKey(ref))?.has(issueKey(issue)));
 const epicDescriptions = new Map<string, string>();
+const issueDescription = (issue: Issue) => issue.epic ? epicDescriptions.get(issueKey(issue)) ?? '' : issueKey(issue) === '10:284'
+  ? 'Enforce a per-tenant quota and return a retry header after the limit is reached.' : '';
+const issueSearchHit = (issue: Issue): SearchHit => ({
+  projectId: issue.projectId, iid: issue.iid, parent: 'issue', kind: issue.epic ? 'epic' : 'issue',
+  noteId: null, title: issue.title, url: issue.url, project: issue.project, snippet: issueDescription(issue),
+});
+const mergeSearchHits = merges.map((merge): SearchHit => ({
+  projectId: projects.find(project => project.name === merge.project)!.id, iid: merge.iid, parent: 'merge_request',
+  kind: 'merge_request', noteId: null, title: merge.title, url: merge.url, project: merge.project,
+  snippet: merge.id === 1 ? 'Add request IDs to the audit logging pipeline.' : '',
+}));
+const commentSearchHits: SearchHit[] = [
+  { ...issueSearchHit(issues[0]), kind: 'comment', noteId: 1, snippet: 'A burst allowance will keep integrations from hitting the throttling limit.' },
+  { ...mergeSearchHits[0], kind: 'comment', noteId: 2, snippet: 'Please verify telemetry still preserves the correlation ID.' },
+];
+const workKey = (ref: WorkRef) => `${ref.kind}:${issueKey(ref)}`;
+const descriptions = new Map<string, string>();
 const mergeStates = new Map<number, 'opened' | 'closed'>();
+const mergeMetadata = new Map<number, Pick<WorkDetail, 'labels' | 'assignees' | 'reviewers' | 'milestone'>>();
+const milestoneEdits = new Map<number, { description: string; updatedAt: string }>();
+let nextNote = 3;
+function demoNote(id: number, body: string, author: Person) {
+  return { id, body, author, createdAt: fromNow(0), updatedAt: fromNow(0), system: false, internal: false, resolved: false, resolvable: false };
+}
+const conversations = new Map<string, Discussion[]>(commentSearchHits.map(item => [
+  workKey({ ...item, kind: item.parent }), [{ id: String(item.noteId), notes: [demoNote(item.noteId!, item.snippet, sam)] }],
+]));
+
 export const demo = {
   viewer: (): Viewer => ({ user: demoUser, groups: [group], personalToken: demoToken, gitlabUrl: null }),
+  work: (ref: WorkRef): WorkDetail => {
+    const issue = ref.kind === 'issue' ? [...issues, ...demoEpics].find(item => issueKey(item) === issueKey(ref)) : undefined;
+    const merge = ref.kind === 'merge_request' ? merges.find(item => item.projectId === ref.projectId && item.iid === ref.iid) : undefined;
+    const item = issue ?? merge;
+    if (!item) throw new Error('This item is unavailable.');
+    const description = descriptions.get(workKey(ref)) ?? (issue ? issueDescription(issue) :
+      mergeSearchHits.find(hit => hit.iid === ref.iid && hit.projectId === ref.projectId)?.snippet ?? '');
+    return { ...ref, title: item.title, description, state: issue?.state ?? mergeStates.get(item.id) ?? 'opened',
+      project: item.project, projectPath: projects.find(project => project.id === ref.projectId)?.path ?? item.project, url: item.url,
+      author: demoUser, createdAt: issue?.createdAt ?? fromNow(-4), updatedAt: item.updatedAt, labels: issue?.labels ?? [],
+      assignees: issue?.assignees ?? [], reviewers: merge ? [nina] : [], milestone: issue?.milestone ?? null, dueDate: issue?.dueDate ?? null,
+      epic: issue?.epic, ...(merge && { ...mergeMetadata.get(merge.id),
+        branches: { source: 'feature/request-logging', target: 'main', draft: merge.draft } }),
+      editable: true, canComment: true, canPlan: Boolean(issue) };
+  },
+  workEditOptions: (_ref: WorkRef) => ({
+    labels: [...new Set(issues.flatMap(issue => issue.labels))].sort().map(name => ({ name, color: '#9a94ed' })),
+    people, milestones,
+  }),
+  editWork: (ref: WorkRef, patch: WorkEdit): WorkDetail => {
+    const current = demo.work(ref);
+    if (current.updatedAt !== patch.expectedUpdatedAt) throw new Error('This item changed. Reload it before saving.');
+    const now = fromNow(0);
+    if (patch.description !== undefined) descriptions.set(workKey(ref), patch.description);
+    const assignees = patch.assigneeIds ? people.filter(person => patch.assigneeIds!.includes(person.id)) : current.assignees;
+    const milestone = patch.milestoneId === undefined ? current.milestone : milestones.find(item => item.id === patch.milestoneId) ?? null;
+    const labels = patch.labels ?? current.labels;
+    if (ref.kind === 'issue') {
+      const records = current.epic ? demoEpics : issues;
+      const index = records.findIndex(item => issueKey(item) === issueKey(ref));
+      const item = records[index];
+      records[index] = { ...item, title: patch.title ?? item.title, updatedAt: now, state: patch.state ?? item.state,
+        labels, assignees, milestone,
+        dueDate: patch.dueDate === undefined ? item.dueDate : patch.dueDate,
+        epic: item.epic && { startDate: patch.startDate === undefined ? item.epic.startDate : patch.startDate } };
+    } else {
+      const index = merges.findIndex(item => item.projectId === ref.projectId && item.iid === ref.iid);
+      const item = merges[index];
+      const title = patch.title ?? item.title;
+      merges[index] = { ...item, title: patch.draft === undefined ? title : mergeRequestTitle(title, patch.draft),
+        draft: patch.draft ?? item.draft, updatedAt: now };
+      mergeMetadata.set(item.id, { labels, assignees, milestone,
+        reviewers: patch.reviewerIds ? people.filter(person => patch.reviewerIds!.includes(person.id)) : current.reviewers });
+      if (patch.state) mergeStates.set(item.id, patch.state);
+    }
+    return demo.work(ref);
+  },
+  discussions: (ref: WorkRef) => conversations.get(workKey(ref)) ?? [],
+  postComment: (ref: WorkRef, body: string, thread?: string) => {
+    demo.work(ref);
+    const key = workKey(ref);
+    const existing = conversations.get(key) ?? [];
+    const note = demoNote(nextNote++, body, demoUser);
+    if (thread && !existing.some(item => item.id === thread)) throw new Error('This conversation is unavailable.');
+    conversations.set(key, thread ? existing.map(item => item.id === thread ? { ...item, notes: [...item.notes, note] } : item) :
+      [...existing, { id: String(note.id), notes: [note] }]);
+  },
+  editComment: (ref: WorkRef, thread: string, id: number, body: string) => {
+    const key = workKey(ref);
+    const current = conversations.get(key) ?? [];
+    if (!current.some(item => item.id === thread && item.notes.some(note => note.id === id && note.author?.id === demoUser.id))) {
+      throw new Error('This comment cannot be edited.');
+    }
+    conversations.set(key, current.map(item => item.id === thread ? { ...item, notes: item.notes.map(note =>
+      note.id === id ? { ...note, body, updatedAt: fromNow(0) } : note) } : item));
+  },
+  milestones: () => [...milestones],
+  milestone: (ref: MilestoneRef) => {
+    const milestone = milestones.find(item => item.id === ref.id);
+    if (!milestone) throw new Error('This milestone is unavailable.');
+    const changes = milestoneEdits.get(ref.id);
+    return { milestone, description: changes?.description ?? 'Review and deliver the work planned for this sprint.',
+      updatedAt: changes?.updatedAt ?? fromNow(-7), editable: true };
+  },
+  milestoneItems: (ref: MilestoneRef) => ({ issues: issues.filter(issue => issue.milestone?.id === ref.id),
+    merges: ref.id === milestones[0].id ? merges.slice(0, 1) : [] }),
+  editMilestone: (ref: MilestoneRef, patch: MilestoneEdit) => {
+    const current = demo.milestone(ref);
+    const next = { ...current.milestone, title: patch.title, startDate: patch.startDate, dueDate: patch.dueDate, state: patch.state };
+    milestones[milestones.findIndex(item => item.id === ref.id)] = next;
+    issues = issues.map(item => item.milestone?.id === ref.id ? { ...item, milestone: next } : item);
+    milestoneEdits.set(ref.id, { description: patch.description, updatedAt: fromNow(0) });
+    return demo.milestone(ref);
+  },
   setPersonalToken: (token: boolean) => { demoToken = token; },
   setGroupToken: (indexed: boolean) => { group.indexed = indexed; },
   personal: (): PersonalOverview => {

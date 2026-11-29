@@ -3,9 +3,10 @@ import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, desktop, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
-import { DependencyPanel, IssueDialog, ItemDialog, SettingsDialog } from './dialogs.tsx';
-import type { Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, Person, Todo, Viewer } from './model.ts';
-import { issueKey } from './model.ts';
+import { DependencyPanel, ItemDialog, SettingsDialog } from './dialogs.tsx';
+import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, Person, Todo, Viewer } from './model.ts';
+import { issueKey, milestoneRef } from './model.ts';
+import { MilestoneDialog, WorkDialog } from './details.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { CreateEpicDialog, EpicMembers } from './roadmap.tsx';
 import { useResource } from './resource.ts';
@@ -26,6 +27,7 @@ const managementNav = [
   { id: 'workload', title: 'Team Workload', icon: Users },
   { id: 'analytics', title: 'Project Analytics', icon: Activity },
   { id: 'sprints', title: 'Sprint Planning', icon: CalendarDays },
+  { id: 'milestones', title: 'Milestones', icon: CalendarDays },
   { id: 'dependencies', title: 'Dependencies', icon: Link2 },
 ] as const;
 
@@ -177,9 +179,10 @@ function Header({ current, user, go, settings, menu }: {
 
 type ShowIssue = (issue: Issue, group?: Group) => void;
 type ShowItem = (item: Todo | MergeRequest) => void;
+type ShowRecord = (target: DetailRef, noteId?: number) => void;
 
-function Personal({ view, user, go, onIssue, onItem, revision }: {
-  view: View; user: Person; go: (view: View) => void; onIssue: ShowIssue; onItem: ShowItem; revision: number;
+function Personal({ view, user, go, onIssue, onItem, onRecord, revision }: {
+  view: View; user: Person; go: (view: View) => void; onIssue: ShowIssue; onItem: ShowItem; onRecord: ShowRecord; revision: number;
 }) {
   const [page, setPage] = useState(1);
   const [draft, setDraft] = useState('');
@@ -228,7 +231,7 @@ function Personal({ view, user, go, onIssue, onItem, revision }: {
       </div>
       <div className="dashboard-grid bottom-grid">
         <Card title="My Timeline" icon={CalendarDays} action={<TextLink onClick={() => go('timeline')}>Full timeline</TextLink>}>
-          <Timeline items={data.timeline.slice(0, 3)} />
+          <Timeline items={data.timeline.slice(0, 3)} onNavigate={onRecord} />
         </Card>
         <Card title="Review Queue" icon={GitPullRequest} action={<TextLink onClick={() => go('merges')}>View all</TextLink>}>
           <MRList items={data.reviews.slice(0, 2)} onMerge={onItem} />
@@ -262,7 +265,7 @@ function Personal({ view, user, go, onIssue, onItem, revision }: {
   return <><Title title="My Timeline" detail="Due dates and recent activity from your personal workspace." />
     <ErrorNotice error={personal.error} retry={personal.reload} /><Card title="Timeline" icon={CalendarDays}
       action={<div className="segments" aria-label="Timeline filter">{(['all', 'upcoming', 'activity'] as const).map(kind => <button type="button" key={kind} aria-pressed={timelineKind === kind} onClick={() => setTimelineKind(kind)}>{kind === 'all' ? 'All' : kind === 'upcoming' ? 'Due dates' : 'Activity'}</button>)}</div>}>
-      {data ? <Timeline items={data.timeline.filter(item => timelineKind === 'all' || ((item.kind === 'issue' || item.kind === 'milestone') === (timelineKind === 'upcoming')))} /> : !personal.error && <Pending />}
+      {data ? <Timeline items={data.timeline.filter(item => timelineKind === 'all' || ((item.kind === 'issue' || item.kind === 'milestone') === (timelineKind === 'upcoming')))} onNavigate={onRecord} /> : !personal.error && <Pending />}
     </Card></>;
 }
 
@@ -272,12 +275,13 @@ const managementDetails: Record<string, string> = {
   workload: 'See open, overdue, and unassigned issues across the team.',
   analytics: 'Follow issue creation and closures over the last eight calendar weeks.',
   sprints: 'Assign issues and plan work with GitLab milestones.',
+  milestones: 'Open group and project milestones to review dates and linked work.',
   dependencies: 'Explore issue relationships and manage blockers across projects.',
 };
 
-function Management({ view, group, groups, onGroup, go, onIssue, revision, selectedEpic, onEpic, direct }: {
+function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revision, selectedEpic, onEpic, direct }: {
   view: View; group: Group; groups: Group[]; onGroup: (id: number) => void; go: (view: View) => void; onIssue: ShowIssue; revision: number;
-  selectedEpic?: IssueRef; onEpic: (epic: Epic) => void;
+  selectedEpic?: IssueRef; onEpic: (epic: Epic) => void; onRecord: ShowRecord;
   direct?: Viewer['direct'];
 }) {
   const [filters, setFilters] = useState<Filters>({});
@@ -303,7 +307,8 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision, selec
   }, [draft]);
 
   const key = `${group.id}:${JSON.stringify(filters)}:${revision}`;
-  const data = useResource(key, () => api.management(group.id, filters));
+  const data = useResource(key, () => api.management(group.id, filters), view !== 'milestones');
+  const catalog = useResource(`milestones:${group.id}:${revision}`, () => api.milestones(group.id), view === 'milestones');
   const epics = useResource(`epics:${group.id}:${revision}`, () => api.epics(group.id), view === 'overview' || view === 'roadmap');
   const epic = useResource(`epic:${selectedEpic && issueKey(selectedEpic)}:${revision}`, () => api.epic(group.id, selectedEpic!), view === 'roadmap' && Boolean(selectedEpic));
   const hasTable = view === 'sprints' || view === 'dependencies' || filters.assignee !== undefined && view === 'workload';
@@ -318,6 +323,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision, selec
   useEffect(() => { if (data.denied) { setPool(undefined); setSelected(undefined); } }, [data.denied]);
 
   const refresh = async () => {
+    if (view === 'milestones') { catalog.reload(); return; }
     setRefreshing(true); setRefreshError('');
     try { await api.management(group.id, filters, true); data.reload(); issues.reload(); epics.reload(); epic.reload(); }
     catch (value) { setRefreshError(errorMessage(value)); }
@@ -339,7 +345,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision, selec
       {view === 'roadmap' && (!direct || direct.writable) && <button className="button primary" type="button" disabled={!projects.length} onClick={() => setCreatingEpic(true)}><Plus size={16} /> New epic</button>}
       <button className="icon-button border" type="button" aria-label="Refresh management data" onClick={() => void refresh()} disabled={refreshing}><RefreshCw className={refreshing ? 'spin' : ''} size={16} /></button>
     </Title>
-    {view !== 'roadmap' && <div className="filter-bar">
+    {view !== 'roadmap' && view !== 'milestones' && <div className="filter-bar">
       <Dropdown label="Filter by project" caption="Project" value={filters.project ?? ''}
         options={[{ value: '', label: 'All projects' }, ...projects.map(project => ({ value: project.id, label: project.path }))]}
         onChange={project => filter({ project: project || undefined })} />
@@ -354,7 +360,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision, selec
     <ErrorNotice error={data.error ?? refreshError} retry={() => void refresh()} />
     {overview?.sync.state === 'stale' && <Notice>Showing the last synchronized data. A refresh is in progress.</Notice>}
     {overview?.sync.state === 'loading' && <Notice>GitLab data is loading. This view updates automatically.</Notice>}
-    {!overview && !data.error && <Pending />}
+    {!overview && !data.error && view !== 'milestones' && <Pending />}
     {overview && view === 'overview' && <>
       <div className="stats">
         <Stat icon={CircleDot} tone="blue" label="Open issues" value={overview.counts.open} detail="Across selected projects" onClick={() => go('sprints')} />
@@ -382,7 +388,8 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision, selec
       </Card>
       {selectedEpic && <Card title={epic.data?.epic.title ?? 'Epic issues'} icon={ListTodo}>
         <ErrorNotice error={epic.error} retry={epic.reload} />
-        {epic.data ? <EpicMembers key={issueKey(selectedEpic)} group={group} detail={epic.data} onIssue={issueAction} onChange={refreshEpic} /> : !epic.error && <Pending />}
+        {epic.data ? <EpicMembers key={issueKey(selectedEpic)} group={group} detail={epic.data} onIssue={issueAction} onChange={refreshEpic}
+          onDetails={() => onRecord({ kind: 'issue', projectId: selectedEpic.projectId, iid: selectedEpic.iid })} /> : !epic.error && <Pending />}
       </Card>}
       {creatingEpic && <CreateEpicDialog group={group} projects={projects} close={() => setCreatingEpic(false)} onCreate={created => {
         setCreatingEpic(false); onEpic(created); refreshEpic();
@@ -392,6 +399,19 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision, selec
       <WorkloadList workload={overview.workload} onPerson={id => filter({ assignee: id })} />
     </Card>}
     {overview && view === 'analytics' && <Card title="Issue activity" icon={Activity}><ActivityChart weeks={overview.activity} medianDays={overview.medianDays} /></Card>}
+    {view === 'milestones' && <Card title="GitLab milestones" icon={CalendarDays}>
+      <ErrorNotice error={catalog.error} retry={catalog.reload} />
+      {!catalog.data && !catalog.error && <Pending />}
+      {catalog.data?.length === 0 && <Empty icon={CalendarDays} title="No milestones yet" />}
+      {catalog.data && <ul className="feed">{catalog.data.map(item => {
+        const ref = milestoneRef(item);
+        return <li key={item.id}><button className="feed-row" type="button" disabled={!ref} onClick={() => ref && onRecord(ref)}>
+          <span className="event-icon purple"><CalendarDays size={16} /></span>
+          <span className="feed-text"><strong>{item.title}</strong><small>{item.scope?.namespace === 'group' ? 'Group milestone' : 'Project milestone'} · {item.state === 'closed' ? 'Closed' : 'Active'}</small></span>
+          <span className="feed-time">{dateLabel(item.dueDate)}</span><ChevronRight className="row-chevron" size={15} />
+        </button></li>;
+      })}</ul>}
+    </Card>}
     {hasTable && <div className={view === 'dependencies' ? 'dashboard-grid dependency-grid' : undefined}>
       <Card title={view === 'sprints' ? 'Sprint issues' : view === 'dependencies' ? 'Find an issue' : 'Matching issues'} icon={view === 'dependencies' ? Link2 : ListTodo}
         action={<div className="table-actions">{['sprints', 'workload'].includes(view) && <label className="checkbox"><input type="checkbox" checked={showClosed} onChange={event => { setShowClosed(event.target.checked); setPage(1); }} /> Include closed</label>}
@@ -415,7 +435,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const [epicSelection, setEpicSelection] = useState<{ group: number; ref: IssueRef }>();
   const [mobile, setMobile] = useState(false);
   const [dialog, setDialog] = useState<'settings'>();
-  const [issue, setIssue] = useState<{ issue: Issue; group?: Group }>();
+  const [history, setHistory] = useState<{ target: DetailRef; noteId?: number; group?: Group }[]>([]);
   const [item, setItem] = useState<Todo | MergeRequest>();
   const [revision, setRevision] = useState(0);
 
@@ -426,7 +446,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   useEffect(() => { void reloadViewer(); }, []);
   useEffect(() => {
     const handleHash = () => setCurrent(readLocation());
-    const handleExpiry = () => { setIssue(undefined); setItem(undefined); setDialog(undefined); setEpicSelection(undefined); void reloadViewer(); };
+    const handleExpiry = () => { setHistory([]); setItem(undefined); setDialog(undefined); setEpicSelection(undefined); void reloadViewer(); };
     window.addEventListener('hashchange', handleHash);
     window.addEventListener('prism-session-expired', handleExpiry);
     return () => { window.removeEventListener('hashchange', handleHash); window.removeEventListener('prism-session-expired', handleExpiry); };
@@ -437,7 +457,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     window.scrollTo(0, 0);
   };
   const logout = async () => {
-    try { await api.logout(); setDialog(undefined); setIssue(undefined); setItem(undefined); void reloadViewer(); }
+    try { await api.logout(); setDialog(undefined); setHistory([]); setItem(undefined); void reloadViewer(); }
     catch (value) { setError(errorMessage(value)); }
   };
   if (!viewer) return <main className="login-shell">{error || switchMode ? <div className="login-card"><Brand />
@@ -451,7 +471,23 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     : <Login gitlabUrl={viewer.gitlabUrl} onLogin={() => void reloadViewer()} switchMode={switchMode} />;
   const group = viewer.groups.find(value => value.id === groupId) ?? viewer.groups[0];
   const recordGroup = direct && current.space === 'personal' ? viewer.groups.find(value => value.id === 0) ?? group : group;
-  const showIssue: ShowIssue = (value, scope) => setIssue({ issue: value, group: scope ?? recordGroup });
+  const openRecord: ShowRecord = (target, noteId) => { setItem(undefined); setHistory([{ target, noteId, group: recordGroup }]); };
+  const showIssue: ShowIssue = (value, scope) => {
+    setItem(undefined);
+    setHistory([{ target: { kind: 'issue', projectId: value.projectId, iid: value.iid }, group: scope ?? recordGroup }]);
+  };
+  const showItem: ShowItem = value => {
+    if ('author' in value && value.ref) { openRecord(value.ref, value.noteId); return; }
+    if ('roles' in value && value.projectId) { openRecord({ kind: 'merge_request', projectId: value.projectId, iid: value.iid }); return; }
+    setItem(value);
+  };
+  const record = history.at(-1);
+  const detailNavigation = {
+    close: () => setHistory([]),
+    back: history.length > 1 ? () => setHistory(stack => stack.slice(0, -1)) : undefined,
+    onNavigate: (target: DetailRef) => setHistory(stack => [...stack, { target, group: record?.group ?? group }]),
+    onChange: () => setRevision(value => value + 1),
+  };
   const openSettings = () => { setMobile(false); setDialog('settings'); };
 
   return <div className="app-shell">
@@ -460,8 +496,8 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
       <Header current={current} user={viewer.user} go={go} settings={openSettings} menu={() => setMobile(true)} />
       <main className="workspace-content" id="workspace">
         {error && <ErrorNotice error={error} retry={() => void reloadViewer()} />}
-        {current.space === 'personal' ? <Personal key={current.view} view={current.view} user={viewer.user} go={go} onIssue={showIssue} onItem={setItem} revision={revision} /> :
-          group ? <Management key={`${viewer.user.id}:${group.id}:${current.view}`} view={current.view} group={group} groups={viewer.groups} onGroup={setGroupId} go={go} onIssue={showIssue} revision={revision} direct={viewer.direct}
+        {current.space === 'personal' ? <Personal key={current.view} view={current.view} user={viewer.user} go={go} onIssue={showIssue} onItem={showItem} onRecord={openRecord} revision={revision} /> :
+          group ? <Management key={`${viewer.user.id}:${group.id}:${current.view}`} view={current.view} group={group} groups={viewer.groups} onGroup={setGroupId} go={go} onIssue={showIssue} onRecord={openRecord} revision={revision} direct={viewer.direct}
             selectedEpic={epicSelection?.group === group.id ? epicSelection.ref : undefined} onEpic={epic => {
               setEpicSelection({ group: group.id, ref: epic });
               if (current.view !== 'roadmap') go('roadmap');
@@ -469,9 +505,12 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
             <><Title title="Management Workspace" detail="Plan work across your GitLab groups." /><Card title="Groups" icon={Users}><Empty icon={Users} title="No configured groups are visible" detail="Ask your Prism administrator to configure a GitLab group your account can access." /></Card></>}
       </main>
     </div>
-    {issue && <IssueDialog issue={issue.issue} group={issue.group} close={() => setIssue(undefined)} onChange={() => setRevision(value => value + 1)} />}
+    {record && (record.target.kind === 'milestone' ?
+      <MilestoneDialog key={JSON.stringify(record.target)} target={record.target} {...detailNavigation} /> :
+      <WorkDialog key={JSON.stringify([record.target, record.noteId])} target={record.target} noteId={record.noteId} group={record.group}
+        viewerId={viewer.user.id} {...detailNavigation} />)}
     {dialog === 'settings' && <SettingsDialog viewer={viewer} activeGroup={group} close={() => setDialog(undefined)} onChange={async () => {
-      if (direct) { setIssue(undefined); setItem(undefined); setEpicSelection(undefined); }
+      if (direct) { setHistory([]); setItem(undefined); setEpicSelection(undefined); }
       await reloadViewer(); setRevision(n => n + 1);
     }} onLogout={() => void logout()} switchMode={switchMode} />}
     {item && <ItemDialog item={item} close={() => setItem(undefined)} />}

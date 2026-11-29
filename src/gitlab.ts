@@ -79,6 +79,12 @@ export const asMilestone = (raw: RawMilestone): Milestone => ({
 export const workPath = (ref: WorkRef) => `projects/${ref.projectId}/${ref.kind === 'issue' ? 'issues' : 'merge_requests'}/${ref.iid}`;
 export const milestonePath = (ref: MilestoneRef) => `${ref.namespace}s/${ref.ownerId}/milestones/${ref.id}`;
 
+export function mergeRequestTitle(title: string, draft: boolean) {
+  const prefix = /^(?:draft:\s*|\[draft\]\s*|\(draft\)\s*|wip:\s*|\[wip\]\s*|\(wip\)\s*)+/i;
+  if (!draft) return title.replace(prefix, '');
+  return prefix.test(title) ? title : `Draft: ${title}`;
+}
+
 function listHeaders(response: { headers: Headers }, length: number, size: number, keyset: boolean) {
   const next = response.headers.get('link')?.match(/<([^>]+)>;\s*rel="?next"?/)?.[1];
   const knownNext = response.headers.get('x-next-page');
@@ -244,6 +250,49 @@ export abstract class GitLabReader {
     return this.normalizeWork(ref, await this.rest<RawIssue | RawMerge>(workPath(ref)));
   }
 
+  private normalizeDiscussion(raw: RawDiscussion): Discussion {
+    return { id: raw.id, notes: raw.notes.map((note): DiscussionNote => {
+      const path = note.position?.new_path || note.position?.old_path;
+      return {
+        id: note.id, body: note.body, author: note.author ? asPerson(note.author) : null,
+        createdAt: note.created_at, updatedAt: note.updated_at, system: Boolean(note.system),
+        internal: Boolean(note.internal || note.confidential), resolved: Boolean(note.resolved), resolvable: Boolean(note.resolvable),
+        ...(path ? { position: { path, line: note.position?.new_line ?? note.position?.old_line ?? null } } : {}),
+      };
+    }) };
+  }
+
+  async discussions(ref: WorkRef) {
+    const rows = await this.all<RawDiscussion>(workPath(ref) + '/discussions');
+    return rows.map(row => this.normalizeDiscussion(row)).filter(row => row.notes.length)
+      .sort((a, b) => a.notes[0].createdAt.localeCompare(b.notes[0].createdAt));
+  }
+
+  async discussion(ref: WorkRef, thread: string) {
+    return this.normalizeDiscussion(await this.rest<RawDiscussion>(workPath(ref) + '/discussions/' + encodeURIComponent(thread)));
+  }
+
+  normalizeMilestoneDetail(ref: MilestoneRef, raw: RawMilestone): MilestoneDetail {
+    return { milestone: { ...this.normalizeMilestone(raw), scope: { namespace: ref.namespace, ownerId: ref.ownerId } },
+      description: raw.description ?? '', updatedAt: raw.updated_at ?? '', editable: false };
+  }
+
+  async milestoneDetail(ref: MilestoneRef) {
+    return this.normalizeMilestoneDetail(ref, await this.rest<RawMilestone>(milestonePath(ref)));
+  }
+
+  async milestoneItems(ref: MilestoneRef, title: string): Promise<MilestoneItems> {
+    const root = `${ref.namespace}s/${ref.ownerId}`;
+    const [issues, merges] = await Promise.all([
+      this.all<RawIssue>(root + '/issues', { milestone: title, scope: 'all' }),
+      this.all<RawMerge>(root + '/merge_requests', { milestone: title, scope: 'all' }),
+    ]);
+    return {
+      issues: issues.filter(issue => issue.milestone?.id === ref.id && !issue.moved_to_id).map(issue => this.normalizeIssue(issue)),
+      merges: merges.filter(merge => merge.milestone?.id === ref.id).map(merge => this.normalizeMerge(merge)),
+    };
+  }
+
   async personalIssues(options: { all: true }): Promise<Issue[]>;
   async personalIssues(options?: { q?: string; page?: number }): Promise<Page<Issue>>;
   async personalIssues(options: { q?: string; page?: number; all?: boolean } = {}) {
@@ -345,6 +394,93 @@ export abstract class GitLabReader {
     if (result.data.errors?.length) throw new HttpError(502, 'GitLab could not check item permissions.');
     const permissions = result.data.data?.project?.item?.userPermissions;
     return { editable: Boolean(permissions?.[edit]), canComment: Boolean(permissions?.createNote), canPlan: Boolean(permissions?.adminIssue) };
+  }
+
+  async workOptions(project: number): Promise<WorkOptions> {
+    const [labels, people, milestones] = await Promise.all([
+      this.projectLabels(project), this.assignees(project), this.milestones(project),
+    ]);
+    return { labels, people, milestones };
+  }
+
+  private async projectLabels(project: number) {
+    const labels = await this.all<{ name: string; color: string; archived?: boolean }>(`projects/${project}/labels`, { include_ancestor_groups: true });
+    return labels.filter(label => !label.archived).map(({ name, color }) => ({ name, color }));
+  }
+
+  async editWork(work: WorkDetail, patch: WorkEdit) {
+    if (!work.editable) throw new HttpError(403, 'Your GitLab role cannot edit this item.');
+    if (Date.parse(work.updatedAt) !== Date.parse(patch.expectedUpdatedAt)) {
+      throw new HttpError(409, 'This item changed in GitLab. Reload it before saving.');
+    }
+    if (patch.state && !['opened', 'closed'].includes(work.state)) throw new HttpError(422, 'This merge request cannot change its state.');
+    if (patch.draft !== undefined && (work.kind !== 'merge_request' || work.state !== 'opened')) {
+      throw new HttpError(422, 'Only open merge requests can change their draft status.');
+    }
+    if (patch.reviewerIds !== undefined && work.kind !== 'merge_request') throw new HttpError(422, 'Only merge requests have reviewers.');
+    if ((patch.labels || patch.assigneeIds || patch.reviewerIds || patch.milestoneId !== undefined) && !canEditMetadata(work)) {
+      throw new HttpError(403, 'Your GitLab role cannot edit this metadata.');
+    }
+    const start = patch.startDate === undefined ? work.epic?.startDate : patch.startDate;
+    const due = patch.dueDate === undefined ? work.dueDate : patch.dueDate;
+    if ((patch.startDate !== undefined || patch.dueDate !== undefined) && start && due && start > due) {
+      throw new HttpError(422, 'The due date must be on or after the start date.');
+    }
+    const stateEvent = patch.state && patch.state !== work.state ? patch.state === 'closed' ? 'close' : 'reopen' : undefined;
+    const description = work.epic && (patch.description !== undefined || patch.startDate !== undefined) ?
+      epicDescription(patch.description ?? work.description, start ?? null) : patch.description;
+    const title = patch.draft === undefined ? patch.title : mergeRequestTitle(patch.title ?? work.title, patch.draft);
+    if (title !== undefined && (!title.trim() || title.length > 255)) {
+      throw new HttpError(422, 'The title must contain between 1 and 255 characters, including any draft prefix.');
+    }
+    const labels = patch.labels && new Set(patch.labels);
+    const add = labels ? [...labels].filter(label => !work.labels.includes(label)) : [];
+    const remove = labels ? work.labels.filter(label => !labels.has(label)) : [];
+    if ([...add, ...remove].some(label => label.includes(','))) throw new HttpError(422, 'GitLab cannot change labels containing a comma through this editor.');
+    if (add.length) {
+      const names = new Set((await this.projectLabels(work.projectId)).map(label => label.name));
+      if (add.some(label => !names.has(label))) throw new HttpError(422, 'Choose labels from the project or its parent groups.');
+    }
+    const fields = {
+      title, description, state_event: stateEvent,
+      due_date: work.kind === 'issue' ? patch.dueDate : undefined,
+      add_labels: add.length ? add.join(',') : undefined,
+      remove_labels: remove.length ? remove.join(',') : undefined,
+      assignee_ids: patch.assigneeIds,
+      reviewer_ids: patch.reviewerIds,
+      milestone_id: patch.milestoneId === null ? 0 : patch.milestoneId,
+    };
+    if (Object.values(fields).every(value => value === undefined)) return work;
+    const raw = await this.rest<RawIssue | RawMerge>(workPath(work), {}, 'PUT', fields);
+    const { editable, canComment, canPlan } = work;
+    return { ...this.normalizeWork(work, raw), editable, canComment, canPlan };
+  }
+
+  async postComment(ref: WorkRef, body: string, thread?: string) {
+    const path = workPath(ref) + '/discussions';
+    await this.rest(thread ? `${path}/${encodeURIComponent(thread)}/notes` : path, {}, 'POST', { body });
+  }
+
+  async editComment(ref: WorkRef, thread: string, note: number, body: string) {
+    await this.rest(`${workPath(ref)}/discussions/${encodeURIComponent(thread)}/notes/${note}`, {}, 'PUT', { body });
+  }
+
+  async canEditMilestone(ref: MilestoneRef, user: number) {
+    try {
+      const member = await this.rest<{ access_level: number }>(`${ref.namespace}s/${ref.ownerId}/members/all/${user}`);
+      return member.access_level >= 15;
+    } catch (error) {
+      if (error instanceof GitLabError && [403, 404].includes(error.status)) return false;
+      throw error;
+    }
+  }
+
+  async editMilestone(ref: MilestoneRef, patch: MilestoneEdit, currentState: string | undefined) {
+    const raw = await this.rest<RawMilestone>(milestonePath(ref), {}, 'PUT', {
+      title: patch.title, description: patch.description, start_date: patch.startDate, due_date: patch.dueDate,
+      ...(currentState !== patch.state && { state_event: patch.state === 'closed' ? 'close' : 'activate' }),
+    });
+    return this.normalizeMilestoneDetail(ref, raw);
   }
 
   async groupMilestones(group: number) {

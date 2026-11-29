@@ -49,6 +49,8 @@ const params = (values: object) => {
   return query ? `?${query}` : '';
 };
 const refPath = ({ projectId, iid }: IssueRef) => `${projectId}/${iid}`;
+const workPath = (ref: WorkRef) => `/api/work/${ref.kind}/${refPath(ref)}`;
+const milestonePath = (ref: MilestoneRef) => `/api/milestones/${ref.namespace}/${ref.ownerId}/${ref.id}`;
 const sample = () => import('./demo.ts').then(module => module.demo);
 const local = () => import('./standalone.ts').then(module => module.standalone);
 
@@ -68,6 +70,32 @@ export const api = {
   connectDirectOauth: async (url: string, clientId: string) => (await local()).connectOauth(url, clientId),
   cancelDirectOauth: async () => (await local()).cancelOauth(),
   viewer: async () => direct() ? (await local()).viewer() : isDemo ? (await sample()).viewer() : request<Viewer>('/api/viewer'),
+  work: async (ref: WorkRef) => direct() ? directRead(client => client.work(ref)) :
+    isDemo ? (await sample()).work(ref) : request<WorkDetail>(workPath(ref)),
+  workEditOptions: async (ref: WorkRef) => direct() ? directRead(client => client.workEditOptions(ref)) :
+    isDemo ? (await sample()).workEditOptions(ref) : request<WorkOptions>(workPath(ref) + '/edit-options'),
+  editWork: async (ref: WorkRef, patch: WorkEdit, group?: number) => direct() ? directRead(client => client.saveWork(ref, patch)) : isDemo ? (await sample()).editWork(ref, patch) :
+    request<WorkDetail>(workPath(ref) + params({ group }), 'PUT', patch),
+  discussions: async (ref: WorkRef) => direct() ? directRead(client => client.discussions(ref)) :
+    isDemo ? (await sample()).discussions(ref) : request<Discussion[]>(workPath(ref) + '/discussions'),
+  postComment: async (ref: WorkRef, body: string, thread?: string) => {
+    if (direct()) return directRead(client => client.comment(ref, body, thread));
+    if (isDemo) return (await sample()).postComment(ref, body, thread);
+    await request(workPath(ref) + '/discussions', 'POST', { body, thread });
+  },
+  editComment: async (ref: WorkRef, thread: string, note: number, body: string) => {
+    if (direct()) return directRead(client => client.saveComment(ref, thread, note, body));
+    if (isDemo) return (await sample()).editComment(ref, thread, note, body);
+    await request(workPath(ref) + '/discussions/' + encodeURIComponent(thread) + '/notes/' + note, 'PUT', { body });
+  },
+  milestones: async (group: number) => direct() ? directRead(client => client.milestoneCatalog(group)) :
+    isDemo ? (await sample()).milestones() : request<Milestone[]>(`/api/groups/${group}/milestones`),
+  milestone: async (ref: MilestoneRef) => direct() ? directRead(client => client.milestone(ref)) :
+    isDemo ? (await sample()).milestone(ref) : request<MilestoneDetail>(milestonePath(ref)),
+  milestoneItems: async (ref: MilestoneRef, title: string) => direct() ? directRead(client => client.milestoneItems(ref, title)) :
+    isDemo ? (await sample()).milestoneItems(ref) : request<MilestoneItems>(milestonePath(ref) + '/items'),
+  editMilestone: async (ref: MilestoneRef, patch: MilestoneEdit) => direct() ? directRead(client => client.saveMilestone(ref, patch)) : isDemo ? (await sample()).editMilestone(ref, patch) :
+    request<MilestoneDetail>(milestonePath(ref), 'PUT', patch),
   personal: async (refresh = false) => {
     if (direct()) return directRead(client => client.personal(refresh));
     return isDemo ? (await sample()).personal() : request<PersonalOverview>('/api/personal' + params({ refresh: refresh || undefined }));

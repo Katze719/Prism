@@ -1,11 +1,11 @@
 import { AtSign, ChevronRight, CircleDot, ExternalLink, GitPullRequest, KeyRound, Link2, LoaderCircle, LogOut, Plus, Search, Settings, Timer, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
-import { api, ApiError, isDemo, sameIssue } from './api.ts';
+import type { ReactNode } from 'react';
+import { api, isDemo, sameIssue } from './api.ts';
 import { Dropdown } from './dropdown.tsx';
-import type { Dependency, Group, Issue, IssueDetail, IssueRef, MergeRequest, Todo, Viewer } from './model.ts';
+import type { Dependency, Group, Issue, IssueRef, MergeRequest, Todo, Viewer } from './model.ts';
 import { issueKey } from './model.ts';
-import { dependencyIcon, Empty, errorMessage, IssueMeta, issueTerm, Notice, relative } from './ui.tsx';
+import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
 
 export function Modal({ title, close, children, width = '' }: { title: string; close: () => void; children: ReactNode; width?: string }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -17,62 +17,6 @@ export function Modal({ title, close, children, width = '' }: { title: string; c
       {children}
     </div>
   </dialog>;
-}
-
-export function IssueDialog({ issue, group, close, onChange }: { issue: Issue; group?: Group; close: () => void; onChange: () => void }) {
-  const [detail, setDetail] = useState<IssueDetail>();
-  const [assigneeId, setAssignee] = useState(issue.assignees[0]?.id ?? 0);
-  const [milestoneId, setMilestone] = useState(issue.milestone?.id ?? 0);
-  const [error, setError] = useState('');
-  const [saved, setSaved] = useState(false);
-  const [pending, setPending] = useState(false);
-  const [load, setLoad] = useState(0);
-  useEffect(() => {
-    let active = true;
-    api.detail(issue, group?.id).then(value => {
-      if (!active) return;
-      setDetail(value);
-      setAssignee(value.issue.assignees[0]?.id ?? 0);
-      setMilestone(value.issue.milestone?.id ?? 0);
-    }).catch(value => { if (active) setError(errorMessage(value)); });
-    return () => { active = false; };
-  }, [group, issue, load]);
-  const current = detail?.issue ?? issue;
-  const save = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!group || !detail) return;
-    setError(''); setPending(true); setSaved(false);
-    try {
-      const updated = await api.plan(group.id, current, {
-        assigneeId: assigneeId || null, milestoneId: milestoneId || null, expectedUpdatedAt: current.updatedAt,
-      });
-      setDetail({ ...detail, issue: updated }); setSaved(true); onChange();
-    } catch (value) {
-      setError(errorMessage(value));
-      if (value instanceof ApiError && value.status === 409) { setDetail(undefined); setLoad(previous => previous + 1); }
-    } finally { setPending(false); }
-  };
-
-  return <Modal title={issueTerm(current)} close={close}>
-    <div className="modal-body">
-      <div className="detail-title"><CircleDot size={21} /><h3>{current.title}</h3></div>
-      <IssueMeta issue={current} />
-      {error && <Notice error>{error}</Notice>}
-      {!group && <p className="muted">Assigned to {current.assignees.map(person => person.name).join(', ') || 'no one'}</p>}
-      {group && !detail && !error && <p className="loading-inline"><LoaderCircle size={16} /> Loading planning options…</p>}
-      {detail?.editable && <form className="edit-form" onSubmit={save}>
-        <div className="form-grid">
-          <label>Assignee<select value={assigneeId} onChange={event => { setSaved(false); setAssignee(Number(event.target.value)); }}><option value={0}>Unassigned</option>
-            {detail.assignees.map(person => <option value={person.id} key={person.id}>{person.name} (@{person.username})</option>)}</select></label>
-          <label>Milestone<select value={milestoneId} onChange={event => { setSaved(false); setMilestone(Number(event.target.value)); }}><option value={0}>No milestone</option>
-            {detail.milestones.map(item => <option value={item.id} key={item.id}>{item.title}{item.dueDate ? ` · ${item.dueDate}` : ''}</option>)}</select></label>
-        </div>
-        <div className="form-actions"><button className="button primary" disabled={pending || (assigneeId === (current.assignees[0]?.id ?? 0) && milestoneId === (current.milestone?.id ?? 0))}>{pending ? 'Saving…' : 'Save planning'}</button>{saved && <span className="success" role="status">Saved{isDemo ? ' in demo' : ' to GitLab'}</span>}</div>
-      </form>}
-      {detail && !detail.editable && <p className="muted">Your GitLab role allows viewing this issue.</p>}
-      {current.url && <button className="button" type="button" onClick={() => void api.open(current.url)}>Open in GitLab <ExternalLink size={15} /></button>}
-    </div>
-  </Modal>;
 }
 
 export function ItemDialog({ item, close }: { item: Todo | MergeRequest; close: () => void }) {

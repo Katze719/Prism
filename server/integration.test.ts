@@ -410,6 +410,106 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal(saved.json().assignees[0].id, 2);
     assert.equal((await run(planning, { ...plan, token })).statusCode, 409);
 
+    const issueWork = '/api/work/issue/10/1';
+    const issueDetail = (await run(issueWork, { token })).json();
+    const guestDetail = (await run(issueWork, { token: guest })).json();
+    assert.equal(issueDetail.editable && issueDetail.canComment, true);
+    assert.equal(guestDetail.editable, false);
+    assert.equal(guestDetail.canComment, true);
+    const issueEdit = { method: 'PUT' as const, origin: config.appUrl, payload: {
+      title: 'Plan the public API', description: 'Review **rate limits**.', expectedUpdatedAt: issueDetail.updatedAt, dueDate: null,
+    } };
+    assert.equal((await run(issueWork, { ...issueEdit, token: guest })).statusCode, 403);
+    const updatedIssue = await run(issueWork, { ...issueEdit, token });
+    assert.equal(updatedIssue.statusCode, 200, updatedIssue.body);
+    assert.equal(updatedIssue.json().description, issueEdit.payload.description);
+    assert.equal(updatedIssue.json().dueDate, null);
+    assert.equal((await run(issueWork, { ...issueEdit, token })).statusCode, 409);
+    const issueOptions = await run(issueWork + '/edit-options', { token });
+    assert.equal(issueOptions.statusCode, 200, issueOptions.body);
+    assert.deepEqual(issueOptions.json().labels.map((label: { name: string }) => label.name), ['Operations', 'Review']);
+    assert.equal((await run(issueWork + '/edit-options', { token: guest })).statusCode, 403);
+    const issueLabels = await run(issueWork, { ...issueEdit, token,
+      payload: { labels: [], expectedUpdatedAt: updatedIssue.json().updatedAt } });
+    assert.equal(issueLabels.statusCode, 200, issueLabels.body);
+    assert.deepEqual(issueLabels.json().labels, []);
+    assert.equal(issueLabels.json().description, issueEdit.payload.description);
+
+    const mrWork = '/api/work/merge_request/10/7';
+    const requestDetail = (await run(mrWork, { token })).json();
+    const updatedMerge = await run(mrWork, { method: 'PUT', token, origin: config.appUrl, payload: {
+      title: 'Review the pagination API', description: 'Document API pagination.', expectedUpdatedAt: requestDetail.updatedAt,
+    } });
+    assert.equal(updatedMerge.statusCode, 200, updatedMerge.body);
+    assert.equal(updatedMerge.json().title, 'Review the pagination API');
+    const editMerge = (payload: object) => run(mrWork, { method: 'PUT', token, origin: config.appUrl, payload });
+    const draftMerge = await editMerge({ draft: true, expectedUpdatedAt: updatedMerge.json().updatedAt });
+    assert.equal(draftMerge.statusCode, 200, draftMerge.body);
+    assert.equal(draftMerge.json().branches.draft, true);
+    assert.equal(draftMerge.json().title, 'Draft: Review the pagination API');
+    assert.equal((await editMerge({ labels: ['Unknown'], expectedUpdatedAt: draftMerge.json().updatedAt })).statusCode, 422);
+    const readyMerge = await editMerge({ draft: false, labels: ['Review'], assigneeIds: [], reviewerIds: [profiles.guest.id],
+      milestoneId: null, expectedUpdatedAt: draftMerge.json().updatedAt });
+    assert.equal(readyMerge.statusCode, 200, readyMerge.body);
+    assert.equal(readyMerge.json().branches.draft, false);
+    assert.equal(readyMerge.json().title, updatedMerge.json().title);
+    assert.equal(readyMerge.json().description, updatedMerge.json().description);
+    assert.deepEqual(readyMerge.json().labels, ['Review']);
+    assert.deepEqual(readyMerge.json().assignees, []);
+    assert.equal(readyMerge.json().reviewers[0].id, profiles.guest.id);
+    assert.equal(readyMerge.json().milestone, null);
+    const assignMilestone = await editMerge({ milestoneId: milestones[0].id, expectedUpdatedAt: readyMerge.json().updatedAt });
+    assert.equal(assignMilestone.statusCode, 200, assignMilestone.body);
+    assert.equal(assignMilestone.json().milestone.id, milestones[0].id);
+    for (const [path, thread] of [[issueWork, 'fixture-issue-thread'], [mrWork, 'fixture-merge-thread']]) {
+      const conversation = path + '/discussions';
+      const comment = (payload: object, session = token) => run(conversation, { method: 'POST', token: session, origin: config.appUrl, payload });
+      assert.equal((await run(conversation, { token: outsider })).statusCode, 404);
+      assert.equal((await comment({ body: '   ' })).statusCode, 400);
+      assert.equal((await comment({ body: 'Propose a graphite checklist.', thread }, guest)).statusCode, 204);
+      assert.equal((await comment({ body: 'Second thread.' })).statusCode, 204);
+      const discussion = (await run(conversation, { token })).json();
+      assert.equal(discussion[0].notes.length, 2);
+      assert.equal(discussion[0].notes[1].author.username, 'sam');
+      assert.equal(discussion[1].notes[0].body, 'Second thread.');
+      const edit = (session: string) => run(`${conversation}/${thread}/notes/${discussion[0].notes[1].id}`, {
+        method: 'PUT', token: session, origin: config.appUrl, payload: { body: 'Propose a **graphite checklist**.' },
+      });
+      assert.equal((await edit(token)).statusCode, 403);
+      assert.equal((await edit(guest)).statusCode, 204);
+      const edited = (await run(conversation, { token })).json()[0].notes[1];
+      assert.equal(edited.body, 'Propose a **graphite checklist**.');
+    }
+    const milestonePath = '/api/milestones/group/' + group + '/30';
+    const milestone = (await run(milestonePath, { token })).json();
+    assert.equal(milestone.description, 'Group delivery plan.');
+    assert.equal((await run(scope + '/milestones', { token })).json().length, 2);
+    const assignedWork = (await run(milestonePath + '/items', { token })).json();
+    assert.ok(assignedWork.issues.some((item: { projectId: number }) => item.projectId === 11));
+    assert.equal(assignedWork.merges[0].projectId, 10);
+    const milestoneEdit = { method: 'PUT' as const, origin: config.appUrl, payload: {
+      title: 'Release review', description: 'Prepare the release notes.', startDate: yesterday, dueDate: yesterday,
+      state: 'closed', expectedUpdatedAt: milestone.updatedAt,
+    } };
+    assert.equal((await run(milestonePath, { ...milestoneEdit, token: guest })).statusCode, 403);
+    const updatedMilestone = await run(milestonePath, { ...milestoneEdit, token });
+    assert.equal(updatedMilestone.statusCode, 200, updatedMilestone.body);
+    assert.equal(updatedMilestone.json().milestone.state, 'closed');
+    const projectMilestonePath = '/api/milestones/project/10/31';
+    assert.equal((await run(projectMilestonePath, { token })).json().milestone.scope.namespace, 'project');
+    assert.equal((await run(projectMilestonePath + '/items', { token })).json().issues[0].iid, 1);
+
+    const epicWorkPath = '/api/work/issue/10/' + epic.iid;
+    const epicWork = (await run(epicWorkPath, { token })).json();
+    assert.equal(epicWork.description, epicInput.description);
+    const editedEpicWork = await run(epicWorkPath, { method: 'PUT', token, origin: config.appUrl, payload: {
+      title: epic.title, description: 'Update without losing the epic metadata.', expectedUpdatedAt: epicWork.updatedAt, startDate: null,
+    } });
+    assert.equal(editedEpicWork.statusCode, 200, editedEpicWork.body);
+    assert.equal(editedEpicWork.json().epic.startDate, null);
+    assert.equal(source.issues.find(issue => issue.iid === epic.iid && issue.project_id === 10)?.description,
+      epicDescription('Update without losing the epic metadata.', null));
+
     const deps = scope + '/dependencies';
     const edge = { source: { projectId: 10, iid: 1 }, target: { projectId: 11, iid: 1 } };
     const reversal = { source: edge.target, target: edge.source };
