@@ -188,8 +188,10 @@ export class DirectReader extends GitLabReader {
     });
   }
 
-  milestoneCatalog(group: number) {
-    return this.catalog.get(String(group), async () => {
+  milestoneCatalog(group: number, refresh = false) {
+    const key = `group:${group}:`;
+    if (refresh) this.catalog.clear(key);
+    return this.catalog.get(key, async () => {
       const projects = await this.scope(group);
       const [groupItems, projectItems] = await Promise.all([
         group === 0 ? [] : this.groupMilestones(group).catch(error => { if (!denied(error)) throw error; return []; }),

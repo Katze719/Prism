@@ -134,9 +134,9 @@ export function Timeline({ items, onNavigate }: { items: TimelineItem[]; onNavig
   })}</ul>;
 }
 
-export function Pager({ page, data, onPage }: { page: number; data: Page<unknown>; onPage: (page: number) => void }) {
+export function Pager({ page, data, onPage, size = 25 }: { page: number; data: Page<unknown>; onPage: (page: number) => void; size?: number }) {
   if (!data.items.length && page === 1) return null;
-  const first = (page - 1) * 25 + 1;
+  const first = (page - 1) * size + 1;
   const last = first + data.items.length - 1;
   return <div className="pager"><span>{data.total !== null && data.items.length > 0 ? `${num(first)}–${num(last)} of ${num(data.total)}` : `Page ${page}`}</span>
     <div><button type="button" className="icon-button" aria-label="Previous page" disabled={page === 1} onClick={() => onPage(page - 1)}><ChevronLeft size={17} /></button>

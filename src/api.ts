@@ -92,7 +92,7 @@ export const api = {
     if (isDemo) return (await sample()).editComment(ref, thread, note, body);
     await request(workPath(ref) + '/discussions/' + encodeURIComponent(thread) + '/notes/' + note, 'PUT', { body });
   },
-  milestones: async (group: number) => direct() ? directRead(client => client.milestoneCatalog(group)) :
+  milestones: async (group: number, refresh = false) => direct() ? directRead(client => client.milestoneCatalog(group, refresh)) :
     isDemo ? (await sample()).milestones() : request<Milestone[]>(`/api/groups/${group}/milestones`),
   milestone: async (ref: MilestoneRef) => direct() ? directRead(client => client.milestone(ref)) :
     isDemo ? (await sample()).milestone(ref) : request<MilestoneDetail>(milestonePath(ref)),

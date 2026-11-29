@@ -5,14 +5,15 @@ import { api, ApiError, desktop, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
 import { DependencyPanel, ItemDialog, SettingsDialog } from './dialogs.tsx';
 import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, Person, Todo, Viewer } from './model.ts';
-import { issueKey, milestoneRef } from './model.ts';
+import { issueKey } from './model.ts';
 import { MilestoneDialog, WorkDialog } from './details.tsx';
 import { Dropdown } from './dropdown.tsx';
+import { MilestoneSchedule } from './milestone-schedule.tsx';
 import { CreateEpicDialog, EpicMembers } from './roadmap.tsx';
 import { GlobalSearchDialog } from './search-dialog.tsx';
 import { useResource } from './resource.ts';
 import { SignInHelpLauncher } from './sign-in-help.tsx';
-import { ActivityChart, Avatar, Brand, Card, dateLabel, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
+import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 
 const personalNav = [
   { id: 'overview', title: 'Overview', icon: LayoutGrid },
@@ -281,7 +282,7 @@ const managementDetails: Record<string, string> = {
   workload: 'See open, overdue, and unassigned issues across the team.',
   analytics: 'Follow issue creation and closures over the last eight calendar weeks.',
   sprints: 'Assign issues and plan work with GitLab milestones.',
-  milestones: 'Open group and project milestones to review dates and linked work.',
+  milestones: 'Plan group and project milestones on a shared timeline.',
   dependencies: 'Explore issue relationships and manage blockers across projects.',
 };
 
@@ -299,6 +300,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
   const [refreshError, setRefreshError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [creatingEpic, setCreatingEpic] = useState(false);
+  const [milestoneRefresh, setMilestoneRefresh] = useState(0);
   const filter = (update: Filters) => {
     setFilters(current => ({ ...current, ...update }));
     setPage(1);
@@ -314,7 +316,8 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
 
   const key = `${group.id}:${JSON.stringify(filters)}:${revision}`;
   const data = useResource(key, () => api.management(group.id, filters), view !== 'milestones');
-  const catalog = useResource(`milestones:${group.id}:${revision}`, () => api.milestones(group.id), view === 'milestones');
+  const milestoneVersion = `${group.id}:${revision}:${milestoneRefresh}`;
+  const catalog = useResource(`milestones:${milestoneVersion}`, () => api.milestones(group.id, milestoneRefresh > 0), view === 'milestones');
   const epics = useResource(`epics:${group.id}:${revision}`, () => api.epics(group.id), view === 'overview' || view === 'roadmap');
   const epic = useResource(`epic:${selectedEpic && issueKey(selectedEpic)}:${revision}`, () => api.epic(group.id, selectedEpic!), view === 'roadmap' && Boolean(selectedEpic));
   const hasTable = view === 'sprints' || view === 'dependencies' || filters.assignee !== undefined && view === 'workload';
@@ -329,7 +332,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
   useEffect(() => { if (data.denied) { setPool(undefined); setSelected(undefined); } }, [data.denied]);
 
   const refresh = async () => {
-    if (view === 'milestones') { catalog.reload(); return; }
+    if (view === 'milestones') { setMilestoneRefresh(value => value + 1); return; }
     setRefreshing(true); setRefreshError('');
     try { await api.management(group.id, filters, true); data.reload(); issues.reload(); epics.reload(); epic.reload(); }
     catch (value) { setRefreshError(errorMessage(value)); }
@@ -405,19 +408,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
       <WorkloadList workload={overview.workload} onPerson={id => filter({ assignee: id })} />
     </Card>}
     {overview && view === 'analytics' && <Card title="Issue activity" icon={Activity}><ActivityChart weeks={overview.activity} medianDays={overview.medianDays} /></Card>}
-    {view === 'milestones' && <Card title="GitLab milestones" icon={CalendarDays}>
-      <ErrorNotice error={catalog.error} retry={catalog.reload} />
-      {!catalog.data && !catalog.error && <Pending />}
-      {catalog.data?.length === 0 && <Empty icon={CalendarDays} title="No milestones yet" />}
-      {catalog.data && <ul className="feed">{catalog.data.map(item => {
-        const ref = milestoneRef(item);
-        return <li key={item.id}><button className="feed-row" type="button" disabled={!ref} onClick={() => ref && onRecord(ref)}>
-          <span className="event-icon purple"><CalendarDays size={16} /></span>
-          <span className="feed-text"><strong>{item.title}</strong><small>{item.scope?.namespace === 'group' ? 'Group milestone' : 'Project milestone'} · {item.state === 'closed' ? 'Closed' : 'Active'}</small></span>
-          <span className="feed-time">{dateLabel(item.dueDate)}</span><ChevronRight className="row-chevron" size={15} />
-        </button></li>;
-      })}</ul>}
-    </Card>}
+    {view === 'milestones' && <MilestoneSchedule milestones={catalog.data} version={milestoneVersion} error={catalog.error} retry={catalog.reload} onOpen={onRecord} />}
     {hasTable && <div className={view === 'dependencies' ? 'dashboard-grid dependency-grid' : undefined}>
       <Card title={view === 'sprints' ? 'Sprint issues' : view === 'dependencies' ? 'Find an issue' : 'Matching issues'} icon={view === 'dependencies' ? Link2 : ListTodo}
         action={<div className="table-actions">{['sprints', 'workload'].includes(view) && <label className="checkbox"><input type="checkbox" checked={showClosed} onChange={event => { setShowClosed(event.target.checked); setPage(1); }} /> Include closed</label>}
