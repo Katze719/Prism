@@ -12,7 +12,8 @@
     "server": "node --experimental-transform-types --env-file-if-exists=.env server/index.ts",
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
-    "preview": "vite preview --host 0.0.0.0"
+    "preview": "vite preview --host 0.0.0.0",
+    "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

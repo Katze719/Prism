@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "local-workspace",
+  "description": "Capability for the local Prism window.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
