@@ -1,0 +1,190 @@
+import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, ListTodo, Tag } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { api } from './api.ts';
+import type { ActivityWeek, Epic, Issue, MergeRequest, Page, Person, TimelineItem, Todo, Workload } from './model.ts';
+import { isOverdue, issueKey, today } from './model.ts';
+
+const shortDate = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+export const dateLabel = (date: string | null) => date ? shortDate.format(new Date(date)) : '—';
+export const num = (value: number) => value.toLocaleString('en');
+export function relative(date: string) {
+  const minutes = Math.round((Date.parse(date) - Date.now()) / 60_000);
+  if (Math.abs(minutes) < 2) return 'just now';
+  const format = new Intl.RelativeTimeFormat('en', { numeric: 'auto', style: 'short' });
+  if (Math.abs(minutes) < 60) return format.format(minutes, 'minute');
+  if (Math.abs(minutes) < 24 * 60) return format.format(Math.round(minutes / 60), 'hour');
+  return format.format(Math.round(minutes / (24 * 60)), 'day');
+}
+
+export function Brand() {
+  return <div className="brand"><span className="prism-logo" aria-hidden="true"><i /><i /><i /></span><span>Prism</span></div>;
+}
+
+export function Avatar({ user, small }: { user: Person; small?: boolean }) {
+  return <span className={`avatar avatar-${user.id % 5}${small ? ' small' : ''}`} aria-hidden="true">
+    {user.name.trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()}
+  </span>;
+}
+
+export function Card({ title, icon: Icon, action, children, className = '' }: {
+  title: string; icon?: LucideIcon; action?: ReactNode; children: ReactNode; className?: string;
+}) {
+  return <section className={`card ${className}`}><div className="card-head"><h2>{Icon && <Icon size={17} />} {title}</h2>{action}</div>{children}</section>;
+}
+
+export function TextLink({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+  return <button type="button" className="text-link" onClick={onClick}>{children}</button>;
+}
+
+export function Stat({ icon: Icon, label, value, detail, tone, onClick }: {
+  icon: LucideIcon; label: string; value: number; detail: string; tone: string; onClick?: () => void;
+}) {
+  const content = <><span className={`stat-icon ${tone}`}><Icon size={17} /></span>
+    <span className="stat-label">{label}</span><strong>{num(value)}</strong><small>{detail}</small></>;
+  return onClick ? <button className="stat" type="button" onClick={onClick}>{content}</button> : <div className="stat">{content}</div>;
+}
+
+export function Empty({ icon: Icon = Inbox, title = 'Nothing here yet', detail }: { icon?: LucideIcon; title?: string; detail?: string }) {
+  return <div className="empty"><span><Icon size={20} /></span><strong>{title}</strong>{detail && <p>{detail}</p>}</div>;
+}
+
+export function Notice({ children, error = false, action }: { children: ReactNode; error?: boolean; action?: ReactNode }) {
+  return <div className={`notice ${error ? 'error' : ''}`} role={error ? 'alert' : 'status'}>
+    <CircleAlert size={16} /><span>{children}</span>{action}
+  </div>;
+}
+
+export const errorMessage = (error: unknown) => error instanceof Error ? error.message : typeof error === 'string' ? error : 'Prism could not complete the request.';
+
+export function Tags({ values }: { values: string[] }) {
+  return <div className="tags">{values.map(label => {
+    const value = label.toLowerCase();
+    const tone = value.includes('priority') || value.includes('bug') ? 'red' :
+      value.includes('progress') ? 'blue' : value.includes('enhancement') ? 'purple' :
+      value.includes('documentation') ? 'green' : 'neutral';
+    return <span className={`tag ${tone}`} key={label}>{label}</span>;
+  })}</div>;
+}
+
+export function IssueTable({ issues, onIssue, compact = false }: { issues: Issue[]; onIssue: (issue: Issue) => void; compact?: boolean }) {
+  if (!issues.length) return <Empty icon={CircleDot} title="No matching issues" detail="Try a different filter or project." />;
+  return <div className="table-scroll"><table className={`issue-table ${compact ? 'compact' : ''}`}>
+    <thead><tr><th scope="col">Issue</th><th scope="col">Labels</th><th scope="col">{compact ? 'Due' : 'Due date'}</th>
+      {!compact && <th scope="col">Assignee</th>}<th scope="col"><span className="sr-only">Open issue</span></th></tr></thead>
+    <tbody>{issues.map(issue => <tr key={issueKey(issue)} onClick={() => onIssue(issue)}>
+      <td><span className="issue-identity">
+        {issue.state === 'closed' ? <Check size={16} className="issue-state closed" /> : <CircleDot size={16} className="issue-state" />}
+        <span><button className="row-title" type="button" onClick={event => { event.stopPropagation(); onIssue(issue); }}>{issue.title}</button>
+          <small>{issue.project} <span className="tiny-dot">·</span> #{issue.iid}</small></span>
+      </span></td>
+      <td><Tags values={issue.labels.filter(label => !label.startsWith('epic:')).slice(0, compact ? 2 : 3)} /></td>
+      <td><span className={`due ${isOverdue(issue) ? 'overdue' : ''}`}>{dateLabel(issue.dueDate)}</span></td>
+      {!compact && <td>{issue.assignees[0] ? <span className="assignee"><Avatar small user={issue.assignees[0]} />{issue.assignees[0].name}</span> : <span className="muted">Unassigned</span>}</td>}
+      <td><ChevronRight className="row-chevron" size={15} /></td>
+    </tr>)}</tbody>
+  </table></div>;
+}
+
+const actions: Record<string, string> = {
+  mentioned: 'mentioned you', directly_addressed: 'addressed you', assigned: 'assigned you',
+  review_requested: 'requested your review', build_failed: 'Build failed', marked: 'Added to your To-do list',
+};
+export function TodoList({ items, onTodo, compact }: { items: Todo[]; onTodo: (todo: Todo) => void; compact?: boolean }) {
+  if (!items.length) return <Empty icon={AtSign} title="You’re all caught up" detail="Items from GitLab will appear here." />;
+  return <ul className={`feed ${compact ? 'compact-feed' : ''}`}>{items.map(todo => <li key={todo.id}>
+    <button className="feed-row" onClick={() => onTodo(todo)} type="button">
+      <Avatar user={todo.author} />
+      <span className="feed-text"><span className="feed-by"><b>{todo.author.name}</b> {actions[todo.action] ?? todo.action.replaceAll('_', ' ')}</span>
+        <strong>{todo.title}</strong><small>{todo.project}</small></span>
+      <span className="feed-time">{relative(todo.createdAt)}{todo.state === 'pending' && <i className="unread" />}</span>
+    </button>
+  </li>)}</ul>;
+}
+
+export function MRList({ items, onMerge }: { items: MergeRequest[]; onMerge: (item: MergeRequest) => void }) {
+  if (!items.length) return <Empty icon={GitPullRequest} title="No open merge requests" />;
+  return <ul className="feed merge-list">{items.map(item => <li key={item.id}>
+    <button className="feed-row" onClick={() => onMerge(item)} type="button"><span className="event-icon purple"><GitPullRequest size={16} /></span>
+      <span className="feed-text"><strong>{item.title}</strong><small>{item.project} · !{item.iid}</small></span>
+      <Tags values={item.draft ? [...item.roles, 'Draft'] : item.roles} /><span className="feed-time">{relative(item.updatedAt)}</span>
+      <ChevronRight size={15} className="row-chevron" />
+    </button>
+  </li>)}</ul>;
+}
+
+const timelineIcon = { issue: CircleDot, milestone: CalendarDays, mention: AtSign, merge: GitMerge };
+export function Timeline({ items }: { items: TimelineItem[] }) {
+  if (!items.length) return <Empty icon={CalendarDays} title="Your timeline is clear" />;
+  return <ul className="feed timeline">{items.map(item => {
+    const Icon = timelineIcon[item.kind];
+    const className = `event-icon ${item.kind === 'issue' ? 'blue' : item.kind === 'mention' ? 'orange' : 'purple'}`;
+    const content = <><span className={className}><Icon size={16} /></span><span className="feed-text"><strong>{item.title}</strong><small>{item.detail}</small></span>
+      <span className="feed-time">{dateLabel(item.date)}</span>{item.url && <ExternalLink size={14} className="muted" />}</>;
+    return <li key={item.id}>{item.url ? <button className="feed-row" onClick={() => void api.open(item.url)} type="button">{content}</button> : <div className="feed-row static">{content}</div>}</li>;
+  })}</ul>;
+}
+
+export function Pager({ page, data, onPage }: { page: number; data: Page<unknown>; onPage: (page: number) => void }) {
+  if (!data.items.length && page === 1) return null;
+  const first = (page - 1) * 25 + 1;
+  const last = first + data.items.length - 1;
+  return <div className="pager"><span>{data.total !== null && data.items.length > 0 ? `${num(first)}–${num(last)} of ${num(data.total)}` : `Page ${page}`}</span>
+    <div><button type="button" className="icon-button" aria-label="Previous page" disabled={page === 1} onClick={() => onPage(page - 1)}><ChevronLeft size={17} /></button>
+      <button type="button" className="icon-button" aria-label="Next page" disabled={!data.hasMore} onClick={() => onPage(page + 1)}><ChevronRight size={17} /></button></div>
+  </div>;
+}
+
+export function EpicList({ epics, onEpic }: { epics: Epic[]; onEpic: (label: string) => void }) {
+  if (!epics.length) return <Empty icon={Layers3} title="No labeled epics" detail="Add the group’s epic label to issues in GitLab." />;
+  return <ul className="epics">{epics.map(epic => {
+    const percent = Math.round(100 * epic.closed / epic.total);
+    return <li key={epic.label}><button className="epic-row" type="button" onClick={() => onEpic(epic.label)}>
+      <span className="event-icon purple"><Layers3 size={17} /></span>
+      <span className="epic-main"><strong>{epic.title}</strong><small>{epic.dueDate ? `${epic.startDate ? dateLabel(epic.startDate) + ' – ' : 'Due '}${dateLabel(epic.dueDate)}` : 'Unscheduled'}</small>
+        <span className="progress" role="progressbar" aria-label={epic.title + ' progress'} aria-valuenow={percent}><span style={{ width: percent + '%' }} /></span>
+      </span><span className="epic-count"><b>{percent}%</b><small>{num(epic.closed)} / {num(epic.total)} closed</small></span>
+      <ChevronRight size={15} className="row-chevron" />
+    </button></li>;
+  })}</ul>;
+}
+
+export function WorkloadList({ workload, onPerson }: { workload: Workload[]; onPerson: (id: number) => void }) {
+  if (!workload.length) return <Empty icon={ListTodo} title="No open work" />;
+  const max = workload[0].open;
+  return <ul className="workload">{workload.map(row => <li key={row.person?.id ?? 0}>
+    <button className="workload-row" type="button" onClick={() => onPerson(row.person?.id ?? 0)}>
+      {row.person ? <Avatar small user={row.person} /> : <span className="event-icon neutral"><Circle size={14} /></span>}
+      <span className="workload-name"><strong>{row.person?.name ?? 'Unassigned'}</strong><span className="progress"><span style={{ width: Math.round(row.open / max * 100) + '%' }} /></span></span>
+      <span className="workload-numbers"><b>{num(row.open)}</b>{row.overdue > 0 && <small>{num(row.overdue)} overdue</small>}</span>
+    </button>
+  </li>)}</ul>;
+}
+
+export function ActivityChart({ weeks, medianDays }: { weeks: ActivityWeek[]; medianDays: number | null }) {
+  const peak = Math.max(1, ...weeks.flatMap(week => [week.opened, week.closed]));
+  return <div className="chart">
+    <div className="chart-top"><div><strong>{medianDays === null ? '—' : `${medianDays.toFixed(1)}d`}</strong><small>Median time to close</small></div>
+      <div className="chart-legend"><span><i />Created</span><span><i />Closed</span></div></div>
+    <div className="chart-grid">
+      {weeks.map(week => <div className="chart-column" key={week.week} title={`${dateLabel(week.week)}: ${week.opened} created, ${week.closed} closed`}>
+        <div className="chart-pair"><span style={{ height: `${100 * week.opened / peak}%` }} /><span style={{ height: `${100 * week.closed / peak}%` }} /></div>
+        <span>{dateLabel(week.week)}</span>
+      </div>)}
+    </div>
+    <table className="sr-only"><caption>Issues per week</caption><thead><tr><th>Week</th><th>Created</th><th>Closed</th></tr></thead>
+      <tbody>{weeks.map(week => <tr key={week.week}><td>{dateLabel(week.week)}</td><td>{week.opened}</td><td>{week.closed}</td></tr>)}</tbody>
+    </table>
+  </div>;
+}
+
+export const issueTerm = (issue: Issue) => `${issue.project} · #${issue.iid}`;
+export function IssueMeta({ issue }: { issue: Issue }) {
+  return <div className="issue-meta">
+    <span><Tag size={15} /><Tags values={issue.labels} /></span>
+    <span><CalendarDays size={15} />{issue.dueDate && issue.dueDate < today() && issue.state === 'opened' ? 'Overdue ' : 'Due '}{dateLabel(issue.dueDate)}</span>
+    <span><Layers3 size={15} />{issue.milestone?.title ?? 'No milestone'}</span>
+  </div>;
+}
+
+export const dependencyIcon = { related: Link2, blocks: ArrowRight, blocked_by: ArrowDown };
