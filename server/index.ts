@@ -217,7 +217,9 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     if (!data) throw new HttpError(404, 'Desktop sign-in expired.');
     const user = await identity(request);
     if (!user) return reply.redirect(`/api/auth/gitlab?pair=${pair}`);
-    return reply.type('text/html; charset=utf-8').header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+    // The browser needs to send the same-origin Origin header when it submits the confirmation form.
+    return reply.type('text/html; charset=utf-8').header('Referrer-Policy', 'same-origin')
+      .header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
       .send(pairHtml(`<h1>Connect Prism Desktop</h1><p>Check that Prism Desktop displays this code.</p>
       <code>${data.code}</code><p>Continue as <strong>${escapeHtml(user.name)}</strong>.</p>
       <form method="post"><input type="hidden" name="code" value="${data.code}"><button>Connect desktop</button></form>`));

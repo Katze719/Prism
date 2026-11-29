@@ -266,8 +266,13 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const pair = (await run('/api/desktop/start', { method: 'POST' })).json();
     const poll = { method: 'POST' as const, payload: { id: pair.id, secret: pair.secret } };
     assert.equal((await run('/api/desktop/poll', poll)).statusCode, 202);
-    assert.equal((await run(`/api/desktop/authorize/${pair.id}`, { token })).statusCode, 200);
-    const accepted = await run(`/api/desktop/authorize/${pair.id}`, { token, origin: config.appUrl, method: 'POST', payload: { code: pair.code } });
+    const confirmation = `/api/desktop/authorize/${pair.id}`;
+    const pairingPage = await run(confirmation, { token });
+    assert.equal(pairingPage.statusCode, 200);
+    assert.equal(pairingPage.headers['referrer-policy'], 'same-origin');
+    const confirmPair = { token, method: 'POST' as const, payload: { code: pair.code } };
+    assert.equal((await run(confirmation, { ...confirmPair, origin: 'null' })).statusCode, 403);
+    const accepted = await run(confirmation, { ...confirmPair, origin: config.appUrl });
     assert.equal(accepted.statusCode, 200, accepted.body);
     const claimed = (await run('/api/desktop/poll', poll)).json();
     assert.equal((await run('/api/viewer', { token: claimed.session })).json().user.id, 1);
