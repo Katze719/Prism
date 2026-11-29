@@ -2,6 +2,7 @@ import { Activity, AtSign, Bell, CalendarDays, ChevronDown, ChevronRight, Circle
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, desktop, isDemo } from './api.ts';
+import { Dropdown } from './dropdown.tsx';
 import type { DesktopMode } from './api.ts';
 import { DependencyPanel, IssueDialog, ItemDialog, SearchDialog, SettingsDialog } from './dialogs.tsx';
 import type { Filters, Group, Issue, ManagementOverview, MergeRequest, Person, Todo, Viewer } from './model.ts';
@@ -351,13 +352,20 @@ function Management({ view, group, groups, onGroup, go, onIssue, revision }: {
 
   return <>
     <Title title={title} detail={managementDetails[view] ?? ''}>
-      <label className="select-chip"><Users size={16} /><select aria-label="Management group" value={group.id} onChange={event => onGroup(Number(event.target.value))}>{groups.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
+      <Dropdown label="Management group" className="group-dropdown" icon={<Users size={16} aria-hidden="true" />} value={group.id}
+        options={groups.map(item => ({ value: item.id, label: item.name }))} onChange={onGroup} />
       <button className="icon-button border" type="button" aria-label="Refresh management data" onClick={() => void refresh()} disabled={refreshing}><RefreshCw className={refreshing ? 'spin' : ''} size={16} /></button>
     </Title>
     <div className="filter-bar">
-      <label>Project <select aria-label="Filter by project" value={filters.project ?? ''} onChange={event => filter({ project: Number(event.target.value) || undefined })}><option value="">All projects</option>{projects.map(project => <option value={project.id} key={project.id}>{project.path}</option>)}</select></label>
-      <label>Assignee <select aria-label="Filter by assignee" value={filters.assignee ?? ''} onChange={event => filter({ assignee: event.target.value === '' ? undefined : Number(event.target.value) })}><option value="">Everyone</option><option value={0}>Unassigned</option>{people.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}</select></label>
-      <label>Milestone <select aria-label="Filter by milestone" value={filters.milestone ?? ''} onChange={event => filter({ milestone: event.target.value === '' ? undefined : Number(event.target.value) })}><option value="">All milestones</option><option value={0}>No milestone</option>{milestones.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
+      <Dropdown label="Filter by project" caption="Project" value={filters.project ?? ''}
+        options={[{ value: '', label: 'All projects' }, ...projects.map(project => ({ value: project.id, label: project.path }))]}
+        onChange={project => filter({ project: project || undefined })} />
+      <Dropdown label="Filter by assignee" caption="Assignee" value={filters.assignee ?? ''}
+        options={[{ value: '', label: 'Everyone' }, { value: 0, label: 'Unassigned' }, ...people.map(person => ({ value: person.id, label: person.name }))]}
+        onChange={assignee => filter({ assignee: assignee === '' ? undefined : assignee })} />
+      <Dropdown label="Filter by milestone" caption="Milestone" value={filters.milestone ?? ''}
+        options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(item => ({ value: item.id, label: item.title }))]}
+        onChange={milestone => filter({ milestone: milestone === '' ? undefined : milestone })} />
       <span className="sync-time"><i className={`connection-dot ${overview?.sync.state === 'ready' ? '' : 'offline'}`} />{overview?.sync.updatedAt ? `Synced ${relative(overview.sync.updatedAt)}` : 'Waiting for sync'}</span>
     </div>
     <ErrorNotice error={data.error ?? refreshError} retry={() => void refresh()} />

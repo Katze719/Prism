@@ -191,6 +191,20 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .button.primary { background: #a8a2ff; border-color: #b2adff; color: #191730; }
 .button.primary:hover:not(:disabled) { background: #c0bbff; }
 .small-button { padding: 5px 8px; font-size: 12px; }
+.dropdown-trigger { display: inline-flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 36px; padding: 6px 9px; border: 1px solid #35374a; border-radius: 7px; background: #161823; color: var(--text); text-align: left; font-size: 13px; font-weight: 550; }
+.dropdown-trigger:hover:not(:disabled) { background: #202232; border-color: #484b63; }
+.dropdown-trigger[aria-expanded="true"] { background: #202232; border-color: #7770b7; }
+.dropdown-trigger > svg, .dropdown-caption { color: var(--muted); }
+.dropdown-caption { font-size: 12px; }
+.dropdown-trigger[aria-expanded="true"] .dropdown-chevron { color: var(--accent); transform: rotate(180deg); }
+.dropdown-value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-dropdown { width: auto; max-width: min(44vw, 255px); }
+.dropdown-menu { position: fixed; z-index: 30; margin: 0; padding: 4px; overflow: auto; overscroll-behavior: contain; border: 1px solid #41445a; border-radius: 8px; background: #1b1e2b; color: var(--text); box-shadow: 0 10px 28px #0008; font-size: 13px; }
+.dropdown-menu [role="option"] { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 5px 8px; border-radius: 5px; cursor: pointer; overflow-wrap: anywhere; }
+.dropdown-menu [role="option"] > span { flex: 1; min-width: 0; }
+.dropdown-menu [aria-selected="true"] { color: #d2ccff; }
+.dropdown-menu [data-active="true"] { background: #302c49; color: #f0edff; }
+.dropdown-menu svg { margin-left: auto; color: var(--accent); }
 .search-input { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #10111a; border: 1px solid #343648; border-radius: 7px; color: var(--dim); }
 .search-input input { padding: 3px 0; color: var(--text); min-width: 0; width: 100%; background: transparent; }
 .search-input:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -209,6 +223,7 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .filter-bar label { display: flex; align-items: center; gap: 7px; padding: 5px 8px; color: var(--muted); background: var(--panel); border: 1px solid var(--border); border-radius: 7px; font-size: 12px; }
 .filter-bar select { background: transparent; color: var(--text); max-width: min(36vw, 226px); font-size: 12px; padding: 0 3px; }
 .filter-bar option { background: var(--panel); }
+.filter-bar .dropdown-trigger { width: auto; max-width: min(100%, 282px); font-size: 12px; }
 .sync-time { display: flex; align-items: center; gap: 6px; margin-left: auto; color: var(--dim); font-size: 12px; }
 .epic-row, .workload-row { display: flex; width: 100%; align-items: center; gap: 11px; text-align: left; padding: 12px 15px; }
 .epic-main, .workload-name { display: grid; gap: 3px; flex: 1; min-width: 0; }
@@ -240,6 +255,9 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .checkbox input { accent-color: #a8a2ff; }
 
 .modal { max-width: calc(100vw - 24px); width: 535px; max-height: 88vh; padding: 0; background: #191b26; border: 1px solid #383b50; border-radius: 12px; color: var(--text); box-shadow: 0 20px 75px #000a; }
+.record-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); }
+.record-tabs button { display: inline-flex; align-items: center; gap: 6px; background: none; border: 0; border-bottom: 2px solid transparent; padding: 7px 10px; color: var(--muted); font-size: 13px; }
+.record-tabs button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
 .modal::backdrop { background: #070811b8; backdrop-filter: blur(3px); }
 .modal-inner > header { padding: 9px 14px 9px 18px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #303244; }
 .modal h2 { font-size: 16px; font-weight: 680; }

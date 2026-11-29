@@ -2,6 +2,7 @@ import { AtSign, ChevronRight, CircleDot, ExternalLink, GitPullRequest, KeyRound
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api, ApiError, isDemo, sameIssue } from './api.ts';
+import { Dropdown } from './dropdown.tsx';
 import type { Dependency, Group, Issue, IssueDetail, IssueRef, MergeRequest, Todo, Viewer } from './model.ts';
 import { issueKey } from './model.ts';
 import { dependencyIcon, Empty, errorMessage, IssueMeta, issueTerm, Notice, relative } from './ui.tsx';
@@ -158,7 +159,9 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
     </section>}
     {owned.length > 0 && <section><h3><Settings size={17} /> Group indexing</h3><p>Optional. Use a group token with the Planner role and <code>read_api</code>.</p>
       <form onSubmit={event => { event.preventDefault(); void run(() => api.groupToken(selected, groupToken, Number(tokenId)), 'Group token saved. Synchronization started.'); }}>
-        <label>Group<select value={selected} onChange={event => { setSelected(Number(event.target.value)); setGroupToken(''); setTokenId(''); }}>{owned.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+        <label>Group<Dropdown label="Group" value={selected} disabled={busy}
+          options={owned.map(item => ({ value: item.id, label: item.name }))}
+          onChange={value => { setSelected(value); setGroupToken(''); setTokenId(''); }} /></label>
         <div className="form-grid"><label>Token ID<input type="number" min={1} value={tokenId} onChange={event => setTokenId(event.target.value)} placeholder="ID from GitLab" /></label>
           <label>Group access token<input type="password" autoComplete="off" value={groupToken} onChange={event => setGroupToken(event.target.value)} placeholder={group?.indexed ? 'Token configured' : 'Paste group token'} /></label></div>
         <div className="form-actions"><button className="button primary" disabled={busy || !groupToken.trim() || !Number(tokenId)}>Save group token</button>
@@ -167,7 +170,9 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
     </section>}
     {!isDemo && queryGroup && <section><h3><Timer size={17} /> GLQL benchmark</h3>
       <form onSubmit={event => { event.preventDefault(); void benchmark(); }}>
-        <label>Open items in {queryGroup.name}<select value={kind} onChange={event => { setKind(event.target.value as typeof kind); setCheck(''); }}><option value="Issue">Issues</option><option value="MergeRequest">Merge requests</option></select></label>
+        <label>Open items in {queryGroup.name}<Dropdown label={`Open items in ${queryGroup.name}`} value={kind} disabled={busy}
+          options={[{ value: 'Issue', label: 'Issues' }, { value: 'MergeRequest', label: 'Merge requests' }]}
+          onChange={value => { setKind(value); setCheck(''); }} /></label>
         <button className="button" disabled={busy}>Compare with REST</button>
       </form>
       {check && <p role="status">{check}</p>}
@@ -225,7 +230,8 @@ export function DependencyPanel({ group, issue, onIssue }: { group: Group; issue
     })}</ul>}
     {editable && <form className="dependency-form" onSubmit={event => { event.preventDefault(); if (target) void update(target, direction === 'blocked_by', false); }}>
       <h4>Add a blocker</h4>
-      <div className="form-grid"><label>Relationship<select value={direction} onChange={event => setDirection(event.target.value)}><option value="blocks">This issue blocks…</option><option value="blocked_by">This issue is blocked by…</option></select></label>
+      <div className="form-grid"><label>Relationship<Dropdown label="Relationship" value={direction} onChange={setDirection} disabled={busy}
+        options={[{ value: 'blocks', label: 'This issue blocks…' }, { value: 'blocked_by', label: 'This issue is blocked by…' }]} /></label>
         <label>Find an issue<input value={search} placeholder="Title or issue number" onChange={event => { setTarget(undefined); setSearch(event.target.value); }} /></label></div>
       {targets.length > 0 && !target && <ul className="search-results">{targets.map(item => <li key={issueKey(item)}><button type="button" onClick={() => { setTarget(item); setSearch(`${item.title} · #${item.iid}`); }}><CircleDot size={15} /><span>{item.title}<small>{issueTerm(item)}</small></span></button></li>)}</ul>}
       <button type="submit" className="button primary" disabled={!target || busy}><Plus size={16} /> Add blocker</button>
