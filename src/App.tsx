@@ -141,10 +141,11 @@ function Sidebar({ current, user, go, settings, mobile, close, connected }: {
     <aside className={`sidebar ${mobile ? 'sidebar-open' : ''}`}>
       <button className="brand-button" type="button" onClick={() => go('overview')} aria-label="Prism overview"><Brand /></button>
       <div className="workspace-switch">
-        <button className="mode-button" type="button" onClick={() => setSpaceMenu(value => !value)} aria-expanded={spaceMenu}>
-          <span className="workspace-icon"><ModeIcon size={18} /></span>
-          <span><strong>{spaceTitle(current.space)} Workspace</strong><small>{current.space === 'personal' ? 'Developer view' : 'Team planning'}</small></span>
-          <ChevronDown size={15} className="muted" />
+        <button className="mode-button" type="button" onClick={() => setSpaceMenu(value => !value)}
+          aria-label={`${spaceTitle(current.space)} Workspace`} aria-expanded={spaceMenu}>
+          <span className="workspace-icon" aria-hidden="true"><ModeIcon size={18} /></span>
+          <span><strong>{spaceTitle(current.space)}</strong><small>{current.space === 'personal' ? 'Developer view' : 'Team planning'}</small></span>
+          <ChevronDown size={14} className="workspace-chevron" aria-hidden="true" />
         </button>
         {spaceMenu && <div className="workspace-menu">
           {(['personal', 'management'] as const).map(space => {
