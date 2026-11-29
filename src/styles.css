@@ -201,6 +201,13 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .segments button:hover { color: var(--text); }
 .theme-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .theme-options button { min-height: 32px; display: flex; align-items: center; justify-content: center; gap: 6px; }
+.theme-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(75px, 1fr)); gap: 7px; }
+.theme-presets button { display: grid; gap: 5px; padding: 5px; border: 1px solid var(--border); border-radius: 7px; background: var(--control); font-size: 12px; }
+.theme-presets button:hover { background: var(--panel-hover); border-color: var(--border-strong); }
+.theme-presets button[aria-pressed=true] { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 650; }
+.theme-swatch { display: flex; height: 26px; align-items: flex-end; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; }
+.theme-swatch > span { display: flex; align-items: center; width: 100%; height: 16px; padding: 0 5px; border-radius: 3px 3px 0 0; }
+.theme-swatch > span > span { width: 18px; height: 5px; border-radius: 3px; }
 .theme-library { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
 .theme-library .dropdown-trigger { flex: 1 1 160px; min-width: 0; }
 .modal.theme-modal { width: 620px; }

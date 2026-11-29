@@ -1,8 +1,10 @@
 import { useSyncExternalStore } from 'react';
 import type { ThemeColors } from './theme-colors.ts';
 import { colorScheme, themeColorKeys, themeVariables } from './theme-colors.ts';
+import { themePresets } from './theme-presets.ts';
+import type { PresetThemeId } from './theme-presets.ts';
 
-type BuiltInTheme = 'system' | 'light' | 'dark';
+type BuiltInTheme = 'system' | 'light' | 'dark' | PresetThemeId;
 export type CustomThemeId = `custom-${string}`;
 type ThemePreference = BuiltInTheme | CustomThemeId;
 export type CustomTheme = { id: CustomThemeId; name: string; colors: ThemeColors };
@@ -13,7 +15,7 @@ const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
 const listeners = new Set<() => void>();
 const isCustomId = (value: unknown): value is CustomThemeId => typeof value === 'string' && /^custom-[a-z0-9-]+$/.test(value);
 const isBuiltIn = (value: unknown): value is BuiltInTheme =>
-  value === 'system' || value === 'light' || value === 'dark';
+  value === 'system' || value === 'light' || value === 'dark' || themePresets.some(preset => preset.id === value);
 const isHex = (value: unknown) => typeof value === 'string' && /^#[\da-f]{6}$/i.test(value);
 
 function isCustomTheme(value: unknown): value is CustomTheme {
@@ -45,7 +47,8 @@ let applied: string[] = [];
 function applyTheme() {
   const root = document.documentElement;
   const { selected, themes } = settings;
-  const colors = preview ?? themes.find(theme => theme.id === selected)?.colors;
+  const colors = preview ?? themePresets.find(preset => preset.id === selected)?.colors ??
+    themes.find(theme => theme.id === selected)?.colors;
   const scheme = selected === 'light' || selected === 'dark' ? selected : systemDark.matches ? 'dark' : 'light';
   root.dataset.theme = colors ? colorScheme(colors) : scheme;
   if (colors) {

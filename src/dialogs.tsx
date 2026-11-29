@@ -8,6 +8,7 @@ import { issueKey } from './model.ts';
 import { setThemePreference, useThemeSettings } from './theme.ts';
 import type { CustomTheme } from './theme.ts';
 import { ThemeEditor } from './theme-editor.tsx';
+import { themePresets } from './theme-presets.ts';
 import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
 
 export function Modal({ title, close, children, width = '' }: { title: string; close: () => void; children: ReactNode; width?: string }) {
@@ -105,6 +106,15 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
         <button type="button" aria-pressed={theme === 'system'} onClick={() => setThemePreference('system')}><Monitor size={15} aria-hidden="true" /> System</button>
         <button type="button" aria-pressed={theme === 'light'} onClick={() => setThemePreference('light')}><Sun size={15} aria-hidden="true" /> Light</button>
         <button type="button" aria-pressed={theme === 'dark'} onClick={() => setThemePreference('dark')}><Moon size={15} aria-hidden="true" /> Dark</button>
+      </div>
+      <div className="theme-presets" role="group" aria-label="Theme presets">
+        {themePresets.map(({ id, name, colors }) => <button key={id} type="button"
+          aria-pressed={theme === id} onClick={() => setThemePreference(id)}>
+          <span className="theme-swatch" aria-hidden="true" style={{ backgroundColor: colors.background }}>
+            <span style={{ backgroundColor: colors.surface }}><span style={{ backgroundColor: colors.accent }} /></span>
+          </span>
+          {name}
+        </button>)}
       </div>
       <div className="theme-library">
         {themes.length > 0 && <Dropdown label="Custom theme" value={customTheme?.id ?? ''}
