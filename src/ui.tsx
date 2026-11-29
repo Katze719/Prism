@@ -18,7 +18,14 @@ export function relative(date: string) {
 }
 
 export function Brand() {
-  return <div className="brand"><span className="prism-logo" aria-hidden="true"><i /><i /><i /></span><span>Prism</span></div>;
+  return <div className="brand">
+    <svg className="prism-logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <path className="prism-logo-left" d="M16 2.5 2.5 26.5 14.5 21.4Z" />
+      <path className="prism-logo-top" d="M16 2.5 14.5 21.4 29.2 26.5Z" />
+      <path className="prism-logo-right" d="M14.5 21.4 29.2 26.5H2.5Z" />
+    </svg>
+    <span>Prism</span>
+  </div>;
 }
 
 export function Avatar({ user, small }: { user: Person; small?: boolean }) {

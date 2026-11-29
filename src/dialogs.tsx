@@ -6,6 +6,8 @@ import { Dropdown } from './dropdown.tsx';
 import type { Dependency, Group, Issue, IssueRef, MergeRequest, Todo, Viewer } from './model.ts';
 import { issueKey } from './model.ts';
 import { setThemePreference, useThemeSettings } from './theme.ts';
+import type { CustomTheme } from './theme.ts';
+import { ThemeEditor } from './theme-editor.tsx';
 import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
 
 export function Modal({ title, close, children, width = '' }: { title: string; close: () => void; children: ReactNode; width?: string }) {
@@ -62,7 +64,10 @@ export function SearchDialog({ close, group, onIssue, title = 'Search issues', e
 export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout, switchMode, signInHelp }: {
   close: () => void; viewer: Viewer; activeGroup?: Group; onChange: () => Promise<void>; onLogout: () => void; switchMode?: () => void; signInHelp: ReactNode;
 }) {
-  const theme = useThemeSettings();
+  const { selected: theme, themes } = useThemeSettings();
+  const customTheme = themes.find(item => item.id === theme);
+  const [editingTheme, setEditingTheme] = useState<CustomTheme | 'new'>();
+  const closeThemeEditor = () => setEditingTheme(undefined);
   const owned = viewer.groups.filter(group => group.owner);
   const [selected, setSelected] = useState(activeGroup?.owner ? activeGroup.id : owned[0]?.id ?? 0);
   const [pat, setPat] = useState('');
@@ -100,6 +105,13 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
         <button type="button" aria-pressed={theme === 'system'} onClick={() => setThemePreference('system')}><Monitor size={15} aria-hidden="true" /> System</button>
         <button type="button" aria-pressed={theme === 'light'} onClick={() => setThemePreference('light')}><Sun size={15} aria-hidden="true" /> Light</button>
         <button type="button" aria-pressed={theme === 'dark'} onClick={() => setThemePreference('dark')}><Moon size={15} aria-hidden="true" /> Dark</button>
+      </div>
+      <div className="theme-library">
+        {themes.length > 0 && <Dropdown label="Custom theme" value={customTheme?.id ?? ''}
+          options={[{ value: '' as const, label: 'Choose custom theme' }, ...themes.map(item => ({ value: item.id, label: item.name }))]}
+          onChange={value => { if (value) setThemePreference(value); }} />}
+        <button className="button" type="button" onClick={() => setEditingTheme('new')}><Plus size={15} aria-hidden="true" /> New theme</button>
+        {customTheme && <button className="button" type="button" onClick={() => setEditingTheme(customTheme)}>Edit theme</button>}
       </div>
     </section>
     {viewer.direct ? <section><h3><KeyRound size={17} /> Direct GitLab connection</h3>
@@ -142,7 +154,9 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
     {signInHelp}
     {!isDemo && <button className="button" type="button" onClick={onLogout}><LogOut size={16} /> {viewer.direct ? 'Disconnect GitLab' : 'Sign out'}</button>}
     {switchMode && <button className="text-link" type="button" onClick={switchMode}>{viewer.direct ? 'Connect through Prism server' : 'Connect directly to GitLab'}</button>}
-  </div></Modal>;
+  </div>{editingTheme && <Modal title={editingTheme === 'new' ? 'New theme' : 'Edit theme'} width="theme-modal" close={closeThemeEditor}>
+    <ThemeEditor theme={editingTheme === 'new' ? undefined : editingTheme} close={closeThemeEditor} />
+  </Modal>}</Modal>;
 }
 
 export function DependencyPanel({ group, issue, onIssue, onDevice }: { group: Group; issue: Issue; onIssue: (issue: Issue) => void; onDevice?: boolean }) {
