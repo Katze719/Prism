@@ -163,7 +163,7 @@ export class GitLab extends GitLabReader {
       for (const node of result.data.nodes) {
         const id = Number(node.id.split('/').at(-1));
         const iid = Number(node.iid);
-        const path = this.projectFromUrl(node.webUrl, type === 'Issue' ? '/-/issues/' : '/-/merge_requests/');
+        const path = this.workProjectPath(node.webUrl, type);
         if (!id || !iid || !path || !node.title) throw new HttpError(502, 'GitLab GLQL returned an incomplete item.');
         items.push({ id, iid, path, title: node.title, url: this.link(node.webUrl) });
       }
@@ -192,11 +192,15 @@ export class GitLab extends GitLabReader {
     };
   }
 
+  private workProjectPath(url: string, type: 'Issue' | 'MergeRequest') {
+    if (type === 'MergeRequest') return this.projectFromUrl(url, '/-/merge_requests/');
+    return this.projectFromUrl(url, '/-/work_items/') || this.projectFromUrl(url, '/-/issues/');
+  }
+
   async groupOpenRefs(group: number, type: 'Issue' | 'MergeRequest') {
     const path = `groups/${group}/${type === 'Issue' ? 'issues' : 'merge_requests'}`;
     const rows = await this.all<{ iid: number; web_url: string }>(path, { scope: 'all', state: 'opened', issue_type: type === 'Issue' ? 'issue' : undefined });
-    const marker = type === 'Issue' ? '/-/issues/' : '/-/merge_requests/';
-    return rows.map(row => `${this.projectFromUrl(row.web_url, marker)}:${row.iid}`).sort();
+    return rows.map(row => `${this.workProjectPath(row.web_url, type)}:${row.iid}`).sort();
   }
 
   async matchedIssues(project: Project, iids: number[]) {

@@ -77,7 +77,7 @@ async function upstream() {
         if (header !== 'personal-fixture-token') return reply(response, {}, 403);
         const query = JSON.parse(await body(request)).glql_yaml;
         const rows = query.includes('type = MergeRequest') ? [] : issues.filter(item => visible(item) && item.state === 'opened');
-        return reply(response, { data: { nodes: rows.map(item => ({ id: `gid://gitlab/Issue/${item.id}`, iid: String(item.iid), title: item.title, webUrl: item.web_url })), pageInfo: { hasNextPage: false } } });
+        return reply(response, { data: { nodes: rows.map(item => ({ id: `gid://gitlab/WorkItem/${item.id}`, iid: String(item.iid), title: item.title, webUrl: item.web_url.replace('/-/issues/', '/-/work_items/') })), pageInfo: { hasNextPage: false } } });
       }
       if (path === '/api/graphql') {
         const { variables } = JSON.parse(await body(request));
