@@ -1,17 +1,26 @@
-use reqwest::{header::HeaderValue, Client, Response};
+use reqwest::{header::HeaderValue, Client, Method, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex, MutexGuard,
+};
 use tauri::State;
 use url::Url;
 
 use crate::Desktop;
+
+#[path = "direct_oauth.rs"]
+pub(super) mod oauth;
 
 const SERVICE: &str = "org.prismworkspace.desktop.gitlab";
 
 #[derive(Default)]
 pub(super) struct Direct {
     connection: Mutex<ConnectionState>,
+    generation: AtomicU64,
+    oauth_attempt: Mutex<Option<oauth::Cancellation>>,
+    oauth_refresh: tauri::async_runtime::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -27,12 +36,19 @@ struct Connection {
     base: Url,
     token: String,
     persisted: bool,
+    writable: bool,
+    generation: u64,
+    oauth: Option<oauth::Session>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredConnection {
     url: String,
     token: String,
+    #[serde(default)]
+    writable: bool,
+    #[serde(default)]
+    oauth: Option<oauth::Session>,
 }
 
 #[derive(Serialize)]
@@ -40,6 +56,9 @@ struct StoredConnection {
 pub(super) struct DirectInfo {
     gitlab_url: Option<String>,
     persisted: bool,
+    writable: bool,
+    generation: u64,
+    oauth: bool,
 }
 
 #[derive(Serialize)]
@@ -71,13 +90,16 @@ impl Direct {
         keyring::Entry::new(SERVICE, "default")
     }
 
-    fn load() -> Option<Connection> {
+    fn load(&self) -> Option<Connection> {
         let stored = Self::entry().ok()?.get_password().ok()?;
         let stored: StoredConnection = serde_json::from_str(&stored).ok()?;
         Some(Connection {
             base: instance(&stored.url).ok()?,
             token: stored.token,
             persisted: true,
+            writable: stored.writable,
+            generation: self.generation.fetch_add(1, Ordering::Relaxed) + 1,
+            oauth: stored.oauth,
         })
     }
 
@@ -87,7 +109,9 @@ impl Direct {
             .lock()
             .map_err(|_| "GitLab connection unavailable.")?;
         if matches!(*state, ConnectionState::Unloaded) {
-            *state = Self::load().map_or(ConnectionState::Disconnected, ConnectionState::Connected);
+            *state = self
+                .load()
+                .map_or(ConnectionState::Disconnected, ConnectionState::Connected);
         }
         Ok(state)
     }
@@ -108,38 +132,67 @@ impl Direct {
             Some(connection) => DirectInfo {
                 gitlab_url: Some(connection.base.to_string()),
                 persisted: connection.persisted,
+                writable: connection.writable,
+                generation: connection.generation,
+                oauth: connection.oauth.is_some(),
             },
             None => DirectInfo {
                 gitlab_url: None,
                 persisted: false,
+                writable: false,
+                generation: 0,
+                oauth: false,
             },
         })
     }
 
-    fn save(&self, base: Url, token: String) -> Result<DirectInfo, String> {
+    fn save(
+        &self,
+        base: Url,
+        token: String,
+        writable: bool,
+        oauth: Option<oauth::Session>,
+    ) -> Result<DirectInfo, String> {
         let mut state = self.current()?;
-        let stored = serde_json::to_string(&StoredConnection {
-            url: base.to_string(),
-            token: token.clone(),
-        })
-        .map_err(|_| "Could not prepare the GitLab connection.")?;
-        let persisted = Self::entry()
-            .and_then(|entry| entry.set_password(&stored))
-            .is_ok();
+        let gitlab_url = Some(base.to_string());
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let has_oauth = oauth.is_some();
+        let mut connection = Connection {
+            base,
+            token,
+            persisted: false,
+            writable,
+            generation,
+            oauth,
+        };
+        let persisted = Self::persist(&connection);
         if !persisted && matches!(&*state, ConnectionState::Connected(value) if value.persisted) {
             return Err(
                 "Unlock your system keychain to replace the saved GitLab connection.".into(),
             );
         }
-        let gitlab_url = Some(base.to_string());
-        *state = ConnectionState::Connected(Connection {
-            base,
-            token,
-            persisted,
-        });
+        connection.persisted = persisted;
+        *state = ConnectionState::Connected(connection);
         Ok(DirectInfo {
             gitlab_url,
             persisted,
+            writable,
+            generation,
+            oauth: has_oauth,
+        })
+    }
+
+    fn persist(connection: &Connection) -> bool {
+        let stored = serde_json::to_string(&StoredConnection {
+            url: connection.base.to_string(),
+            token: connection.token.clone(),
+            writable: connection.writable,
+            oauth: connection.oauth.clone(),
+        });
+        stored.is_ok_and(|data| {
+            Self::entry()
+                .and_then(|entry| entry.set_password(&data))
+                .is_ok()
         })
     }
 
@@ -189,8 +242,8 @@ fn positive_id(value: &str) -> bool {
         && value.parse::<u64>().is_ok_and(|id| id > 0)
 }
 
-fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
-    let invalid = "Invalid GitLab read endpoint.";
+fn target_url(base: &Url, requested: &str) -> Result<(Url, String), String> {
+    let invalid = "Invalid GitLab endpoint.";
     let target = Url::parse(requested).map_err(|_| invalid)?;
     let root = base.join("api/v4/").map_err(|_| invalid)?;
     if target.origin() != root.origin()
@@ -200,60 +253,288 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
     {
         return Err(invalid.into());
     }
-    let path = target.path().strip_prefix(root.path()).ok_or(invalid)?;
-    let endpoint: Vec<_> = path.split('/').collect();
-    match endpoint.as_slice() {
-        ["issues" | "todos" | "merge_requests"] => {
-            if target.query_pairs().any(|(name, _)| {
-                !matches!(
-                    name.as_ref(),
-                    "page"
-                        | "per_page"
-                        | "scope"
-                        | "state"
-                        | "non_archived"
-                        | "order_by"
-                        | "sort"
-                        | "search"
-                        | "iids[]"
-                        | "action"
-                )
-            }) {
-                return Err(invalid.into());
-            }
-        }
-        ["user"] if target.query().is_none() => (),
-        ["projects", project, "issues", issue]
-            if positive_id(project) && positive_id(issue) && target.query().is_none() =>
+    let graphql = base.join("api/graphql").map_err(|_| invalid)?;
+    let path = if target.path() == graphql.path() {
+        "graphql"
+    } else {
+        target.path().strip_prefix(root.path()).ok_or(invalid)?
+    };
+    Ok((target.clone(), path.to_owned()))
+}
+
+fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
+    let (target, path) = target_url(base, requested)?;
+    let parts: Vec<_> = path.split('/').collect();
+    let list = match parts.as_slice() {
+        ["issues" | "todos" | "merge_requests" | "groups" | "projects"] => true,
+        ["groups", id, "projects"] if positive_id(id) => true,
+        ["projects" | "groups", id, "issues" | "merge_requests" | "milestones"]
+            if positive_id(id) =>
         {
-            ()
+            true
         }
-        _ => return Err(invalid.into()),
+        ["projects", id, "users" | "labels"] if positive_id(id) => true,
+        ["projects", id, "issues" | "merge_requests", iid, "discussions"]
+            if positive_id(id) && positive_id(iid) =>
+        {
+            true
+        }
+        ["user"] => false,
+        ["groups", id] if positive_id(id) => false,
+        ["projects" | "groups", id, "members", "all", user]
+            if positive_id(id) && positive_id(user) =>
+        {
+            false
+        }
+        ["projects", id, "issues" | "merge_requests", iid]
+        | ["projects" | "groups", id, "milestones", iid]
+        | ["projects", id, "issues", iid, "links"]
+            if positive_id(id) && positive_id(iid) =>
+        {
+            false
+        }
+        ["projects", id, "issues" | "merge_requests", iid, "discussions", thread]
+            if positive_id(id) && positive_id(iid) && discussion_id(thread) =>
+        {
+            false
+        }
+        _ => return Err("Invalid GitLab read endpoint.".into()),
+    };
+    if target.query_pairs().any(|(key, _)| {
+        !list
+            || !matches!(
+                key.as_ref(),
+                "page"
+                    | "per_page"
+                    | "scope"
+                    | "state"
+                    | "non_archived"
+                    | "order_by"
+                    | "sort"
+                    | "search"
+                    | "iids[]"
+                    | "action"
+                    | "archived"
+                    | "membership"
+                    | "min_access_level"
+                    | "all_available"
+                    | "pagination"
+                    | "cursor"
+                    | "id_after"
+                    | "id_before"
+                    | "updated_after"
+                    | "updated_before"
+                    | "milestone"
+                    | "issue_type"
+                    | "include_subgroups"
+                    | "with_shared"
+                    | "with_issues_enabled"
+                    | "include_ancestors"
+                    | "include_ancestor_groups"
+                    | "in"
+            )
+    }) {
+        return Err("Invalid GitLab read query.".into());
     }
     Ok(target)
 }
 
-async fn authenticated_get(client: &Client, url: Url, token: &str) -> Result<Response, String> {
-    let mut credential =
-        HeaderValue::from_str(token).map_err(|_| "Enter a valid GitLab access token.")?;
-    credential.set_sensitive(true);
-    client
-        .get(url)
-        .header("Accept", "application/json")
-        .header("PRIVATE-TOKEN", credential)
-        .send()
-        .await
-        .map_err(|_| {
-            "Could not reach GitLab. Check the address and your network connection.".to_owned()
-        })
+fn discussion_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-async fn verify(client: &Client, base: &Url, token: &str) -> Result<(), String> {
-    let scope_error = "Use an active personal access token with only the read_api scope.";
+fn only_fields(body: Option<&Value>, allowed: &[&str]) -> bool {
+    body.and_then(Value::as_object).is_some_and(|object| {
+        !object.is_empty() && object.keys().all(|key| allowed.contains(&key.as_str()))
+    })
+}
+
+fn permission_query(body: Option<&Value>) -> bool {
+    if !only_fields(body, &["query", "variables"]) {
+        return false;
+    }
+    let data = body.unwrap();
+    let Some(query) = data["query"].as_str() else {
+        return false;
+    };
+    let query: String = query.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let variables = &data["variables"];
+    if !only_fields(Some(variables), &["path", "iid"])
+        || !variables["path"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty() && value.len() <= 1024)
+        || !variables["iid"].as_str().is_some_and(positive_id)
+    {
+        return false;
+    }
+    [
+        "queryPrismWorkPermissions($path:ID!,$iid:String!){project(fullPath:$path){item:issue(iid:$iid){userPermissions{updateIssuecreateNoteadminIssue}}}}",
+        "queryPrismWorkPermissions($path:ID!,$iid:String!){project(fullPath:$path){item:mergeRequest(iid:$iid){userPermissions{updateMergeRequestcreateNote}}}}",
+    ].contains(&query.as_str())
+}
+
+fn request_url(
+    base: &Url,
+    requested: &str,
+    method: &Method,
+    body: Option<&Value>,
+    writable: bool,
+) -> Result<Url, String> {
+    if method == Method::GET && body.is_none() {
+        return read_url(base, requested);
+    }
+    let invalid = "Invalid GitLab write endpoint or payload.";
+    let (target, path) = target_url(base, requested)?;
+    if target.query().is_some() {
+        return Err(invalid.into());
+    }
+    if method == Method::POST
+        && (path == "graphql" && permission_query(body)
+            || path == "glql" && only_fields(body, &["glql_yaml", "after"]))
+    {
+        return Ok(target);
+    }
+    if !writable {
+        return Err("This GitLab connection is read-only. Connect with API write access.".into());
+    }
+    if body.is_some_and(|data| data.to_string().len() > 350_000) {
+        return Err(invalid.into());
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    let valid = match (method.as_str(), parts.as_slice()) {
+        ("PUT", ["projects", id, "issues", iid]) if positive_id(id) && positive_id(iid) => {
+            only_fields(
+                body,
+                &[
+                    "title",
+                    "description",
+                    "due_date",
+                    "state_event",
+                    "milestone_id",
+                    "assignee_ids",
+                    "add_labels",
+                    "remove_labels",
+                ],
+            )
+        }
+        ("PUT", ["projects", id, "merge_requests", iid]) if positive_id(id) && positive_id(iid) => {
+            only_fields(
+                body,
+                &[
+                    "title",
+                    "description",
+                    "state_event",
+                    "add_labels",
+                    "remove_labels",
+                    "assignee_ids",
+                    "reviewer_ids",
+                    "milestone_id",
+                ],
+            )
+        }
+        ("PUT", ["projects" | "groups", id, "milestones", iid])
+            if positive_id(id) && positive_id(iid) =>
+        {
+            only_fields(
+                body,
+                &[
+                    "title",
+                    "description",
+                    "start_date",
+                    "due_date",
+                    "state_event",
+                ],
+            )
+        }
+        ("POST", ["projects", id, "issues"]) if positive_id(id) => {
+            only_fields(body, &["title", "description", "due_date"])
+        }
+        ("POST", ["projects", id, "issues" | "merge_requests", iid, "discussions"])
+            if positive_id(id) && positive_id(iid) =>
+        {
+            only_fields(body, &["body"])
+        }
+        (
+            "POST",
+            ["projects", id, "issues" | "merge_requests", iid, "discussions", thread, "notes"],
+        ) if positive_id(id) && positive_id(iid) && discussion_id(thread) => {
+            only_fields(body, &["body"])
+        }
+        (
+            "PUT",
+            ["projects", id, "issues" | "merge_requests", iid, "discussions", thread, "notes", note],
+        ) if positive_id(id) && positive_id(iid) && discussion_id(thread) && positive_id(note) => {
+            only_fields(body, &["body"])
+        }
+        ("POST", ["projects", id, "issues", iid, "links"])
+            if positive_id(id) && positive_id(iid) =>
+        {
+            only_fields(
+                body,
+                &["target_project_id", "target_issue_iid", "link_type"],
+            ) && body.is_some_and(|data| data["link_type"] == "relates_to")
+        }
+        ("DELETE", ["projects", id, "issues", iid, "links", link])
+            if positive_id(id) && positive_id(iid) && positive_id(link) =>
+        {
+            body.is_none()
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(target)
+    } else {
+        Err(invalid.into())
+    }
+}
+
+async fn authenticated_request(
+    client: &Client,
+    url: Url,
+    token: &str,
+    method: Method,
+    body: Option<&Value>,
+    oauth: bool,
+) -> Result<Response, String> {
+    let bearer;
+    let value = if oauth {
+        bearer = format!("Bearer {token}");
+        &bearer
+    } else {
+        token
+    };
+    let mut credential =
+        HeaderValue::from_str(value).map_err(|_| "Enter a valid GitLab access token.")?;
+    credential.set_sensitive(true);
+    let request = client
+        .request(method, url)
+        .header("Accept", "application/json")
+        .header(
+            if oauth {
+                "Authorization"
+            } else {
+                "PRIVATE-TOKEN"
+            },
+            credential,
+        );
+    let request = match body {
+        Some(data) => request.json(data),
+        None => request,
+    };
+    request.send().await.map_err(|_| {
+        "Could not reach GitLab. Check the address and your network connection.".to_owned()
+    })
+}
+
+async fn verify(client: &Client, base: &Url, token: &str) -> Result<bool, String> {
+    let scope_error = "Use an active personal access token with api or read_api access.";
     let token_url = base
         .join("api/v4/personal_access_tokens/self")
         .map_err(|_| "Invalid GitLab URL.")?;
-    let info = authenticated_get(client, token_url, token).await?;
+    let info = authenticated_request(client, token_url, token, Method::GET, None, false).await?;
     if matches!(info.status().as_u16(), 401 | 403 | 404) {
         return Err(scope_error.into());
     }
@@ -264,13 +545,17 @@ async fn verify(client: &Client, base: &Url, token: &str) -> Result<(), String> 
         .json()
         .await
         .map_err(|_| "GitLab returned invalid token information.")?;
-    if !info.active || info.revoked || info.scopes.as_slice() != ["read_api"] {
+    let writable = info.scopes.iter().any(|scope| scope == "api");
+    if !info.active
+        || info.revoked
+        || (!writable && !info.scopes.iter().any(|scope| scope == "read_api"))
+    {
         return Err(scope_error.into());
     }
     let user_url = base
         .join("api/v4/user")
         .map_err(|_| "Invalid GitLab URL.")?;
-    let user = authenticated_get(client, user_url, token).await?;
+    let user = authenticated_request(client, user_url, token, Method::GET, None, false).await?;
     if !user.status().is_success() {
         return Err(scope_error.into());
     }
@@ -286,7 +571,7 @@ async fn verify(client: &Client, base: &Url, token: &str) -> Result<(), String> 
     {
         return Err(scope_error.into());
     }
-    Ok(())
+    Ok(writable)
 }
 
 #[tauri::command]
@@ -305,8 +590,8 @@ pub(super) async fn prism_direct_connect(
     if !(12..=512).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err("Enter a valid GitLab access token.".into());
     }
-    verify(&state.client, &base, token).await?;
-    state.direct.save(base, token.to_owned())
+    let writable = verify(&state.client, &base, token).await?;
+    state.direct.save(base, token.to_owned(), writable, None)
 }
 
 #[tauri::command]
@@ -315,18 +600,51 @@ pub(super) async fn prism_direct_disconnect(state: State<'_, Desktop>) -> Result
 }
 
 #[tauri::command]
-pub(super) async fn prism_direct_get(
+pub(super) async fn prism_direct_request(
     state: State<'_, Desktop>,
     url: String,
+    method: String,
+    body: Option<Value>,
+    generation: u64,
 ) -> Result<DirectResponse, String> {
     let connection = state
         .direct
         .get()?
         .ok_or("Connect a GitLab account to continue.")?;
-    let target = read_url(&connection.base, &url)?;
-    let response = authenticated_get(&state.client, target, &connection.token).await?;
+    if connection.generation != generation {
+        return Err("The GitLab connection changed.".into());
+    }
+    let method =
+        Method::from_bytes(method.as_bytes()).map_err(|_| "Invalid GitLab request method.")?;
+    let target = request_url(
+        &connection.base,
+        &url,
+        &method,
+        body.as_ref(),
+        connection.writable,
+    )?;
+    let connection = match oauth::fresh(&state.direct, &state.client, connection).await {
+        Ok(value) => value,
+        Err(oauth::RefreshError::Expired) => {
+            return Ok(DirectResponse {
+                status: 401,
+                headers: vec![],
+                body: Value::Null,
+            })
+        }
+        Err(oauth::RefreshError::Other(error)) => return Err(error),
+    };
+    let response = authenticated_request(
+        &state.client,
+        target,
+        &connection.token,
+        method,
+        body.as_ref(),
+        connection.oauth.is_some(),
+    )
+    .await?;
     let status = response.status().as_u16();
-    let headers = ["link", "x-next-page", "x-total"]
+    let headers = ["link", "x-next-page", "x-total", "retry-after"]
         .into_iter()
         .filter_map(|name| {
             response
@@ -337,7 +655,7 @@ pub(super) async fn prism_direct_get(
                 .map(|value| (name.to_owned(), value.to_owned()))
         })
         .collect();
-    let body = if response.status().is_success() {
+    let body = if response.status().is_success() && status != 204 {
         response
             .json()
             .await
@@ -362,6 +680,72 @@ mod tests {
     };
 
     #[test]
+    fn limits_direct_writes_and_preserves_read_only_permissions() {
+        let base = instance("https://gitlab.example.test/company").unwrap();
+        let discussion = base
+            .join("api/v4/projects/32/issues/4/discussions/abcd123/notes")
+            .unwrap();
+        let body = serde_json::json!({"body": "Test reply"});
+        assert!(request_url(&base, discussion.as_str(), &Method::POST, Some(&body), true).is_ok());
+        assert!(request_url(
+            &base,
+            discussion.as_str(),
+            &Method::POST,
+            Some(&body),
+            false
+        )
+        .is_err());
+        assert!(request_url(&base, discussion.as_str(), &Method::DELETE, None, true).is_err());
+        let note = base
+            .join("api/v4/projects/32/issues/4/discussions/abcd123/notes/57")
+            .unwrap();
+        assert!(request_url(&base, note.as_str(), &Method::PUT, Some(&body), true).is_ok());
+        assert!(request_url(&base, note.as_str(), &Method::PUT, Some(&body), false).is_err());
+        let labels = base
+            .join("api/v4/projects/32/labels?include_ancestor_groups=true")
+            .unwrap();
+        assert!(request_url(&base, labels.as_str(), &Method::GET, None, false).is_ok());
+        let merge = base.join("api/v4/projects/32/merge_requests/4").unwrap();
+        let metadata = serde_json::json!({
+            "title": "Draft: Updated", "add_labels": "Review", "remove_labels": "Operations",
+            "assignee_ids": [5], "reviewer_ids": [4], "milestone_id": 0
+        });
+        assert!(request_url(&base, merge.as_str(), &Method::PUT, Some(&metadata), true).is_ok());
+        assert!(request_url(&base, merge.as_str(), &Method::PUT, Some(&metadata), false).is_err());
+        let issue = base.join("api/v4/projects/32/issues/4").unwrap();
+        assert!(request_url(
+            &base,
+            issue.as_str(),
+            &Method::PUT,
+            Some(&serde_json::json!({"title": "Updated"})),
+            true
+        )
+        .is_ok());
+        assert!(request_url(
+            &base,
+            issue.as_str(),
+            &Method::PUT,
+            Some(&serde_json::json!({"confidential": false})),
+            true
+        )
+        .is_err());
+        let graphql = base.join("api/graphql").unwrap();
+        let query = serde_json::json!({
+            "query": "query PrismWorkPermissions($path: ID!, $iid: String!) { project(fullPath: $path) { item: issue(iid: $iid) { userPermissions { updateIssue createNote adminIssue } } } }",
+            "variables": {"path": "company/platform", "iid": "4"}
+        });
+        assert!(request_url(&base, graphql.as_str(), &Method::POST, Some(&query), false).is_ok());
+        assert!(request_url(
+            &base,
+            graphql.as_str(),
+            &Method::POST,
+            Some(&serde_json::json!({"query": "mutation { todoMarkAllDone { errors } }"})),
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
     fn permits_only_the_configured_instance_and_personal_read_endpoints() {
         let base = instance("https://gitlab.example.test/company").unwrap();
         assert_eq!(base.as_str(), "https://gitlab.example.test/company/");
@@ -370,7 +754,12 @@ mod tests {
             "issues?scope=assigned_to_me&page=2",
             "merge_requests?scope=reviews_for_me",
             "todos?state=done",
+            "projects?membership=true&order_by=id&sort=asc&per_page=100&pagination=keyset&id_after=42",
+            "projects/32/issues?scope=all&order_by=created_at&sort=asc&per_page=100&pagination=keyset&cursor=opaque%2Bcursor%3D%3D",
             "projects/32/issues/4",
+            "projects/32/merge_requests/4/discussions?per_page=100&page=2",
+            "groups/12/milestones/3",
+            "groups/12/merge_requests?milestone=Release+1&scope=all&page=1",
         ] {
             assert!(
                 read_url(&base, &format!("{base}api/v4/{path}")).is_ok(),
@@ -382,6 +771,8 @@ mod tests {
             "https://gitlab.example.test/api/v4/user",
             "https://gitlab.example.test/company/api/v4/projects/0/issues/4",
             "https://gitlab.example.test/company/api/v4/projects/32/issues/4/notes",
+            "https://gitlab.example.test/company/api/v4/projects/32/issues?private_token=example",
+            "https://gitlab.example.test/company/api/v4/projects/32/issues/4/discussions?access_token=example",
             "https://gitlab.example.test/company/api/v4/personal_access_tokens/self",
             "https://gitlab.example.test/company/api/v4/issues?access_token=example",
             "https://user@gitlab.example.test/company/api/v4/user",
@@ -396,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn authorizes_a_personal_read_only_token_against_gitlab() {
+    fn detects_personal_gitlab_token_capabilities() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = Url::parse(&format!("http://{}/gitlab/", server.local_addr().unwrap())).unwrap();
         let fixture = thread::spawn(move || {
@@ -412,6 +803,10 @@ mod tests {
                 (
                     "/gitlab/api/v4/personal_access_tokens/self",
                     r#"{"user_id":42,"active":true,"revoked":false,"scopes":["api"]}"#,
+                ),
+                (
+                    "/gitlab/api/v4/user",
+                    r#"{"id":42,"name":"Alex","username":"alex"}"#,
                 ),
             ] {
                 let (mut connection, _) = server.accept().unwrap();
@@ -440,11 +835,8 @@ mod tests {
             .build()
             .unwrap();
         tauri::async_runtime::block_on(async {
-            assert!(verify(&client, &base, "fixture-read-token").await.is_ok());
-            assert!(verify(&client, &base, "fixture-read-token")
-                .await
-                .unwrap_err()
-                .contains("read_api"));
+            assert!(!verify(&client, &base, "fixture-read-token").await.unwrap());
+            assert!(verify(&client, &base, "fixture-read-token").await.unwrap());
         });
         fixture.join().unwrap();
     }

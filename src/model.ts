@@ -63,7 +63,7 @@ export type Viewer = {
   groups: Group[];
   personalToken: boolean;
   gitlabUrl: string | null;
-  direct?: { persisted: boolean };
+  direct?: { persisted: boolean; writable: boolean; oauth?: boolean };
 };
 export type Page<T> = { items: T[]; total: number | null; hasMore: boolean };
 export type PersonalOverview = {

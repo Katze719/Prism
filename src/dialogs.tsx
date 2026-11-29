@@ -147,6 +147,7 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
   return <Modal title="Workspace settings" close={close}><div className="modal-body settings-body">
     {viewer.direct ? <section><h3><KeyRound size={17} /> Direct GitLab connection</h3>
       <p>{viewer.gitlabUrl}</p>
+      <p>{viewer.direct.oauth ? 'GitLab OAuth · ' : ''}{viewer.direct.writable ? 'Read and write access' : 'Read-only access'}</p>
       <p>{viewer.direct.persisted ? 'Your read-only token is stored in your system keychain.' : 'Your token is kept for this session. Unlock your system keychain to save it next time.'}</p>
     </section> : <section><h3><KeyRound size={17} /> Personal GLQL token</h3><p>Optional. Use a GitLab personal access token with <code>read_api</code> for your account.</p>
       <form onSubmit={event => { event.preventDefault(); void run(() => api.personalToken(pat), 'Personal token saved.'); }}>

@@ -104,12 +104,15 @@ function DirectLogin({ onLogin, gitlabUrl, switchMode, connectionError }: {
 }) {
   const [url, setUrl] = useState(gitlabUrl ?? '');
   const [token, setToken] = useState('');
+  const [clientId, setClientId] = useState('');
+  const [oauth, setOAuth] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const update = async (disconnect = false) => {
     setBusy(true); setError('');
     try {
       if (disconnect) { await api.logout(); setUrl(''); }
+      else if (oauth) await api.connectDirectOauth(url, clientId);
       else await api.connectDirect(url, token);
       setToken('');
       await onLogin();
@@ -118,14 +121,21 @@ function DirectLogin({ onLogin, gitlabUrl, switchMode, connectionError }: {
   };
 
   return <main className="login-shell"><div className="login-card"><Brand /><h1>Connect directly to GitLab</h1>
-    <p>Read your issues, mentions, and reviews with a personal access token scoped to <code>read_api</code>.</p>
-    {gitlabUrl && !error && !connectionError && <Notice>GitLab rejected the current token. Enter a new token to reconnect.</Notice>}
+    <div className="record-tabs">
+      <button type="button" aria-pressed={!oauth} disabled={busy} onClick={() => { setOAuth(false); setError(''); }}>Access token</button>
+      <button type="button" aria-pressed={oauth} disabled={busy} onClick={() => { setOAuth(true); setError(''); }}>Browser sign-in</button>
+    </div>
+    {oauth ? <p>Use a public GitLab OAuth application with the <code>api</code> scope and callback <code>http://127.0.0.1:48173/auth/callback</code>.</p> :
+      <p>Use a personal access token with <code>api</code> to read and write, or <code>read_api</code> to browse your workspace.</p>}
+    {gitlabUrl && !error && !connectionError && <Notice>GitLab rejected the current credentials. Connect again to continue.</Notice>}
     <form className="connection-form" onSubmit={event => { event.preventDefault(); void update(); }}>
-      <label>GitLab URL<input type="url" required value={url} onChange={event => setUrl(event.target.value)} placeholder="https://gitlab.example.com" /></label>
-      <label>Personal access token<input type="password" required autoComplete="off" value={token} onChange={event => setToken(event.target.value)} placeholder="Paste a read_api token" /></label>
-      <button type="submit" className="button primary" disabled={busy || !url.trim() || !token.trim()}>
-        {busy ? <LoaderCircle className="spin" size={17} /> : <GitPullRequest size={17} />}{busy ? 'Connecting…' : 'Connect to GitLab'}
+      <label>GitLab URL<input type="url" required disabled={busy} value={url} onChange={event => setUrl(event.target.value)} placeholder="https://gitlab.example.com" /></label>
+      {oauth ? <label>OAuth application ID<input required disabled={busy} autoComplete="off" value={clientId} onChange={event => setClientId(event.target.value)} /></label> :
+        <label>Personal access token<input type="password" required disabled={busy} autoComplete="off" value={token} onChange={event => setToken(event.target.value)} placeholder="Paste a GitLab token" /></label>}
+      <button type="submit" className="button primary" disabled={busy || !url.trim() || !(oauth ? clientId : token).trim()}>
+        {busy ? <LoaderCircle className="spin" size={17} /> : <GitPullRequest size={17} />}{busy ? 'Connecting…' : oauth ? 'Continue in browser' : 'Connect to GitLab'}
       </button>
+      {oauth && busy && <button type="button" className="button" onClick={() => void api.cancelDirectOauth().catch(value => setError(errorMessage(value)))}>Cancel browser sign-in</button>}
     </form>
     {(error || connectionError) && <Notice error>{error || connectionError}</Notice>}
     {gitlabUrl && <button className="text-link" type="button" disabled={busy} onClick={() => void update(true)}>Remove saved GitLab connection</button>}

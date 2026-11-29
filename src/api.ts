@@ -64,6 +64,8 @@ export const api = {
   desktopInfo: async () => (await import('@tauri-apps/api/core')).invoke<DesktopInfo>('prism_desktop_info'),
   setDesktopMode: (mode: DesktopMode) => { desktopMode = mode; },
   connectDirect: async (url: string, token: string) => (await local()).connect(url, token),
+  connectDirectOauth: async (url: string, clientId: string) => (await local()).connectOauth(url, clientId),
+  cancelDirectOauth: async () => (await local()).cancelOauth(),
   viewer: async () => direct() ? (await local()).viewer() : isDemo ? (await sample()).viewer() : request<Viewer>('/api/viewer'),
   personal: async (refresh = false) => {
     if (direct()) return directRead(client => client.personal(refresh));
