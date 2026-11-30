@@ -39,6 +39,8 @@ export type MergeRequest = {
   roles: string[];
   updatedAt: string;
 };
+export const mergeRoles = ['Review requested', 'Authored', 'Assigned'] as const;
+export type MergeRole = typeof mergeRoles[number];
 export type Todo = {
   id: number;
   title: string;
@@ -202,4 +204,8 @@ export function personalOverview(issues: Issue[], todos: Todo[], merges: MergeRe
 
 export function pageOf<T>(items: T[], page = 1, size = 25): Page<T> {
   return { items: items.slice((page - 1) * size, page * size), total: items.length, hasMore: items.length > page * size };
+}
+
+export function mergePage(items: MergeRequest[], page: number, role?: MergeRole): Page<MergeRequest> {
+  return pageOf(role ? items.filter(item => item.roles.includes(role)) : items, page);
 }

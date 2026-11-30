@@ -1,5 +1,5 @@
-import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
-import { isMention, isOverdue, issueKey, pageOf, timeline } from './model.ts';
+import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, MergeRole, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
+import { isMention, isOverdue, issueKey, mergePage, pageOf, timeline } from './model.ts';
 import { summarizeEpic } from './epics.ts';
 import { mergeRequestTitle } from './gitlab.ts';
 import { readReviewChecklist, writeReviewChecklist } from './review-checklist.ts';
@@ -112,6 +112,7 @@ function personalMerges() {
   return merges.filter(merge => mergeStates.get(merge.id) !== 'closed').flatMap(merge => {
     const work = demo.work({ kind: 'merge_request', projectId: merge.projectId!, iid: merge.iid });
     const roles = [...merge.roles];
+    if (work.assignees.some(person => person.id === demoUser.id)) roles.push('Assigned');
     if (work.reviewers.some(person => person.id === demoUser.id) ||
         work.reviewChecklist?.some(entry => !entry.completed && entry.username.toLowerCase() === demoUser.username)) {
       roles.push('Review requested');
@@ -248,7 +249,7 @@ export const demo = {
   },
   mentions: (view: 'mentions' | 'inbox', state: string, page: number): Page<Todo> =>
     pageOf(mentions.filter(todo => todo.state === state && (view === 'inbox' || isMention(todo))), page),
-  merges: (page: number) => pageOf(personalMerges(), page),
+  merges: (page: number, role?: MergeRole) => mergePage(personalMerges(), page, role),
   management: (filters: Filters) => {
     const matches = issues.filter(issue =>
       (!filters.project || issue.projectId === filters.project) &&

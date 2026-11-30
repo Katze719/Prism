@@ -505,12 +505,18 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal(requested.json().reviewers[0].id, profiles.guest.id);
     assert.deepEqual((await run('/api/personal', { token })).json().reviews[0].roles, ['Authored', 'Review requested']);
     assert.deepEqual((await run('/api/personal/merges', { token: guest })).json().items[0].roles, ['Review requested']);
+    const reviewMerges = (session = token) => run('/api/personal/merges?role=Review+requested', { token: session });
+    const reviewPage = await reviewMerges();
+    assert.equal(reviewPage.statusCode, 200, reviewPage.body);
+    assert.deepEqual(reviewPage.json().items[0].roles, ['Authored', 'Review requested']);
     const completed = await editMerge({ reviewChecklist: [{ username: 'alex', completed: true }, { username: '123456', completed: false }],
       expectedUpdatedAt: requested.json().updatedAt });
     assert.equal(completed.statusCode, 200, completed.body);
     assert.equal(completed.json().description, 'Document API pagination.\n\n# NeedsReview\n\n- [ ] @123456\n- [x] @alex\n');
     assert.equal((await run('/api/personal', { token })).json().counts.reviews, 0);
     assert.equal((await run('/api/personal', { token: guest })).json().counts.reviews, 1);
+    assert.deepEqual((await reviewMerges()).json(), { items: [], total: 0, hasMore: false });
+    assert.deepEqual((await reviewMerges(guest)).json().items[0].roles, ['Review requested']);
     for (const [path, thread] of [[issueWork, 'fixture-issue-thread'], [mrWork, 'fixture-merge-thread']]) {
       const conversation = path + '/discussions';
       const comment = (payload: object, session = token) => run(conversation, { method: 'POST', token: session, origin: config.appUrl, payload });

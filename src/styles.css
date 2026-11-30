@@ -196,6 +196,7 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .search-input.inline { width: min(208px, 42vw); }
 .search-input.inline input { font-size: 12px; }
 .segments { display: flex; gap: 3px; border: 1px solid var(--border); border-radius: 7px; background: var(--inset); padding: 3px; }
+.merge-filters { flex-wrap: wrap; }
 .segments button { padding: 4px 10px; font-size: 12px; border-radius: 4px; color: var(--muted); font-weight: 610; white-space: nowrap; }
 .segments button[aria-pressed=true] { background: var(--accent-bg-hover); color: var(--accent-hover); }
 .segments button:hover { color: var(--text); }

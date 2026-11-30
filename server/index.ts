@@ -5,7 +5,7 @@ import fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Issue, MergeRequest, Person, Todo, Viewer } from '../src/model.ts';
-import { canEditMetadata, isMention, issueKey, pageOf, personalOverview } from '../src/model.ts';
+import { canEditMetadata, isMention, issueKey, mergePage, mergeRoles, pageOf, personalOverview } from '../src/model.ts';
 import { configuration, HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import { GitLab, GitLabError } from './gitlab.ts';
@@ -294,8 +294,8 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
 
   app.get('/api/personal/merges', async request => {
     const { user, gitlab } = await authed(request);
-    const { page } = z.object({ page: pagination }).parse(request.query);
-    return pageOf(await myMerges(user, gitlab), page);
+    const { page, role } = z.object({ page: pagination, role: z.enum(mergeRoles).optional() }).parse(request.query);
+    return mergePage(await myMerges(user, gitlab), page, role);
   });
 
   for (const view of ['mentions', 'inbox'] as const) {

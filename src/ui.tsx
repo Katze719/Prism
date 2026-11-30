@@ -109,8 +109,10 @@ export function TodoList({ items, onTodo, compact }: { items: Todo[]; onTodo: (t
   </li>)}</ul>;
 }
 
-export function MRList({ items, onMerge }: { items: MergeRequest[]; onMerge: (item: MergeRequest) => void }) {
-  if (!items.length) return <Empty icon={GitPullRequest} title="No open merge requests" />;
+export function MRList({ items, onMerge, emptyTitle = 'No open merge requests' }: {
+  items: MergeRequest[]; onMerge: (item: MergeRequest) => void; emptyTitle?: string;
+}) {
+  if (!items.length) return <Empty icon={GitPullRequest} title={emptyTitle} />;
   return <ul className="feed merge-list">{items.map(item => <li key={item.id}>
     <button className="feed-row" onClick={() => onMerge(item)} type="button"><span className="event-icon purple"><GitPullRequest size={16} /></span>
       <span className="feed-text"><strong>{item.title}</strong><small>{item.project} · !{item.iid}</small></span>

@@ -1,6 +1,6 @@
 import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
-import { issueKey, pageOf } from './model.ts';
-import type { Group } from './model.ts';
+import { issueKey, mergePage, pageOf } from './model.ts';
+import type { Group, MergeRole } from './model.ts';
 import type { SearchUpdates } from './local-search.ts';
 import type { DirectReader } from './standalone.ts';
 
@@ -127,9 +127,9 @@ export const api = {
     if (direct()) return directRead(async client => view === 'mentions' ? pageOf(await client.myMentions(state), page) : client.inbox(state, page));
     return isDemo ? (await sample()).mentions(view, state, page) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page }));
   },
-  merges: async (page: number) => {
-    if (direct()) return directRead(async client => pageOf(await client.myMerges(), page));
-    return isDemo ? (await sample()).merges(page) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page }));
+  merges: async (page: number, role?: MergeRole) => {
+    if (direct()) return directRead(async client => mergePage(await client.myMerges(), page, role));
+    return isDemo ? (await sample()).merges(page, role) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page, role }));
   },
   management: async (group: number, filters: Filters, refresh = false, publish?: (value: ManagementOverview) => void): Promise<ManagementOverview> => {
     if (direct()) return directRead(client => client.management(group, filters, refresh, publish));

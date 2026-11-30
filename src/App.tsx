@@ -4,8 +4,8 @@ import type { ReactNode } from 'react';
 import { api, ApiError, desktop, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
 import { DependencyPanel, ItemDialog, SettingsDialog } from './dialogs.tsx';
-import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, Page, Person, Todo, Viewer } from './model.ts';
-import { isOverdue, issueKey } from './model.ts';
+import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, Todo, Viewer } from './model.ts';
+import { isOverdue, issueKey, mergeRoles } from './model.ts';
 import { MilestoneDialog, WorkDialog } from './details.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { MilestoneSchedule } from './milestone-schedule.tsx';
@@ -195,6 +195,7 @@ function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct 
   const [draft, setDraft] = useState('');
   const [query, setQuery] = useState('');
   const [state, setState] = useState<'pending' | 'done'>('pending');
+  const [mergeRole, setMergeRole] = useState<MergeRole>();
   const [timelineKind, setTimelineKind] = useState<'all' | 'upcoming' | 'activity'>('all');
   const [refreshError, setRefreshError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -212,7 +213,7 @@ function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct 
   const issues = useResource(`personal-issues:${page}:${query}:${revision}`, () => api.personalIssues(page, query), view === 'issues');
   const todos = useResource(`personal-${view}:${state}:${page}:${revision}`,
     () => api.todos(view === 'mentions' ? 'mentions' : 'inbox', state, page), view === 'mentions' || view === 'inbox');
-  const merges = useResource(`personal-merges:${page}:${revision}`, () => api.merges(page), view === 'merges');
+  const merges = useResource(`personal-merges:${mergeRole ?? ''}:${page}:${revision}`, () => api.merges(page, mergeRole), view === 'merges');
   const data = personal.data;
   const overviewIssues = direct ? assigned.data?.items : data?.issues;
   const completeIssues = assigned.data?.complete ? assigned.data.items : undefined;
@@ -283,8 +284,15 @@ function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct 
   }
 
   if (view === 'merges') return <><Title title="Merge Requests" detail="Open merge requests you authored, own, or were asked to review." />
+    <div className="filter-bar">
+      <div className="segments merge-filters" role="group" aria-label="Filter merge requests by role">
+        {[undefined, ...mergeRoles].map(role => <button key={role ?? 'all'} type="button" aria-pressed={mergeRole === role}
+          onClick={() => { setMergeRole(role); setPage(1); }}>{role ?? 'All'}</button>)}
+      </div>
+    </div>
     <ErrorNotice error={merges.error} retry={merges.reload} /><Card title="Open merge requests" icon={GitPullRequest}>
-      {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} /><Pager page={page} data={merges.data} onPage={setPage} /></> : !merges.error && <Pending />}
+      {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} emptyTitle={mergeRole ? 'No matching merge requests' : undefined} />
+        <Pager page={page} data={merges.data} onPage={setPage} /></> : !merges.error && <Pending />}
     </Card></>;
 
   return <><Title title="My Timeline" detail="Due dates and recent activity from your personal workspace." />

@@ -1,5 +1,5 @@
 import { AtSign, ChevronRight, CircleDot, GitPullRequest, Layers3, LoaderCircle, RefreshCw, Search } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, isDemo } from './api.ts';
 import { Modal } from './dialogs.tsx';
 import { Dropdown } from './dropdown.tsx';
@@ -11,6 +11,7 @@ const resultTypes = [{ value: '' as const, label: 'All types' }, ...(Object.keys
 const icons = { issue: CircleDot, merge_request: GitPullRequest, comment: AtSign, epic: Layers3 };
 
 export function GlobalSearchDialog({ close, onSelect, direct }: { close: () => void; onSelect: (hit: SearchHit) => void; direct?: boolean }) {
+  const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState<SearchKind | undefined>();
   const [page, setPage] = useState(1);
@@ -49,9 +50,9 @@ export function GlobalSearchDialog({ close, onSelect, direct }: { close: () => v
     finally { setRefreshing(false); }
   };
 
-  return <Modal title="Search GitLab" width="wide-modal" close={close}><div className="modal-body">
+  return <Modal title="Search GitLab" width="wide-modal" close={close} initialFocus={input}><div className="modal-body">
     <div className="search-controls">
-      <label className="search-input"><Search size={17} /><input autoFocus placeholder="Search GitLab content" aria-label="Search GitLab content" maxLength={200}
+      <label className="search-input"><Search size={17} /><input ref={input} placeholder="Search GitLab content" aria-label="Search GitLab content" maxLength={200}
         value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} /></label>
       <Dropdown label="Result type" value={kind ?? ''} options={resultTypes}
         onChange={value => { setKind(value || undefined); setPage(1); }} />

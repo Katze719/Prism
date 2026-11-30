@@ -1,6 +1,6 @@
 import { AtSign, ChevronRight, CircleDot, ExternalLink, GitPullRequest, KeyRound, Link2, LoaderCircle, LogOut, Monitor, Moon, Palette, Plus, Search, Settings, Sun, Timer, Trash2, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ReactNode, RefObject } from 'react';
 import { api, isDemo, sameIssue } from './api.ts';
 import { Dropdown } from './dropdown.tsx';
 import type { Dependency, Group, Issue, IssueRef, MergeRequest, Todo, Viewer } from './model.ts';
@@ -11,9 +11,14 @@ import { ThemeEditor } from './theme-editor.tsx';
 import { themePresets } from './theme-presets.ts';
 import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
 
-export function Modal({ title, close, children, width = '' }: { title: string; close: () => void; children: ReactNode; width?: string }) {
+export function Modal({ title, close, children, width = '', initialFocus }: {
+  title: string; close: () => void; children: ReactNode; width?: string; initialFocus?: RefObject<HTMLElement | null>;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => { ref.current?.showModal(); }, []);
+  useLayoutEffect(() => {
+    ref.current?.showModal();
+    initialFocus?.current?.focus({ preventScroll: true });
+  }, [initialFocus]);
   return <dialog ref={ref} className={`modal ${width}`} aria-label={title} onCancel={event => { event.stopPropagation(); event.preventDefault(); close(); }}
     onClick={event => { if (event.target === event.currentTarget) close(); }}>
     <div className="modal-inner">

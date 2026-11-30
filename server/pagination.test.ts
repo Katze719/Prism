@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { GitLabReader } from '../src/gitlab.ts';
+import { mergePage } from '../src/model.ts';
+import type { MergeRequest } from '../src/model.ts';
 
 const base = 'https://gitlab.example.test/gitlab';
 
@@ -64,4 +66,19 @@ test('pagination keeps requests on the original GitLab endpoint', async () => {
     await assert.rejects(reader.all('projects'), /invalid pagination link/i);
     assert.equal(reader.requests.length, 1);
   }
+});
+
+test('merge requests are filtered by role before pagination', () => {
+  const authored = Array.from({ length: 25 }, (_, index): MergeRequest => ({
+    id: index + 1, iid: index + 1, project: 'Backend', title: 'Backend update',
+    url: base, draft: false, roles: ['Authored'], updatedAt: '2026-01-01T00:00:00Z',
+  }));
+  const review = { ...authored[0], id: 26, iid: 26, roles: ['Assigned', 'Review requested'] };
+  const items = [...authored, review];
+
+  assert.equal(mergePage(items, 1).hasMore, true);
+  assert.deepEqual(mergePage(items, 2).items, [review]);
+  assert.deepEqual(mergePage(items, 1, 'Review requested'), { items: [review], total: 1, hasMore: false });
+  assert.deepEqual(mergePage(items, 1, 'Assigned').items, [review]);
+  assert.deepEqual(mergePage(items, 1, 'Authored').items, authored);
 });
