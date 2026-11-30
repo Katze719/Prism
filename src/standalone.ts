@@ -1,18 +1,20 @@
 import { invoke } from '@tauri-apps/api/core';
 import { mapLimit } from './concurrency.ts';
+import { directCache, type DirectCache } from './direct-cache.ts';
+import { DirectRequests } from './direct-requests.ts';
+import { DirectWorkspace, type WorkspaceSnapshot } from './direct-workspace.ts';
 import { summarizeEpic } from './epics.ts';
 import { GitLabError, GitLabReader, HttpError } from './gitlab.ts';
-import { LocalSearch } from './local-search.ts';
+import { LocalSearch, type SearchProjects, type SearchUpdates } from './local-search.ts';
 import { summarize } from './metrics.ts';
-import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Project, SearchKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
-import { canEditMetadata, issueKey, pageOf, personalOverview } from './model.ts';
+import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, Project, SearchKind, TimelineItem, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
+import { canEditMetadata, isMention, issueKey, pageOf, personalOverview, timeline } from './model.ts';
 import { Recent } from './recent.ts';
 
 type DirectInfo = { gitlabUrl: string | null; persisted: boolean; writable: boolean; generation: number; oauth?: boolean };
 type DirectResponse = { status: number; headers: [string, string][]; body: unknown };
 type Planning = { assigneeId: number | null; milestoneId: number | null; expectedUpdatedAt: string };
 type Blocker = { source: IssueRef; target: IssueRef };
-type Snapshot = { issues: Issue[]; projects: Project[]; updatedAt: string };
 const denied = (error: unknown) => error instanceof GitLabError && [403, 404].includes(error.status);
 
 const sameTime = (actual: string, expected: string) => {
@@ -29,31 +31,61 @@ function matches(issue: Issue, filters: Filters) {
 }
 
 export class DirectReader extends GitLabReader {
-  private readonly issues = new Recent<Issue[]>(25_000);
-  private readonly mergeList = new Recent<MergeRequest[]>(25_000);
-  private readonly todoLists = new Recent<Todo[]>(25_000);
+  private readonly identityCache = new Recent<Person>(60_000);
+  private readonly issues = new Recent<Issue[]>(60_000);
+  private readonly issuePreview = new Recent<Page<Issue>>(60_000);
+  private readonly mergeList = new Recent<MergeRequest[]>(60_000);
+  private readonly todoLists = new Recent<Todo[]>(60_000);
+  private readonly mentions = new Recent<Todo[]>(60_000);
+  private readonly todoPages = new Recent<Page<Todo>>(60_000, 64);
   private readonly groupList = new Recent<Group[]>(45_000);
   private readonly projectsList = new Recent<Project[]>(45_000);
-  private readonly snapshots = new Recent<Snapshot>(75_000, 24);
-  private readonly roadmap = new Recent<Epic[]>(15_000, 24);
+  private readonly roadmap = new Recent<Epic[]>(120_000, 24);
   private readonly catalog = new Recent<Milestone[]>(60_000, 24);
+  private readonly groupListeners = new Set<(groups: Group[]) => void>();
+  private groupPreview?: { groups: Group[]; expires: number };
+  private readonly projectListeners = new Set<(value: SearchProjects) => void>();
+  private projectPreview?: SearchProjects & { expires: number };
+  private projectDiscovery = 0;
+  private warmTimer?: ReturnType<typeof setTimeout>;
   private readonly writes = new Map<string, Promise<unknown>>();
-  private readonly searchIndex = new LocalSearch(this, () => this.myProjects());
+  private readonly requests = new DirectRequests();
+  private readonly workspace: DirectWorkspace;
+  private readonly searchIndex: LocalSearch;
+  private readonly background: GitLabReader;
 
-  constructor(readonly info: DirectInfo, private readonly transport = invoke<DirectResponse>) {
+  constructor(readonly info: DirectInfo, private readonly transport = invoke<DirectResponse>, cache?: DirectCache) {
     super(info.gitlabUrl!);
+    const reader = this;
+    this.background = new class extends GitLabReader {
+      protected http<T>(url: URL, method?: string, body?: unknown) { return reader.request<T>(url, method, body, true); }
+    }(this.base.href);
+    this.workspace = new DirectWorkspace(this.background, group => this.scope(group), cache);
+    this.searchIndex = new LocalSearch(this, this.background, () => this.myProjects(), () => this.availableSearchProjects(), cache);
   }
 
-  protected async http<T>(url: URL, method = 'GET', body?: unknown) {
-    const response = await this.transport('prism_direct_request', { url: url.href, method, body, generation: this.info.generation });
-    const headers = new Headers(response.headers);
-    const retry = headers.get('retry-after');
-    if (response.status >= 400) throw new GitLabError(response.status, retry && Number.isFinite(Number(retry)) ? Number(retry) : undefined);
-    if (response.status < 200 || response.status >= 300) throw new GitLabError(502);
-    return { data: response.body as T, response: { headers } };
+  protected http<T>(url: URL, method?: string, body?: unknown) { return this.request<T>(url, method, body, false); }
+
+  private request<T>(url: URL, method = 'GET', body: unknown, background: boolean) {
+    return this.requests.run(async () => {
+      const response = await this.transport('prism_direct_request', { url: url.href, method, body, generation: this.info.generation });
+      const headers = new Headers(response.headers);
+      const retry = headers.get('retry-after');
+      const wait = retry && (Number.isFinite(Number(retry)) ? Number(retry) : Math.ceil((Date.parse(retry) - Date.now()) / 1000));
+      if (response.status === 401) this.identityCache.clear();
+      if (response.status >= 400) throw new GitLabError(response.status, typeof wait === 'number' && Number.isFinite(wait) ? Math.max(1, wait) : undefined);
+      if (response.status < 200 || response.status >= 300) throw new GitLabError(502);
+      return { data: response.body as T, response: { headers } };
+    }, background);
   }
 
-  stop() { this.searchIndex.stop(); }
+  stop() {
+    clearTimeout(this.warmTimer);
+    this.groupListeners.clear(); this.projectListeners.clear();
+    this.searchIndex.stop(); this.workspace.stop(); this.requests.stop();
+  }
+  warmSearch() { this.warmTimer ??= setTimeout(() => this.searchIndex.start(), 2_000); }
+  identity() { return this.identityCache.get('user', this.user); }
 
   private writeAccess() {
     if (!this.info.writable) throw new HttpError(403, 'Connect with GitLab API write access to make changes.');
@@ -68,37 +100,112 @@ export class DirectReader extends GitLabReader {
     finally { if (this.writes.get(key) === current) this.writes.delete(key); }
   }
 
-  private recache() {
-    this.issues.clear(); this.mergeList.clear(); this.snapshots.clear(); this.roadmap.clear(); this.catalog.clear();
+  private recache(project?: number) {
+    this.issues.clear(); this.issuePreview.clear(); this.mergeList.clear(); this.workspace.invalidate(project); this.roadmap.clear();
   }
 
+  refreshPersonal() { this.issues.clear(); this.issuePreview.clear(); this.mergeList.clear(); this.todoLists.clear(); this.todoPages.clear(); this.mentions.clear(); }
+
   async personal(refresh: boolean) {
-    if (refresh) { this.recache(); this.todoLists.clear(); }
+    if (refresh) this.refreshPersonal();
     const [issues, todos, merges] = await Promise.all([this.assigned(), this.myTodos('pending'), this.myMerges()]);
     return personalOverview(issues, todos, merges);
   }
 
-  assigned() { return this.issues.get('assigned', () => this.personalIssues({ all: true })); }
-  myMerges() { return this.mergeList.get('open', () => this.personalMerges()); }
+  assignedPreview() { return this.issuePreview.get('first', () => this.personalIssues({ page: 1, size: 10 })); }
+  assigned() {
+    return this.issues.get('assigned', async () => {
+      const first = await this.assignedPreview();
+      return first.hasMore ? this.personalIssues({ all: true }) : first.items;
+    });
+  }
+  myMerges() { return this.mergeList.get('open', async () => this.personalMerges((await this.identity()).username)); }
   myTodos(state: 'pending' | 'done') { return this.todoLists.get(state, () => super.todos(state)); }
+  inbox(state: 'pending' | 'done', page: number) {
+    return this.todoPages.get(state + ':' + page, () => this.todoPage(state, page));
+  }
+  myMentions(state: 'pending' | 'done') {
+    return this.mentions.get(state, async () => {
+      const results = (await Promise.all(['mentioned', 'directly_addressed'].map(action => super.todos(state, action)))).flat().filter(isMention);
+      return [...new Map(results.map(todo => [todo.id, todo])).values()].sort((a, b) => b.id - a.id);
+    });
+  }
+  async personalTimeline(kind: 'all' | 'upcoming' | 'activity', page: number, size = 25): Promise<Page<TimelineItem>> {
+    const [issues, merges] = await Promise.all([kind === 'activity' ? [] : this.assigned(), kind === 'upcoming' ? [] : this.myMerges()]);
+    const upcoming = timeline(issues, [], []);
+    if (kind === 'upcoming') return pageOf(upcoming, page, size);
+    const needed = page * size + 1 - upcoming.length;
+    if (needed <= 0) return { ...pageOf(upcoming, page, size), total: null };
+    const todos: Todo[] = [];
+    let more = true;
+    for (let next = 1; more && todos.length < needed; next++) {
+      const slice = await this.inbox('pending', next);
+      todos.push(...slice.items);
+      more = slice.hasMore;
+    }
+    const result = pageOf([...upcoming, ...timeline([], merges, todos)], page, size);
+    return { ...result, total: more ? null : result.total, hasMore: more || result.hasMore };
+  }
   personalPage(page: number, q: string) { return q ? this.personalIssues({ page, q }) : this.assigned().then(items => pageOf(items, page)); }
 
-  myProjects() { return this.projectsList.get('membership', () => this.searchProjects()); }
-
-  groups() {
-    return this.groupList.get('groups', async () => {
-      const groups = await this.all<{ id: number; name: string; full_path: string }>('groups', { all_available: false, min_access_level: 10 });
-      return [...groups.map(group => ({ id: group.id, name: group.name, path: group.full_path, owner: false, indexed: false })),
-        { id: 0, name: 'All my projects', path: '', owner: false, indexed: false }];
+  myProjects() {
+    return this.projectsList.get('membership', async () => {
+      const discovery = ++this.projectDiscovery;
+      const projects: Project[] = [];
+      const publish = (complete: boolean) => {
+        if (discovery !== this.projectDiscovery) return;
+        this.projectPreview = { projects: complete ? projects : [...projects], complete, expires: Date.now() + this.projectsList.ttl };
+        for (const listener of this.projectListeners) listener(this.projectPreview);
+      };
+      for await (const batch of this.background.searchProjectPages()) {
+        projects.push(...batch);
+        publish(false);
+      }
+      publish(true);
+      return projects;
     });
+  }
+
+  private availableSearchProjects(): Promise<SearchProjects> {
+    if (this.projectPreview && this.projectPreview.expires > Date.now()) return Promise.resolve(this.projectPreview);
+    return new Promise((resolve, reject) => {
+      this.projectListeners.add(resolve);
+      void this.myProjects().then(projects => resolve({ projects, complete: true }), reject)
+        .finally(() => this.projectListeners.delete(resolve));
+    });
+  }
+
+  async groups(publish?: (groups: Group[]) => void) {
+    if (publish) {
+      this.groupListeners.add(publish);
+      if (this.groupPreview && this.groupPreview.expires > Date.now()) publish(this.groupPreview.groups);
+    }
+    try {
+      return await this.groupList.get('groups', async () => {
+        const groups: Group[] = [];
+        const allProjects = { id: 0, name: 'All my projects', path: '', owner: false, indexed: false };
+        const pages = this.background.batches<{ id: number; name: string; full_path: string }>('groups', { all_available: false, min_access_level: 10 });
+        for await (const batch of pages) {
+          groups.push(...batch.map(group => ({ id: group.id, name: group.name, path: group.full_path, owner: false, indexed: false })));
+          this.groupPreview = { groups: [...groups, allProjects], expires: Date.now() + this.groupList.ttl };
+          for (const listener of this.groupListeners) listener(this.groupPreview.groups);
+        }
+        return this.groupPreview?.groups ?? [allProjects];
+      });
+    } finally { if (publish) this.groupListeners.delete(publish); }
   }
 
   private async scope(id: number): Promise<Project[]> {
     if (id === 0) return this.myProjects();
-    const group = (await this.groups()).find(group => group.id === id);
-    if (!group) throw new HttpError(404, 'This GitLab group is unavailable.');
-    return this.projectsList.get('group:' + id, () => this.projects(group));
+    return this.projectsList.get('group:' + id + ':', async () => {
+      const known = this.groupPreview && this.groupPreview.expires > Date.now() ? this.groupPreview.groups.find(group => group.id === id) : undefined;
+      const group = known ?? (await this.groups()).find(group => group.id === id);
+      if (!group) throw new HttpError(404, 'This GitLab group is unavailable.');
+      return this.projects(group);
+    });
   }
+
+  workspaceProjects(group: number) { return this.scope(group); }
 
   private async requireProject(group: number, projectId: number) {
     const projects = await this.scope(group);
@@ -106,38 +213,28 @@ export class DirectReader extends GitLabReader {
     return projects;
   }
 
-  private snapshot(group: number) {
-    return this.snapshots.get(String(group), async () => {
-      const projects = await this.scope(group);
-      const issues: Issue[] = [];
-      const before = new Date().toISOString();
-      const collect = async (batches: ReturnType<GitLabReader['projectIssues']>) => {
-        for await (const batch of batches) issues.push(...batch.filter(row => !row.moved).map(row => row.issue));
-      };
-      if (group === 0) {
-        await mapLimit(projects, 4, async project => {
-          try { await collect(this.projectIssues(project, { before })); }
-          catch (error) { if (!denied(error)) throw error; }
-        });
-      } else if (projects.length) await collect(this.groupIssues(group, projects, undefined, before));
-      const distinct = [...new Map(issues.map(issue => [issueKey(issue), issue])).values()]
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.projectId - b.projectId || a.iid - b.iid);
-      return { projects, issues: distinct, updatedAt: before };
-    });
-  }
-
-  async management(group: number, filters: Filters, refresh: boolean) {
-    if (refresh) { this.recache(); this.projectsList.clear(); this.groupList.clear(); }
-    const { issues, projects, updatedAt } = await this.snapshot(group);
+  private overview({ issues, projects, updatedAt, stale }: WorkspaceSnapshot, filters: Filters): ManagementOverview {
     const matching = issues.filter(issue => !issue.epic && matches(issue, filters));
     const milestones = [...new Map(matching.flatMap(issue => issue.milestone ? [[issue.milestone.id, issue.milestone] as const] : [])).values()]
       .sort((a,b) => a.title.localeCompare(b.title));
-    return { ...summarize(matching, milestones), projects, sync: { updatedAt, state: 'ready' as const, indexed: false } };
+    return { ...summarize(matching, milestones), projects, sync: { updatedAt, state: stale ? 'stale' : 'ready', indexed: false } };
   }
 
-  async managementIssues(group: number, filters: Filters & { state?: Issue['state'] }, page: number) {
-    const { issues } = await this.snapshot(group);
-    return pageOf(issues.filter(issue => !issue.epic && (!filters.state || issue.state === filters.state) && matches(issue, filters)), page);
+  async management(group: number, filters: Filters, refresh: boolean, publish?: (overview: ManagementOverview) => void) {
+    if (refresh) {
+      if (!group) { this.projectPreview = undefined; this.projectDiscovery++; }
+      this.projectsList.clear(group ? 'group:' + group + ':' : 'membership');
+      this.roadmap.clear(group + ':');
+    }
+    const snapshot = await this.workspace.get(group, refresh, publish && (value => publish(this.overview(value, filters))), this);
+    if (group) this.searchIndex.prioritize(snapshot.projects);
+    return this.overview(snapshot, filters);
+  }
+
+  async managementIssues(group: number, filters: Filters & { state?: Issue['state'] }, page: number, publish?: (issues: Page<Issue>) => void) {
+    const list = ({ issues }: WorkspaceSnapshot) => pageOf(issues.filter(issue => !issue.epic &&
+      (!filters.state || issue.state === filters.state) && matches(issue, filters)), page);
+    return list(await this.workspace.get(group, false, publish && (value => publish(list(value))), this));
   }
 
   async work(ref: WorkRef) {
@@ -153,8 +250,8 @@ export class DirectReader extends GitLabReader {
   saveWork(ref: WorkRef, patch: WorkEdit) {
     return this.serialize(ref.kind + issueKey(ref), async () => {
       const changed = await this.editWork(await this.work(ref), patch);
-      this.recache();
-      this.searchIndex.invalidate(ref.projectId);
+      this.recache(ref.projectId);
+      this.searchIndex.invalidate(ref);
       return changed;
     });
   }
@@ -162,18 +259,18 @@ export class DirectReader extends GitLabReader {
   async comment(ref: WorkRef, body: string, thread?: string) {
     this.writeAccess();
     await this.postComment(ref, body, thread);
-    this.searchIndex.invalidate(ref.projectId);
+    this.searchIndex.invalidate(ref);
   }
 
   async saveComment(ref: WorkRef, thread: string, note: number, body: string) {
     this.writeAccess();
     await this.editComment(ref, thread, note, body);
-    this.searchIndex.invalidate(ref.projectId);
+    this.searchIndex.invalidate(ref);
   }
 
   async milestone(ref: MilestoneRef) {
     const detail = await this.milestoneDetail(ref);
-    return { ...detail, editable: this.info.writable && await this.canEditMilestone(ref, (await this.user()).id) };
+    return { ...detail, editable: this.info.writable && await this.canEditMilestone(ref, (await this.identity()).id) };
   }
 
   saveMilestone(ref: MilestoneRef, patch: MilestoneEdit) {
@@ -184,6 +281,7 @@ export class DirectReader extends GitLabReader {
       if (patch.startDate && patch.dueDate && patch.startDate > patch.dueDate) throw new HttpError(422, 'The due date must be on or after the start date.');
       const changed = await this.editMilestone(ref, patch, current.milestone.state);
       this.recache();
+      this.catalog.clear();
       return { ...changed, editable: true };
     });
   }
@@ -232,7 +330,8 @@ export class DirectReader extends GitLabReader {
       }
       if (!Object.keys(fields).length) return issue;
       const changed = await this.updateIssue(ref, fields);
-      this.recache();
+      this.recache(ref.projectId);
+      this.searchIndex.invalidate({ ...ref, kind: 'issue' });
       if ((changed.assignees[0]?.id ?? null) !== patch.assigneeId || (changed.milestone?.id ?? null) !== patch.milestoneId) {
         throw new HttpError(422, 'GitLab did not apply the selected planning values.');
       }
@@ -240,10 +339,11 @@ export class DirectReader extends GitLabReader {
     });
   }
 
-  epics(group: number) {
-    return this.roadmap.get(String(group), async () => {
+  epics(group: number, refresh = false) {
+    if (refresh) this.roadmap.clear(group + ':');
+    return this.roadmap.get(group + ':', async () => {
       const projects = await this.scope(group);
-      const epics = group === 0 ? (await this.snapshot(group)).issues.filter(issue => issue.epic) : await this.groupEpics(group, projects);
+      const epics = group === 0 ? (await this.workspace.get(group)).issues.filter(issue => issue.epic) : await this.groupEpics(group, projects);
       const summaries = await mapLimit(epics, 4, async issue => {
         try { return summarizeEpic(issue, (await this.epicMembers(issue, projects)).map(member => member.issue)); }
         catch (error) { if (!denied(error)) throw error; return null; }
@@ -273,8 +373,8 @@ export class DirectReader extends GitLabReader {
     if (input.startDate && input.dueDate && input.startDate > input.dueDate) throw new HttpError(422, 'The due date must be on or after the start date.');
     const issue = await this.createEpic(input);
     if (!issue.epic) throw new HttpError(502, 'GitLab did not save the epic metadata.');
-    this.recache();
-    this.searchIndex.invalidate(input.projectId);
+    this.recache(input.projectId);
+    this.searchIndex.invalidate({ kind: 'issue', projectId: issue.projectId, iid: issue.iid });
     return summarizeEpic(issue, []);
   }
 
@@ -300,7 +400,7 @@ export class DirectReader extends GitLabReader {
   }
 
   private async blockerKey(group: number) {
-    return 'prism:blockers:' + encodeURIComponent(this.base.href) + ':' + (await this.user()).id + ':' + group;
+    return 'prism:blockers:' + encodeURIComponent(this.base.href) + ':' + (await this.identity()).id + ':' + group;
   }
 
   private blockers(key: string): Blocker[] {
@@ -368,12 +468,12 @@ export class DirectReader extends GitLabReader {
     }
   }
 
-  search(q: string, kind: SearchKind | undefined, page: number) { return this.searchIndex.find(q, kind, page); }
+  search(q: string, kind: SearchKind | undefined, page: number, updates?: SearchUpdates) { return this.searchIndex.find(q, kind, page, updates); }
   refreshSearch() { return this.searchIndex.refresh(); }
 }
 
 let active: Promise<{ info: DirectInfo; reader?: DirectReader }> | undefined;
-const connection = (info: DirectInfo) => ({ info, reader: info.gitlabUrl ? new DirectReader(info) : undefined });
+const connection = (info: DirectInfo) => ({ info, reader: info.gitlabUrl ? new DirectReader(info, invoke, directCache(info.generation)) : undefined });
 function getConnection() {
   active ??= invoke<DirectInfo>('prism_direct_info').then(connection).catch(error => { active = undefined; throw error; });
   return active;
@@ -399,9 +499,9 @@ export const standalone = {
       direct: { persisted: info.persisted, writable: info.writable, oauth: info.oauth } };
     if (!reader) return value;
     try {
-      const user = await reader.user();
-      const groups = await reader.groups();
-      return { ...value, user, groups };
+      const user = await reader.identity();
+      reader.warmSearch();
+      return { ...value, user };
     } catch (error) {
       if (error instanceof HttpError && [401, 403].includes(error.status)) {
         await replace(info);

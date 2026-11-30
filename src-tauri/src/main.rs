@@ -2,7 +2,7 @@
 
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{env, sync::Mutex, time::Duration};
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
@@ -46,7 +46,7 @@ struct DesktopInfo {
 }
 
 impl Desktop {
-    fn new() -> Self {
+    fn new() -> Result<Self, reqwest::Error> {
         let configured = if cfg!(debug_assertions) {
             env::var("PRISM_DESKTOP_URL")
                 .ok()
@@ -74,7 +74,7 @@ impl Desktop {
             .and_then(|entry| entry.get_password().ok())
             .filter(|token| valid_token(token));
 
-        Self {
+        Ok(Self {
             server,
             session: Mutex::new(session),
             pairing: Mutex::new(None),
@@ -83,9 +83,8 @@ impl Desktop {
             client: Client::builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("could not initialize the HTTPS client"),
-        }
+                .build()?,
+        })
     }
 
     fn credentials(server: &Url) -> Result<keyring::Entry, keyring::Error> {
@@ -139,6 +138,10 @@ impl Desktop {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State as an owned command argument"
+)]
 #[tauri::command]
 fn prism_desktop_info(state: State<'_, Desktop>) -> Result<DesktopInfo, String> {
     Ok(DesktopInfo {
@@ -151,6 +154,8 @@ fn prism_desktop_info(state: State<'_, Desktop>) -> Result<DesktopInfo, String> 
     })
 }
 
+// Validate session credentials without panicking on input supplied by the server.
+#[cfg_attr(not(debug_assertions), no_panic::no_panic)]
 fn valid_token(token: &str) -> bool {
     (32..=100).contains(&token.len())
         && token
@@ -166,132 +171,151 @@ fn valid_api_path(path: &str) -> bool {
         && !path.contains("//")
 }
 
-#[tauri::command]
-async fn prism_request(
-    state: State<'_, Desktop>,
-    path: String,
-    method: String,
-    body: Option<Value>,
-) -> Result<ApiResponse, String> {
-    if !valid_api_path(path.split('?').next().unwrap_or_default())
-        || path.starts_with("/api/auth/")
-        || path.starts_with("/api/desktop/")
-        || path.contains('#')
-    {
-        return Err("Invalid Prism endpoint.".into());
-    }
-    let verb = match method.as_str() {
-        "GET" => Method::GET,
-        "POST" => Method::POST,
-        "PATCH" => Method::PATCH,
-        "PUT" => Method::PUT,
-        "DELETE" => Method::DELETE,
-        _ => return Err("Invalid Prism request method.".into()),
+#[expect(
+    clippy::unreachable,
+    reason = "Tauri generates a Result-type assertion in a never-executed branch of an async command wrapper"
+)]
+mod server_commands {
+    use super::{
+        ApiResponse, Desktop, LoginCode, Method, Pairing, State, Url, Value, json, valid_api_path,
+        valid_token,
     };
-    let response = state.call(&path, verb, body, true).await?;
-    let status = response.status().as_u16();
-    let body: Value = if status == 204 {
-        Value::Null
-    } else {
-        response
+    use tauri_plugin_opener::OpenerExt;
+
+    /// Forwards an allowed API call to the configured Prism server.
+    #[tauri::command]
+    pub async fn prism_request(
+        state: State<'_, Desktop>,
+        path: String,
+        method: String,
+        body: Option<Value>,
+    ) -> Result<ApiResponse, String> {
+        if !valid_api_path(path.split('?').next().unwrap_or_default())
+            || path.starts_with("/api/auth/")
+            || path.starts_with("/api/desktop/")
+            || path.contains('#')
+        {
+            return Err("Invalid Prism endpoint.".into());
+        }
+        let verb = match method.as_str() {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "PATCH" => Method::PATCH,
+            "PUT" => Method::PUT,
+            "DELETE" => Method::DELETE,
+            _ => return Err("Invalid Prism request method.".into()),
+        };
+        let response = state.call(&path, verb, body, true).await?;
+        let status = response.status().as_u16();
+        let body: Value = if status == 204 {
+            Value::Null
+        } else {
+            response
+                .json()
+                .await
+                .map_err(|_| "Prism returned an invalid response.".to_owned())?
+        };
+        if path == "/api/viewer" && status == 200 {
+            let instance = body
+                .get("gitlabUrl")
+                .and_then(Value::as_str)
+                .and_then(|value| Url::parse(&format!("{}/", value.trim_end_matches('/'))).ok());
+            *state
+                .gitlab
+                .lock()
+                .map_err(|_| "GitLab connection unavailable.")? = instance;
+        }
+        Ok(ApiResponse { status, body })
+    }
+
+    /// Starts desktop pairing and opens the verified authorization URL.
+    #[tauri::command]
+    pub async fn prism_login(
+        app: tauri::AppHandle,
+        state: State<'_, Desktop>,
+    ) -> Result<LoginCode, String> {
+        let response = state
+            .call("/api/desktop/start", Method::POST, None, false)
+            .await?;
+        if !response.status().is_success() {
+            return Err("Prism could not begin desktop sign-in. Try again shortly.".into());
+        }
+        let pair: Pairing = response
             .json()
             .await
-            .map_err(|_| "Prism returned an invalid response.".to_owned())?
-    };
-    if path == "/api/viewer" && status == 200 {
-        let instance = body
-            .get("gitlabUrl")
-            .and_then(Value::as_str)
-            .and_then(|value| Url::parse(&format!("{}/", value.trim_end_matches('/'))).ok());
+            .map_err(|_| "Invalid sign-in response.")?;
+        if !valid_token(&pair.id)
+            || !valid_token(&pair.secret)
+            || pair.code.len() != 6
+            || !pair.code.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err("Invalid sign-in response.".into());
+        }
+        let expected = state.endpoint(&format!("/api/desktop/authorize/{}", pair.id))?;
+        if expected.as_str() != pair.url {
+            return Err("Invalid sign-in URL.".into());
+        }
+        app.opener()
+            .open_url(expected.as_str(), None::<&str>)
+            .map_err(|_| "Could not open the browser.")?;
+        let code = pair.code.clone();
         *state
-            .gitlab
+            .pairing
             .lock()
-            .map_err(|_| "GitLab connection unavailable.")? = instance;
+            .map_err(|_| "Sign-in state unavailable.")? = Some(pair);
+        Ok(LoginCode { code })
     }
-    Ok(ApiResponse { status, body })
+
+    /// Returns false while pairing is pending and stores the session once it is authorized.
+    #[tauri::command]
+    pub async fn prism_poll_login(state: State<'_, Desktop>) -> Result<bool, String> {
+        let pending = state
+            .pairing
+            .lock()
+            .map_err(|_| "Sign-in state unavailable.")?
+            .clone();
+        let Some(pair) = pending else {
+            return Ok(false);
+        };
+        let response = state
+            .call(
+                "/api/desktop/poll",
+                Method::POST,
+                Some(json!({ "id": pair.id, "secret": pair.secret })),
+                false,
+            )
+            .await?;
+        if response.status().as_u16() == 202 {
+            return Ok(false);
+        }
+        if !response.status().is_success() {
+            return Err("The sign-in request expired. Try again.".into());
+        }
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|_| "Invalid sign-in response.")?;
+        let session = payload
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|value| valid_token(value))
+            .ok_or("Invalid desktop session.")?;
+        if let Some(Ok(entry)) = state.server.as_ref().map(Desktop::credentials) {
+            let _ = entry.set_password(session);
+        }
+        *state.session.lock().map_err(|_| "Session unavailable.")? = Some(session.to_owned());
+        *state
+            .pairing
+            .lock()
+            .map_err(|_| "Sign-in state unavailable.")? = None;
+        Ok(true)
+    }
 }
 
-#[tauri::command]
-async fn prism_login(
-    app: tauri::AppHandle,
-    state: State<'_, Desktop>,
-) -> Result<LoginCode, String> {
-    let response = state
-        .call("/api/desktop/start", Method::POST, None, false)
-        .await?;
-    if !response.status().is_success() {
-        return Err("Prism could not begin desktop sign-in. Try again shortly.".into());
-    }
-    let pair: Pairing = response
-        .json()
-        .await
-        .map_err(|_| "Invalid sign-in response.")?;
-    if !valid_token(&pair.id)
-        || !valid_token(&pair.secret)
-        || pair.code.len() != 6
-        || !pair.code.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err("Invalid sign-in response.".into());
-    }
-    let expected = state.endpoint(&format!("/api/desktop/authorize/{}", pair.id))?;
-    if expected.as_str() != pair.url {
-        return Err("Invalid sign-in URL.".into());
-    }
-    app.opener()
-        .open_url(expected.as_str(), None::<&str>)
-        .map_err(|_| "Could not open the browser.")?;
-    let code = pair.code.clone();
-    *state
-        .pairing
-        .lock()
-        .map_err(|_| "Sign-in state unavailable.")? = Some(pair);
-    Ok(LoginCode { code })
-}
-
-#[tauri::command]
-async fn prism_poll_login(state: State<'_, Desktop>) -> Result<bool, String> {
-    let pending = state
-        .pairing
-        .lock()
-        .map_err(|_| "Sign-in state unavailable.")?
-        .clone();
-    let Some(pair) = pending else {
-        return Ok(false);
-    };
-    let response = state
-        .call(
-            "/api/desktop/poll",
-            Method::POST,
-            Some(json!({ "id": pair.id, "secret": pair.secret })),
-            false,
-        )
-        .await?;
-    if response.status().as_u16() == 202 {
-        return Ok(false);
-    }
-    if !response.status().is_success() {
-        return Err("The sign-in request expired. Try again.".into());
-    }
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|_| "Invalid sign-in response.")?;
-    let session = payload
-        .get("session")
-        .and_then(Value::as_str)
-        .filter(|value| valid_token(value))
-        .ok_or("Invalid desktop session.")?;
-    if let Some(Ok(entry)) = state.server.as_ref().map(Desktop::credentials) {
-        let _ = entry.set_password(session);
-    }
-    *state.session.lock().map_err(|_| "Session unavailable.")? = Some(session.to_owned());
-    *state
-        .pairing
-        .lock()
-        .map_err(|_| "Sign-in state unavailable.")? = None;
-    Ok(true)
-}
-
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State as an owned command argument"
+)]
 #[tauri::command]
 fn prism_forget_session(state: State<'_, Desktop>) -> Result<(), String> {
     if let Some(Ok(entry)) = state.server.as_ref().map(Desktop::credentials) {
@@ -305,6 +329,10 @@ fn prism_forget_session(state: State<'_, Desktop>) -> Result<(), String> {
     Ok(())
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri deserializes owned command arguments"
+)]
 #[tauri::command]
 fn prism_open_link(
     app: tauri::AppHandle,
@@ -336,24 +364,42 @@ fn prism_open_link(
         .map_err(|_| "Could not open the GitLab link.".to_owned())
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
-        .manage(Desktop::new())
+        .manage(Desktop::new()?)
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             prism_desktop_info,
-            direct::prism_direct_info,
-            direct::prism_direct_connect,
-            direct::prism_direct_disconnect,
-            direct::prism_direct_request,
-            direct::oauth::prism_direct_oauth,
-            direct::oauth::prism_direct_cancel_oauth,
-            prism_request,
-            prism_login,
-            prism_poll_login,
+            direct::commands::prism_direct_info,
+            direct::commands::prism_direct_connect,
+            direct::commands::prism_direct_disconnect,
+            direct::commands::prism_direct_request,
+            direct::cache::prism_direct_cache,
+            direct::oauth::commands::prism_direct_oauth,
+            direct::oauth::commands::prism_direct_cancel_oauth,
+            server_commands::prism_request,
+            server_commands::prism_login,
+            server_commands::prism_poll_login,
             prism_forget_session,
             prism_open_link
         ])
-        .run(tauri::generate_context!())
-        .expect("could not run Prism Desktop");
+        .run(tauri::generate_context!())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_token;
+    use std::hint::black_box;
+
+    #[test]
+    fn validates_desktop_session_tokens() {
+        assert!(valid_token(black_box(
+            "abcd0123-abcd0123_abcd0123-abcd0123"
+        )));
+        assert!(!valid_token(black_box("too-short")));
+        assert!(!valid_token(black_box(
+            "abcd0123/abcd0123_abcd0123-abcd0123"
+        )));
+    }
 }

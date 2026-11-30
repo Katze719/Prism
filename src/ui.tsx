@@ -45,10 +45,10 @@ export function TextLink({ children, onClick }: { children: ReactNode; onClick: 
 }
 
 export function Stat({ icon: Icon, label, value, detail, tone, onClick }: {
-  icon: LucideIcon; label: string; value: number; detail: string; tone: string; onClick?: () => void;
+  icon: LucideIcon; label: string; value: number | undefined; detail: string; tone: string; onClick?: () => void;
 }) {
   const content = <><span className={`stat-icon ${tone}`}><Icon size={17} /></span>
-    <span className="stat-label">{label}</span><strong>{num(value)}</strong><small>{detail}</small></>;
+    <span className="stat-label">{label}</span><strong>{value === undefined ? '—' : num(value)}</strong><small>{detail}</small></>;
   return onClick ? <button className="stat" type="button" onClick={onClick}>{content}</button> : <div className="stat">{content}</div>;
 }
 
@@ -135,7 +135,7 @@ export function Timeline({ items, onNavigate }: { items: TimelineItem[]; onNavig
 }
 
 export function Pager({ page, data, onPage, size = 25 }: { page: number; data: Page<unknown>; onPage: (page: number) => void; size?: number }) {
-  if (!data.items.length && page === 1) return null;
+  if (!data.items.length && page === 1 && !data.hasMore) return null;
   const first = (page - 1) * size + 1;
   const last = first + data.items.length - 1;
   return <div className="pager"><span>{data.total !== null && data.items.length > 0 ? `${num(first)}–${num(last)} of ${num(data.total)}` : `Page ${page}`}</span>

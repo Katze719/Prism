@@ -3,6 +3,15 @@ import { test } from 'node:test';
 import { DirectReader } from '../src/standalone.ts';
 import { readReviewChecklist, writeReviewChecklist } from '../src/review-checklist.ts';
 
+test('NeedsReview uses a blank line before the numeric usernames', () => {
+  const description = '# NeedsReview\n\n- [ ] @17000461\n- [ ] @17000468';
+  const entries = [{ username: '17000461', completed: false }, { username: '17000468', completed: false }];
+  assert.deepEqual(readReviewChecklist(description), entries);
+  assert.equal(writeReviewChecklist('', entries), description);
+  assert.equal(writeReviewChecklist('# NeedsReview', entries), description + '\n');
+  assert.equal(writeReviewChecklist('# NeedsReview\n\n- [ ] @17000468', entries), description);
+});
+
 test('review tasks match exact usernames and ignore other sections, code and comments', () => {
   const description = [
     '```md', '# Needs Review', '- [ ] @example', '```',
@@ -32,7 +41,7 @@ test('standalone uses the checklist for personal review requests and writes the 
   const url = 'http://gitlab.example';
   const user = { id: 1, username: '123456', name: 'Current user' };
   const nativeReviewer = { id: 2, username: 'other', name: 'GitLab reviewer' };
-  let description = 'Summary\n\n# Needs Review\n- [ ] @123456';
+  let description = 'Summary\n\n# NeedsReview\n\n- [ ] @123456';
   let updatedAt = '2026-01-01T00:00:00Z';
   const merge = () => ({ id: 10, iid: 5, project_id: 3, description, updated_at: updatedAt, state: 'opened',
     title: 'Backend update', web_url: url + '/team/backend/-/merge_requests/5', reviewers: [nativeReviewer] });
@@ -49,7 +58,7 @@ test('standalone uses the checklist for personal review requests and writes the 
         if (target.searchParams.get('scope') === 'all') {
           assert.equal(target.searchParams.get('in'), 'description');
           body = [merge(), { ...merge(), id: 11, iid: 6, description: '# QA\n- [ ] @123456' },
-            { ...merge(), id: 12, iid: 7, description: '# Needs Review\n- [ ] @1234567' }];
+            { ...merge(), id: 12, iid: 7, description: '# NeedsReview\n\n- [ ] @1234567' }];
         } else body = [];
         break;
       case '/api/graphql': body = { data: { project: { item: { userPermissions: { updateMergeRequest: true } } } } }; break;
@@ -75,6 +84,6 @@ test('standalone uses the checklist for personal review requests and writes the 
   const saved = await reader.saveWork(ref, { expectedUpdatedAt: work.updatedAt,
     reviewChecklist: [{ username: user.username, completed: true }, { username: nativeReviewer.username, completed: false }] });
   assert.deepEqual(saved.reviewers, [nativeReviewer]);
-  assert.equal(description, 'Summary\n\n# Needs Review\n- [ ] @other\n- [x] @123456');
+  assert.equal(description, 'Summary\n\n# NeedsReview\n\n- [ ] @other\n- [x] @123456');
   assert.equal((await reader.personal(false)).counts.reviews, 0);
 });

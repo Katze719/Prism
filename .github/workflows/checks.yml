@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:17-bookworm
+        image: postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
         env:
           POSTGRES_DB: prism
           POSTGRES_USER: prism
@@ -24,11 +24,44 @@ jobs:
     env:
       PRISM_TEST_DATABASE_URL: postgresql://prism:test-prism@127.0.0.1:5432/prism
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '24'
+          node-version: '24.22.3'
           cache: npm
       - run: npm ci
       - run: npm run build
       - run: npm test
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Check Rust with the stable toolchain
+        working-directory: src-tauri
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo +stable fmt --check
+          cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo +stable test --locked --workspace --all-features
+          cargo +stable doc --locked --workspace --all-features --no-deps
+      - name: Test the minimum Rust version from Cargo.toml
+        working-directory: src-tauri
+        run: |
+          prism_msrv=$(cargo +stable metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "prism") | .rust_version')
+          rustup toolchain install "$prism_msrv" --profile minimal
+          cargo +"$prism_msrv" test --locked --workspace --all-features
+      - name: Link the release build to verify no-panic boundaries
+        working-directory: src-tauri
+        run: cargo +stable build --locked --release --all-features

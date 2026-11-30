@@ -55,7 +55,7 @@ jobs:
             --name prism-linux-x64 --name prism-windows-x64 --name prism-macos-universal
           shopt -s globstar nullglob
           for package in prism-linux-x64:deb prism-linux-x64:rpm prism-windows-x64:exe prism-macos-universal:dmg; do
-            matches=("$packages/${package%:*}"/**/*.${package#*:})
+            matches=("$packages/${package%:*}"/**/*."${package#*:}")
             if [[ ${#matches[@]} != 1 || ! -s "${matches[0]}" || "${matches[0]##*/}" != *"${TAG#v}"* ]]; then
               echo "Expected one installer for $TAG in $package" >&2
               exit 1

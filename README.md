@@ -29,7 +29,7 @@ Open [localhost:5173](http://localhost:5173) for a workspace full of sample data
 
 ### Desktop
 
-Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) and run `npm run tauri -- dev` or package the app with `npm run tauri -- build`.
+Install Rust 1.96 or newer and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). Run `npm run tauri -- dev` or package the app with `npm run tauri -- build`.
 
 Connect directly with a personal access token or OAuth. Both workspaces, editing, and search work without a Prism server. Open **Sign-in help** on the login screen for the illustrated setup.
 
@@ -46,3 +46,13 @@ To offer this connection in the desktop app, set `PRISM_DESKTOP_URL` to the publ
 ## Hacking on Prism
 
 Run `npm run build` and `npm test`. Set `PRISM_TEST_DATABASE_URL` to a test PostgreSQL database with `pg_trgm` to include the database tests.
+
+Run the Rust checks from `src-tauri` after building the frontend.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
+cargo build --locked --release --all-features
+```

@@ -1,149 +1,417 @@
 import { mapLimit } from './concurrency.ts';
+import type { DirectCache } from './direct-cache.ts';
 import { epicMetadata } from './epics.ts';
-import { GitLabError, GitLabReader } from './gitlab.ts';
-import type { SearchItem } from './gitlab.ts';
+import { GitLabError, type GitLabReader, type SearchItem } from './gitlab.ts';
+import { SearchCatalog, type Candidates, type IndexedDocument, type SearchQuery } from './local-search-index.ts';
 import type { Discussion, Project, SearchHit, SearchKind, SearchPage, SearchParent, WorkRef } from './model.ts';
-import { matchSearchTerms, normalizeSearchText, searchReference, searchSnippet, searchTerms } from './search.ts';
+import { Recent } from './recent.ts';
+import { normalizeSearchText, searchReference, searchSnippet, searchTerms } from './search.ts';
 
 const minute = 60_000;
 const refreshAfter = 2 * minute;
-const reconcileAfter = 60 * minute;
+const reconcileAfter = 24 * 60 * minute;
 const pageSize = 20;
 const parents = ['issue', 'merge_request'] as const;
 const denied = (error: unknown) => error instanceof GitLabError && [403, 404].includes(error.status);
-const parentKey = (ref: WorkRef) => `${ref.kind}:${ref.projectId}:${ref.iid}`;
+const itemKey = (ref: WorkRef) => ref.kind + ':' + ref.iid;
+const parentKey = (ref: WorkRef) => ref.projectId + ':' + itemKey(ref) + ':';
 const kindOf = (parent: SearchParent, raw: SearchItem) => parent === 'issue' && epicMetadata(raw.description) ? 'epic' : parent;
-const contentOf = (raw: SearchItem) => normalizeSearchText(`${raw.title} ${raw.description ?? ''}`);
+const contentOf = (raw: SearchItem) => normalizeSearchText(raw.title + ' ' + (raw.description ?? ''));
 
-type IndexedDocument = {
-  parent: SearchParent; iid: number; kind: SearchKind; noteId: number | null; thread?: string;
-  title: string; content: string; terms: string[]; updated: string;
-};
-type ProjectIndex = { updated: number; reconciled: number; items: Map<string, IndexedDocument[]> };
+type IndexedItem = { doc: IndexedDocument; notes: IndexedDocument[]; count: number; pending: boolean };
+type ProjectIndex = { updated: number; reconciled: number; items: Map<string, IndexedItem> };
+type StoredProject = Omit<ProjectIndex, 'items'> & { items: [string, IndexedItem][] };
+type Preview = Awaited<ReturnType<GitLabReader['searchPreview']>>;
+export type SearchUpdates = { signal?: AbortSignal; publish?: (page: SearchPage) => void };
+export type SearchProjects = { projects: Project[]; complete: boolean };
 
 export class LocalSearch {
   private readonly indexes = new Map<number, ProjectIndex>();
+  private readonly hydrated = new Set<number>();
+  private readonly parents = new Recent<SearchItem>(minute, 2_000);
+  private readonly threads = new Recent<Discussion>(minute, 2_000);
+  private readonly previews = new Recent<Preview>(30_000, 64);
+  private readonly referencePreviews = new Recent<SearchItem | null>(30_000, 64);
+  private readonly changes = new Map<number, Map<string, WorkRef>>();
+  private readonly queued = new Map<number, { resolve: (page: Candidates) => void; reject: () => void }>();
+  private inline?: SearchCatalog;
+  private worker?: Worker;
+  private sequence = 0;
   private running?: Promise<void>;
-  private forceNext = false;
-  private readonly dirty = new Set<number>();
+  private timer?: ReturnType<typeof setInterval>;
+  private scanNext?: SearchProjects & { force: boolean };
+  private discovering?: Promise<void>;
+  private priority = new Set<number>();
   private active = true;
   private retryAt = 0;
   private failed = false;
 
-  constructor(private readonly client: GitLabReader, private readonly listProjects: () => Promise<Project[]>) {}
-
-  stop() { this.active = false; this.indexes.clear(); }
-  invalidate(project: number) { this.dirty.add(project); }
-
-  async refresh() {
-    this.schedule(await this.listProjects(), true);
+  constructor(private readonly client: GitLabReader, private readonly background: GitLabReader,
+    private readonly listProjects: () => Promise<Project[]>, private readonly availableProjects: () => Promise<SearchProjects>,
+    private readonly cache?: DirectCache) {
+    if (typeof Worker === 'undefined') return;
+    try {
+      this.worker = new Worker(new URL('./local-search-worker.ts', import.meta.url), { type: 'module' });
+      this.worker.onmessage = ({ data }: MessageEvent<{ id: number; result: Candidates }>) => {
+        this.queued.get(data.id)?.resolve(data.result);
+        this.queued.delete(data.id);
+      };
+      this.worker.onerror = () => this.closeWorker();
+    } catch {
+      this.closeWorker();
+    }
   }
 
-  async find(query: string, kind: SearchKind | undefined, page: number): Promise<SearchPage> {
-    const projects = await this.listProjects();
-    this.schedule(projects, false);
-    const reference = searchReference(query);
-    const terms = searchTerms(query);
-    const phrase = normalizeSearchText(query);
-    const indexedProjects = projects.filter(project => this.indexes.has(project.id)).length;
-    const state = this.running ? 'indexing' : this.failed || indexedProjects !== projects.length ? 'partial' : 'ready';
-    const candidates = projects.flatMap(project => [...(this.indexes.get(project.id)?.items.values() ?? [])].flat()
-      .flatMap(doc => {
-        if (kind && kind !== doc.kind) return [];
-        if (reference ? doc.noteId !== null || doc.parent !== reference.parent || doc.iid !== reference.iid
-          : !terms.length || !matchSearchTerms(doc.terms, terms)) return [];
-        const rank = doc.title.includes(phrase) ? 3 : doc.content.includes(phrase) ? 2 :
-          matchSearchTerms(searchTerms(doc.title), terms) ? 1 : 0;
-        return [{ project, doc, rank }];
-      })).sort((a, b) => b.rank - a.rank || b.doc.updated.localeCompare(a.doc.updated) ||
-        a.project.id - b.project.id || a.doc.iid - b.doc.iid || (a.doc.noteId ?? 0) - (b.doc.noteId ?? 0));
-    const offset = (page - 1) * pageSize;
-    const work = new Map<string, Promise<SearchItem>>();
-    const threads = new Map<string, Promise<Discussion>>();
-    const verified = await mapLimit(candidates.slice(offset, offset + pageSize), 4, async ({ project, doc }): Promise<SearchHit | null> => {
-      const ref = { kind: doc.parent, projectId: project.id, iid: doc.iid };
-      const key = parentKey(ref);
-      try {
-        const parent = work.get(key) ?? this.client.searchItem(project.id, ref.kind, ref.iid);
-        work.set(key, parent);
-        const raw = await parent;
-        const url = this.client.link(raw.web_url);
-        if (!url || raw.moved_to_id) return null;
-        let body = raw.description ?? '';
-        if (doc.thread && doc.noteId) {
-          const id = key + ':' + doc.thread;
-          const request = threads.get(id) ?? this.client.discussion(ref, doc.thread);
-          threads.set(id, request);
-          const note = (await request).notes.find(note => note.id === doc.noteId);
-          if (!note || note.system || normalizeSearchText(note.body) !== doc.content) return null;
-          body = note.body;
-        } else if (contentOf(raw) !== doc.content || kindOf(doc.parent, raw) !== doc.kind) return null;
-        const link = new URL(url);
-        if (doc.noteId) link.hash = `note_${doc.noteId}`;
-        return { kind: doc.kind, parent: doc.parent, projectId: project.id, iid: doc.iid, title: raw.title,
-          project: project.path, url: link.href, noteId: doc.noteId, snippet: searchSnippet(body, query) };
-      } catch (error) { if (!denied(error)) throw error; return null; }
-    });
-    return { items: verified.filter(hit => hit !== null), total: null, hasMore: candidates.length > offset + pageSize,
-      indexedProjects, totalProjects: projects.length, state };
+  stop() {
+    this.active = false;
+    clearInterval(this.timer);
+    this.closeWorker();
+    this.indexes.clear();
+    this.inline = undefined;
+    this.changes.clear();
+    this.hydrated.clear();
+    this.scanNext = undefined;
+    this.parents.clear();
+    this.threads.clear();
+    this.previews.clear();
+    this.referencePreviews.clear();
   }
 
-  private schedule(projects: Project[], force: boolean) {
+  prioritize(projects: Project[]) { this.priority = new Set(projects.map(project => project.id)); }
+
+  invalidate(ref: WorkRef) {
     if (!this.active) return;
-    if (this.running) { this.forceNext ||= force; return; }
-    const current = new Set(projects.map(project => project.id));
-    for (const id of this.indexes.keys()) if (!current.has(id)) this.indexes.delete(id);
-    const now = Date.now();
-    const todo = projects.filter(project => force || this.dirty.has(project.id) || now - (this.indexes.get(project.id)?.updated ?? 0) >= refreshAfter);
-    if (!todo.length || (!force && now < this.retryAt)) return;
-    this.running = mapLimit(todo, 4, async project => {
-      const changed = this.dirty.delete(project.id);
-      try { await this.indexProject(project, now, force || changed); }
-      catch (error) { if (changed) this.dirty.add(project.id); throw error; }
-    })
-      .then(() => { this.failed = false; })
-      .catch(error => {
-        this.failed = true;
-        this.retryAt = Date.now() + 1000 * (error instanceof GitLabError ? Math.max(error.retryAfter ?? 30, 5) : 30);
-      }).finally(() => {
-        this.running = undefined;
-        if (this.forceNext) { this.forceNext = false; this.schedule(projects, true); }
-      });
+    this.parents.clear(parentKey(ref));
+    this.threads.clear(parentKey(ref));
+    this.previews.clear();
+    this.referencePreviews.clear(parentKey(ref));
+    const updated = new Map(this.changes.get(ref.projectId));
+    updated.set(itemKey(ref), ref);
+    this.changes.set(ref.projectId, updated);
+    if (this.timer || this.indexes.size) {
+      void this.availableProjects().then(scope => this.schedule(scope, false, true)).catch(() => undefined);
+    }
   }
 
-  private async indexProject(project: Project, now: number, force: boolean) {
-    const previous = this.indexes.get(project.id);
-    const full = force || !previous || now - previous.reconciled >= reconcileAfter;
+  start() {
+    if (this.timer || !this.active) return;
+    const warm = () => { void this.availableProjects().then(scope => this.schedule(scope)).catch(() => undefined); };
+    warm();
+    this.timer = setInterval(warm, refreshAfter);
+  }
+
+  async refresh() { this.schedule(await this.availableProjects(), true); }
+
+  async find(query: string, kind: SearchKind | undefined, page: number, { signal, publish }: SearchUpdates = {}): Promise<SearchPage> {
+    const scope = await this.availableProjects();
+    const { projects, complete } = scope;
+    signal?.throwIfAborted();
+    this.schedule(scope);
+    const offset = (page - 1) * pageSize;
+    const byId = new Map(projects.map(project => [project.id, project]));
+    const { items, hasMore } = await this.candidates({ projects: [...byId.keys()], query, kind, offset, pageSize });
+    signal?.throwIfAborted();
+    const indexedProjects = projects.filter(project => this.indexes.has(project.id)).length;
+    const state = this.running || !complete ? 'indexing' : this.failed || indexedProjects !== projects.length ? 'partial' : 'ready';
+    const result = (items: SearchHit[], more = hasMore): SearchPage => ({
+      items, total: null, hasMore: more, indexedProjects, totalProjects: projects.length, state,
+    });
+    if (!items.length && page === 1 && kind !== 'comment' && state !== 'ready' && (query.length >= 3 || searchReference(query))) {
+      const items = await this.preview(query, kind, byId, signal);
+      return result(this.active ? items : []);
+    }
+
+    const verified: SearchHit[] = [];
+    let next = 0;
+    await mapLimit(items, 4, async ({ projectId, doc }) => {
+      signal?.throwIfAborted();
+      const index = next++;
+      const hit = await this.verify(byId.get(projectId)!, doc, query, signal);
+      if (hit && this.active && !signal?.aborted) {
+        verified[index] = hit;
+        publish?.(result(verified.filter(Boolean)));
+      }
+    });
+    signal?.throwIfAborted();
+    return result(this.active ? verified.filter(Boolean) : []);
+  }
+
+  private async preview(query: string, kind: SearchKind | undefined, projects: Map<number, Project>, signal?: AbortSignal) {
+    const reference = searchReference(query);
+    const selected = parents.filter(parent => (!reference || reference.parent === parent) &&
+      (kind === undefined || kind === parent || kind === 'epic' && parent === 'issue'));
+    const pages = await Promise.all(selected.map(async parent => {
+      try {
+        const items = reference?.parent === 'merge_request' ? await this.previewMerge(reference.iid, [...projects.values()]) :
+          (await this.previews.get(parent + ':' + query, () => this.client.searchPreview(parent, query, reference?.iid))).items;
+        return { parent, items };
+      } catch (error) {
+        if (error instanceof GitLabError && [400, 403, 404].includes(error.status)) return { parent, items: [] };
+        throw error;
+      }
+    }));
+    signal?.throwIfAborted();
+    return pages.flatMap(({ parent, items }) => items.flatMap(raw => {
+      const project = projects.get(raw.project_id);
+      const url = this.client.link(raw.web_url);
+      const type = kindOf(parent, raw);
+      if (!project || !url || raw.moved_to_id || kind && type !== kind || reference && raw.iid !== reference.iid) return [];
+      return [{ updated: raw.updated_at, hit: { kind: type, parent, projectId: project.id, iid: raw.iid, title: raw.title,
+        project: project.path, url, noteId: null, snippet: searchSnippet(raw.description ?? '', query) } satisfies SearchHit }];
+    })).sort((a, b) => b.updated.localeCompare(a.updated)).slice(0, pageSize).map(item => item.hit);
+  }
+
+  private async previewMerge(iid: number, projects: Project[]) {
+    const prioritized = projects.sort((a, b) => Number(this.priority.has(b.id)) - Number(this.priority.has(a.id))).slice(0, 4);
+    const items = await Promise.all(prioritized.map(async project => {
+      const ref: WorkRef = { kind: 'merge_request', iid, projectId: project.id };
+      const item = await this.referencePreviews.get(parentKey(ref), async () => {
+        try { return await this.client.searchItem(project.id, ref.kind, iid); }
+        catch (error) { if (!denied(error)) throw error; return null; }
+      });
+      return item && { ...item, project_id: project.id };
+    }));
+    return items.filter(item => item !== null);
+  }
+
+  private async verify(project: Project, doc: IndexedDocument, query: string, signal?: AbortSignal): Promise<SearchHit | null> {
+    const ref = { kind: doc.parent, projectId: project.id, iid: doc.iid };
+    const key = parentKey(ref);
+    let raw: SearchItem;
+    try { raw = await this.parents.get(key, () => this.client.searchItem(project.id, doc.parent, doc.iid)); }
+    catch (error) {
+      if (!denied(error)) throw error;
+      this.remove(ref);
+      return null;
+    }
+    signal?.throwIfAborted();
+    const url = this.client.link(raw.web_url);
+    if (!url || raw.moved_to_id) {
+      this.remove(ref);
+      return null;
+    }
+    const link = new URL(url);
+    let body = raw.description ?? '';
+    if (doc.thread && doc.noteId) {
+      try {
+        const thread = await this.threads.get(key + doc.thread, () => this.client.discussion(ref, doc.thread!));
+        const note = thread.notes.find(note => note.id === doc.noteId);
+        if (!note || note.system || normalizeSearchText(note.body) !== doc.content) {
+          if (note && !note.system) this.invalidate(ref);
+          this.remove(ref, doc.noteId);
+          return null;
+        }
+        body = note.body;
+        link.hash = 'note_' + doc.noteId;
+      } catch (error) {
+        if (!denied(error)) throw error;
+        this.remove(ref, doc.noteId);
+        return null;
+      }
+    } else if (contentOf(raw) !== doc.content || kindOf(doc.parent, raw) !== doc.kind) {
+      this.invalidate(ref);
+      this.remove(ref);
+      return null;
+    }
+    return { kind: doc.kind, parent: doc.parent, projectId: project.id, iid: doc.iid, title: raw.title,
+      project: project.path, url: link.href, noteId: doc.noteId, snippet: searchSnippet(body, query) };
+  }
+
+  private remove(ref: WorkRef, note?: number) {
+    const index = this.indexes.get(ref.projectId);
+    const item = index?.items.get(itemKey(ref));
+    if (!index || !item || !this.active) return;
+    if (note === undefined) index.items.delete(itemKey(ref));
+    else item.notes = item.notes.filter(doc => doc.noteId !== note);
+    this.updateCatalog(ref.projectId, index);
+  }
+
+  private closeWorker() {
+    this.worker?.terminate();
+    this.worker = undefined;
+    for (const job of this.queued.values()) job.reject();
+    this.queued.clear();
+  }
+
+  private async candidates(query: SearchQuery): Promise<Candidates> {
+    if (this.worker) {
+      try {
+        return await new Promise<Candidates>((resolve, reject) => {
+          const id = ++this.sequence;
+          this.queued.set(id, { resolve, reject });
+          this.worker?.postMessage({ type: 'find', id, query });
+        });
+      } catch { this.closeWorker(); }
+    }
+    if (!this.active) return { items: [], hasMore: false };
+    if (!this.inline) {
+      this.inline = new SearchCatalog();
+      for (const [project, index] of this.indexes) this.updateCatalog(project, index);
+    }
+    return this.inline.find(query);
+  }
+
+  private updateCatalog(project: number, index?: ProjectIndex) {
+    if (!this.worker && !this.inline) return;
+    const docs = index ? [...index.items.values()].flatMap(item => [item.doc, ...item.notes]) : [];
+    this.worker?.postMessage({ type: 'replace', project, docs });
+    this.inline?.replace(project, docs);
+  }
+
+  private schedule(scope: SearchProjects, force = false, queue = force) {
+    if (!this.active) return;
+    const { projects, complete } = scope;
+    if (!complete && !this.discovering) {
+      this.discovering = this.listProjects().then(all => this.schedule({ projects: all, complete: true }, false, true))
+        .catch(() => undefined).finally(() => { this.discovering = undefined; });
+    }
+    if (this.running) {
+      if (queue && (complete || !this.scanNext?.complete)) this.scanNext = { ...scope, force: force || Boolean(this.scanNext?.force) };
+      return;
+    }
+    if (Date.now() < this.retryAt) return;
+    const allowed = new Set(projects.map(project => project.id));
+    if (complete) for (const id of this.hydrated) {
+      if (allowed.has(id)) continue;
+      this.hydrated.delete(id);
+      this.indexes.delete(id);
+      this.changes.delete(id);
+      this.parents.clear(id + ':');
+      this.threads.clear(id + ':');
+      this.updateCatalog(id);
+      void this.cache?.remove('search', id);
+    }
+    const sorted = [...projects].sort((a, b) => Number(this.priority.has(b.id)) - Number(this.priority.has(a.id)));
+    const work = complete ? sorted : sorted.slice(0, 12);
+    if (!force && work.every(project => {
+      const index = this.indexes.get(project.id);
+      return index && Date.now() - index.updated < refreshAfter && !this.changes.has(project.id) &&
+        ![...index.items.values()].some(item => item.pending);
+    })) return;
+
+    this.running = this.scan(work, force).then(() => { this.failed = false; }).catch(error => {
+      this.failed = true;
+      this.retryAt = Date.now() + 1000 * (error instanceof GitLabError ? Math.max(error.retryAfter ?? 30, 1) : 15);
+    }).finally(() => {
+      this.running = undefined;
+      const next = this.scanNext;
+      this.scanNext = undefined;
+      if (next) this.schedule(next, next.force);
+    });
+  }
+
+  private async scan(projects: Project[], force: boolean) {
+    const now = Date.now();
+    await mapLimit(projects, 4, async project => {
+      if (!this.active || this.hydrated.has(project.id)) return;
+      const stored = await this.cache?.read<StoredProject>('search', project.id);
+      if (!this.active) return;
+      this.hydrated.add(project.id);
+      if (stored) {
+        const index = { ...stored, items: new Map(stored.items) };
+        this.indexes.set(project.id, index);
+        this.updateCatalog(project.id, index);
+      }
+    });
+    await mapLimit(projects, 2, async project => {
+      if (!this.active) return;
+      const previous = this.indexes.get(project.id);
+      const changed = this.changes.get(project.id);
+      if (force || changed || !previous || now - previous.updated >= refreshAfter) {
+        await this.scanProject(project, previous, changed);
+      }
+    });
+    // Metadata from every accessible project is searchable before starting the discussion backlog.
+    await mapLimit(projects, 2, async project => {
+      const index = this.indexes.get(project.id);
+      if (!index || !this.active) return;
+      let pending = 0;
+      try {
+        const pendingNotes = [...index.items].filter(([, item]) => item.pending)
+          .sort((a, b) => b[1].doc.updated.localeCompare(a[1].doc.updated));
+        for (const [key, item] of pendingNotes) {
+          if (!this.active || this.scanNext) break;
+          const ref = { kind: item.doc.parent, projectId: project.id, iid: item.doc.iid };
+          const docs = await this.notes(ref);
+          if (!this.active || index.items.get(key) !== item) continue;
+          item.notes = docs;
+          item.pending = false;
+          pending++;
+          if (pending === 1) this.updateCatalog(project.id, index);
+          if (pending % 16 === 0) await this.save(project.id, index);
+        }
+      } finally {
+        if (pending % 16) await this.save(project.id, index);
+      }
+    });
+  }
+
+  private async scanProject(project: Project, previous: ProjectIndex | undefined, changed: Map<string, WorkRef> | undefined) {
+    const now = Date.now();
+    const full = !previous || now - previous.reconciled >= reconcileAfter;
     const after = full ? undefined : new Date(previous.updated - minute).toISOString();
     const items = new Map(full ? [] : previous.items);
     const before = new Date(now).toISOString();
     for (const parent of parents) {
       try {
-        for await (const batch of this.client.searchItems(project.id, parent, after, before)) {
-          for (const raw of batch) {
-            if (!this.active) return;
-            const key = `${parent}:${raw.iid}`;
-            if (raw.moved_to_id) { items.delete(key); continue; }
-            const content = contentOf(raw);
-            const docs: IndexedDocument[] = [{ parent, iid: raw.iid, kind: kindOf(parent, raw), noteId: null,
-              title: normalizeSearchText(raw.title), content, terms: searchTerms(content), updated: raw.updated_at }];
-            if (raw.user_notes_count > 0) {
-              try {
-                for (const thread of await this.client.discussions({ kind: parent, projectId: project.id, iid: raw.iid })) {
-                  for (const note of thread.notes) {
-                    if (note.system) continue;
-                    const body = normalizeSearchText(note.body);
-                    docs.push({ parent, iid: raw.iid, kind: 'comment', noteId: note.id, thread: thread.id,
-                      title: '', content: body, terms: searchTerms(body), updated: note.updatedAt });
-                  }
-                }
-              } catch (error) { if (!denied(error)) throw error; }
-            }
-            items.set(key, docs);
-          }
+        for await (const batch of this.background.searchItems(project.id, parent, after, before)) {
+          if (!this.active) return;
+          for (const raw of batch) this.updateItem(items, previous, parent, raw, full);
         }
-      } catch (error) { if (!denied(error)) throw error; }
+      } catch (error) {
+        if (!denied(error)) throw error;
+        for (const [key, item] of items) if (item.doc.parent === parent) items.delete(key);
+        this.parents.clear(project.id + ':' + parent + ':');
+        this.threads.clear(project.id + ':' + parent + ':');
+      }
     }
-    if (this.active) this.indexes.set(project.id, { updated: now, reconciled: full ? now : previous.reconciled, items });
+    for (const [key, ref] of changed ?? []) {
+      try {
+        const raw = await this.background.searchItem(project.id, ref.kind, ref.iid);
+        this.updateItem(items, previous, ref.kind, raw, true);
+      } catch (error) {
+        if (!denied(error)) throw error;
+        items.delete(key);
+      }
+    }
+    if (!this.active) return;
+    if (this.changes.get(project.id) === changed) this.changes.delete(project.id);
+    const index = { updated: now, reconciled: full ? now : previous.reconciled, items };
+    this.indexes.set(project.id, index);
+    await this.save(project.id, index);
+  }
+
+  private updateItem(items: ProjectIndex['items'], previous: ProjectIndex | undefined, parent: SearchParent, raw: SearchItem, full: boolean) {
+    const key = parent + ':' + raw.iid;
+    if (raw.moved_to_id) { items.delete(key); return; }
+    const old = previous?.items.get(key);
+    const content = contentOf(raw);
+    const count = raw.user_notes_count ?? old?.count ?? 0;
+    items.set(key, {
+      doc: { parent, iid: raw.iid, kind: kindOf(parent, raw), noteId: null,
+        title: normalizeSearchText(raw.title), content, terms: searchTerms(content), updated: raw.updated_at },
+      count, notes: count > 0 ? old?.notes ?? [] : [],
+      pending: count > 0 && (full || old?.pending === true || old?.count !== count || old.doc.updated !== raw.updated_at),
+    });
+  }
+
+  private async notes(ref: WorkRef): Promise<IndexedDocument[]> {
+    try {
+      const discussions = await this.background.discussions(ref);
+      return discussions.flatMap(thread => thread.notes.filter(note => !note.system).map(note => {
+        const content = normalizeSearchText(note.body);
+        return { parent: ref.kind, iid: ref.iid, kind: 'comment', noteId: note.id, thread: thread.id,
+          title: '', content, terms: searchTerms(content), updated: note.updatedAt };
+      }));
+    } catch (error) {
+      if (!denied(error)) throw error;
+      return [];
+    }
+  }
+
+  private async save(project: number, index: ProjectIndex) {
+    if (!this.active) return;
+    this.updateCatalog(project, index);
+    await this.cache?.write('search', project, { ...index, items: [...index.items] } satisfies StoredProject);
   }
 }

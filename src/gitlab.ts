@@ -12,7 +12,7 @@ export class HttpError extends Error {
   }
 }
 
-type Query = Record<string, string | number | boolean | undefined>;
+type Query = Record<string, string | number | boolean | number[] | undefined>;
 export type RawPerson = Person & { state?: string; bot?: boolean };
 export type RawMilestone = { id: number; title: string; start_date: string | null; due_date: string | null; state: string;
   group_id?: number | null; project_id?: number | null; web_url?: string; description?: string | null; updated_at?: string };
@@ -110,7 +110,10 @@ export abstract class GitLabReader {
 
   protected url(path: string, query: Query = {}) {
     const url = new URL(this.apiRoot + path, this.base);
-    for (const [name, value] of Object.entries(query)) if (value !== undefined) url.searchParams.set(name, String(value));
+    for (const [name, value] of Object.entries(query)) {
+      if (Array.isArray(value)) for (const item of value) url.searchParams.append(name, String(item));
+      else if (value !== undefined) url.searchParams.set(name, String(value));
+    }
     return url;
   }
 
@@ -296,18 +299,27 @@ export abstract class GitLabReader {
   }
 
   async personalIssues(options: { all: true }): Promise<Issue[]>;
-  async personalIssues(options?: { q?: string; page?: number }): Promise<Page<Issue>>;
-  async personalIssues(options: { q?: string; page?: number; all?: boolean } = {}) {
+  async personalIssues(options?: { q?: string; page?: number; size?: number }): Promise<Page<Issue>>;
+  async personalIssues(options: { q?: string; page?: number; size?: number; all?: boolean } = {}) {
     const iid = options.q?.match(/^#(\d+)$/)?.[1];
     const query: Query = { scope: 'assigned_to_me', state: 'opened', non_archived: false, order_by: 'updated_at', sort: 'desc',
       search: iid ? undefined : options.q || undefined, 'iids[]': iid };
     if (options.all) return (await this.all<RawIssue>('issues', query)).map(raw => this.normalizeIssue(raw));
-    const page = await this.page<RawIssue>('issues', query, options.page ?? 1);
+    const page = await this.page<RawIssue>('issues', query, options.page ?? 1, options.size);
     return { ...page, items: page.items.map(raw => this.normalizeIssue(raw)) };
   }
 
   async todos(state: 'pending' | 'done', action?: string) {
-    const result = await this.all<RawTodo>('todos', { state, action });
+    return this.normalizeTodos(await this.all<RawTodo>('todos', { state, action }));
+  }
+
+  async todoPage(state: 'pending' | 'done', page: number, size = 25) {
+    const result = await this.page<RawTodo>('todos', { state }, page, size);
+    const items = this.normalizeTodos(result.items);
+    return { ...result, items, total: items.length === result.items.length ? result.total : null };
+  }
+
+  private normalizeTodos(result: RawTodo[]) {
     return result.flatMap(raw => {
       const title = raw.target?.title ?? raw.target?.name;
       const url = this.link(raw.target_url);
@@ -373,7 +385,15 @@ export abstract class GitLabReader {
   }
 
   async searchProjects() {
-    return (await this.all<RawProject>('projects', { membership: true, order_by: 'id', sort: 'asc' }, true)).map(asProject);
+    const projects: Project[] = [];
+    for await (const batch of this.searchProjectPages()) projects.push(...batch);
+    return projects;
+  }
+
+  async *searchProjectPages() {
+    for await (const batch of this.batches<RawProject>('projects', { membership: true, order_by: 'id', sort: 'asc' }, true)) {
+      yield batch.map(asProject);
+    }
   }
 
   searchItems(project: number, parent: SearchParent, after: string | undefined, before: string) {
@@ -381,6 +401,15 @@ export abstract class GitLabReader {
       scope: 'all', order_by: 'created_at', sort: 'asc',
       updated_after: after, updated_before: before,
     }, parent === 'issue');
+  }
+
+  searchPreview(parent: SearchParent, query: string, iid?: number) {
+    return this.page<SearchItem & { project_id: number }>(parent === 'issue' ? 'issues' : 'merge_requests', {
+      scope: 'all', order_by: 'updated_at', sort: 'desc', search: iid === undefined ? query : undefined,
+      'iids[]': iid,
+      issue_type: parent === 'issue' ? 'issue' : undefined,
+      non_archived: false,
+    }, 1, 20);
   }
 
   searchItem(project: number, parent: SearchParent, iid: number) {
@@ -524,10 +553,10 @@ export abstract class GitLabReader {
     return rows.map(raw => this.normalizeMilestone({ group_id: group, ...raw }));
   }
 
-  async *projectIssues(project: Project, options: { after?: string; before?: string; state?: 'opened' | 'closed' } = {}) {
+  async *projectIssues(project: Project, options: { after?: string; before?: string; state?: 'opened' | 'closed'; iids?: number[] } = {}) {
     for await (const batch of this.batches<RawIssue>(`projects/${project.id}/issues`, {
       scope: 'all', issue_type: 'issue', order_by: 'created_at', sort: 'asc',
-      updated_after: options.after, updated_before: options.before, state: options.state,
+      updated_after: options.after, updated_before: options.before, state: options.state, 'iids[]': options.iids,
     }, true)) yield batch.map(raw => ({ issue: this.normalizeIssue(raw, project.name), moved: Boolean(raw.moved_to_id) }));
   }
 

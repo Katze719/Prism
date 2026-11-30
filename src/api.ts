@@ -1,5 +1,7 @@
 import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
-import { isMention, issueKey, pageOf } from './model.ts';
+import { issueKey, pageOf } from './model.ts';
+import type { Group } from './model.ts';
+import type { SearchUpdates } from './local-search.ts';
 import type { DirectReader } from './standalone.ts';
 
 export const desktop = '__TAURI_INTERNALS__' in window;
@@ -70,8 +72,8 @@ export const api = {
   connectDirectOauth: async (url: string, clientId: string) => (await local()).connectOauth(url, clientId),
   cancelDirectOauth: async () => (await local()).cancelOauth(),
   viewer: async () => direct() ? (await local()).viewer() : isDemo ? (await sample()).viewer() : request<Viewer>('/api/viewer'),
-  search: async (q: string, kind: SearchKind | undefined, page: number) =>
-    direct() ? directRead(client => client.search(q, kind, page)) :
+  search: async (q: string, kind: SearchKind | undefined, page: number, updates?: SearchUpdates) =>
+    direct() ? directRead(client => client.search(q, kind, page, updates)) :
       isDemo ? (await sample()).search(q, kind, page) : request<SearchPage>('/api/search' + params({ q, kind, page })),
   refreshSearch: () => direct() ? directRead(client => client.refreshSearch()) : request('/api/search/refresh', 'POST', {}),
   work: async (ref: WorkRef) => direct() ? directRead(client => client.work(ref)) :
@@ -109,19 +111,28 @@ export const api = {
     if (!isDemo) return request<Page<Issue>>('/api/personal/issues' + params({ page, q }));
     return pageOf((await sample()).personal().issues.filter(issue => `${issue.title} ${issue.project} #${issue.iid}`.toLowerCase().includes(q.toLowerCase())), page);
   },
+  directGroups: (publish?: (groups: Group[]) => void) => directRead(client => client.groups(publish)),
+  directProjects: (group: number) => directRead(client => client.workspaceProjects(group)),
+  directAssigned: (publish: (value: { items: Issue[]; complete: boolean }) => void) => directRead(async client => {
+    const first = await client.assignedPreview();
+    if (first.hasMore) publish({ items: first.items, complete: false });
+    return { items: await client.assigned(), complete: true };
+  }),
+  directMentions: () => directRead(client => client.myMentions('pending')),
+  directReviews: () => directRead(async client => (await client.myMerges()).filter(item => item.roles.includes('Review requested'))),
+  directTimeline: (kind: 'all' | 'upcoming' | 'activity', page: number, size = 25) =>
+    directRead(client => client.personalTimeline(kind, page, size)),
+  refreshPersonal: () => directRead(async client => { client.refreshPersonal(); }),
   todos: async (view: 'mentions' | 'inbox', state: 'pending' | 'done', page: number) => {
-    if (direct()) return directRead(async client => {
-      const todos = await client.myTodos(state);
-      return pageOf(view === 'mentions' ? todos.filter(isMention) : todos, page);
-    });
+    if (direct()) return directRead(async client => view === 'mentions' ? pageOf(await client.myMentions(state), page) : client.inbox(state, page));
     return isDemo ? (await sample()).mentions(view, state, page) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page }));
   },
   merges: async (page: number) => {
     if (direct()) return directRead(async client => pageOf(await client.myMerges(), page));
     return isDemo ? (await sample()).merges(page) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page }));
   },
-  management: async (group: number, filters: Filters, refresh = false): Promise<ManagementOverview> => {
-    if (direct()) return directRead(client => client.management(group, filters, refresh));
+  management: async (group: number, filters: Filters, refresh = false, publish?: (value: ManagementOverview) => void): Promise<ManagementOverview> => {
+    if (direct()) return directRead(client => client.management(group, filters, refresh, publish));
     if (!isDemo) {
       if (refresh) await request(`/api/groups/${group}/refresh`, 'POST', {});
       return request(`/api/groups/${group}/overview` + params(filters));
@@ -130,8 +141,8 @@ export const api = {
     const { summarize } = await import('./metrics.ts');
     return { ...summarize(issues, milestones), projects, sync: { updatedAt: new Date().toISOString(), state: 'ready', indexed: demoGroup.indexed } };
   },
-  epics: async (group: number) =>
-    direct() ? directRead(client => client.epics(group)) : isDemo ? (await sample()).epics() : request<Epic[]>(`/api/groups/${group}/epics`),
+  epics: async (group: number, refresh = false) =>
+    direct() ? directRead(client => client.epics(group, refresh)) : isDemo ? (await sample()).epics() : request<Epic[]>(`/api/groups/${group}/epics`),
   epic: async (group: number, ref: IssueRef) =>
     direct() ? directRead(client => client.epic(group, ref)) : isDemo ? (await sample()).epic(ref) : request<EpicDetail>(`/api/groups/${group}/epics/${refPath(ref)}`),
   createEpic: async (group: number, input: EpicInput) =>
@@ -142,8 +153,8 @@ export const api = {
     if (isDemo) return (await sample()).setEpicMember(ref, member, remove);
     await request(`/api/groups/${group}/epics/${refPath(ref)}/members`, remove ? 'DELETE' : 'PUT', member);
   },
-  managementIssues: async (group: number, filters: Filters & { state?: 'opened' | 'closed' }, page: number) => {
-    if (direct()) return directRead(client => client.managementIssues(group, filters, page));
+  managementIssues: async (group: number, filters: Filters & { state?: 'opened' | 'closed' }, page: number, publish?: (value: Page<Issue>) => void) => {
+    if (direct()) return directRead(client => client.managementIssues(group, filters, page, publish));
     if (!isDemo) return request<Page<Issue>>(`/api/groups/${group}/issues` + params({ ...filters, page }));
     const { issues } = (await sample()).management(filters);
     return pageOf(issues.filter(issue => !filters.state || issue.state === filters.state), page);

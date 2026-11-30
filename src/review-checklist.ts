@@ -27,7 +27,7 @@ function checklistLines(description: string) {
     if (commentStart >= 0 && !line.includes('-->', commentStart + 4)) comment = true;
     const header = line.match(/^ {0,3}#{1,6}(?:[ \t]+(.*)|$)/);
     if (header) {
-      inChecklist = /^needs[ \t]+review$/i.test((header[1] ?? '').replace(/[ \t]+#+[ \t]*$/, '').trim());
+      inChecklist = /^needs[ \t]*review$/i.test((header[1] ?? '').replace(/[ \t]+#+[ \t]*$/, '').trim());
       if (inChecklist) heading ??= index;
       continue;
     }
@@ -68,17 +68,19 @@ export function writeReviewChecklist(description: string, entries: ReviewCheckli
 
   const eol = description.match(/\r?\n/)?.[0] ?? '\n';
   if (heading === undefined) {
-    const block = ['# Needs Review', ...additions].join(eol);
+    const block = ['# NeedsReview', '', ...additions].join(eol);
     if (!description) return block;
     if (unterminated) return block + eol + eol + description;
     const gap = /\r?\n[ \t]*\r?\n$/.test(description) ? '' : description.endsWith('\n') ? eol : eol + eol;
     return description + gap + block;
   }
 
-  const insertAt = heading + 1;
+  let insertAt = heading + 1;
+  while (/^[ \t]*\r?\n$/.test(lines[insertAt] ?? '')) insertAt++;
+  const gap = insertAt === heading + 1 && /needsreview/i.test(lines[heading]) ? eol : '';
   if (!lines[heading].endsWith('\n')) lines[heading] += eol;
   const next = lines.slice(insertAt).find(line => line !== '');
   const separator = next?.trim() && !task.test(next) ? eol : '';
-  lines.splice(insertAt, 0, additions.join(eol) + eol + separator);
+  lines.splice(insertAt, 0, gap + additions.join(eol) + eol + separator);
   return lines.join('');
 }

@@ -1,6 +1,6 @@
 import { AtSign, ChevronRight, CircleDot, GitPullRequest, Layers3, LoaderCircle, RefreshCw, Search } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api, isDemo } from './api.ts';
+import { api, ApiError, isDemo } from './api.ts';
 import { Modal } from './dialogs.tsx';
 import { Dropdown } from './dropdown.tsx';
 import type { SearchHit, SearchKind, SearchPage } from './model.ts';
@@ -10,7 +10,7 @@ const types = { issue: 'Issue', merge_request: 'Merge request', comment: 'Commen
 const resultTypes = [{ value: '' as const, label: 'All types' }, ...(Object.keys(types) as SearchKind[]).map(value => ({ value, label: types[value] }))];
 const icons = { issue: CircleDot, merge_request: GitPullRequest, comment: AtSign, epic: Layers3 };
 
-export function GlobalSearchDialog({ close, onSelect }: { close: () => void; onSelect: (hit: SearchHit) => void }) {
+export function GlobalSearchDialog({ close, onSelect, direct }: { close: () => void; onSelect: (hit: SearchHit) => void; direct?: boolean }) {
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState<SearchKind | undefined>();
   const [page, setPage] = useState(1);
@@ -22,19 +22,24 @@ export function GlobalSearchDialog({ close, onSelect }: { close: () => void; onS
   const key = JSON.stringify([q, kind, page, retry]);
   useEffect(() => {
     if (q.length < 2) return;
-    let active = true;
+    const controller = new AbortController();
+    const publish = (data: SearchPage) => { if (!controller.signal.aborted) setResponse({ key, data }); };
     let timer: ReturnType<typeof setTimeout>;
     const load = async () => {
       try {
-        const data = await api.search(q, kind, page);
-        if (!active) return;
-        setResponse({ key, data });
-        if (data.state !== 'ready') timer = setTimeout(load, data.state === 'indexing' ? 3500 : 15000);
-      } catch (value) { if (active) setResponse({ key, error: errorMessage(value) }); }
+        const data = await api.search(q, kind, page, { signal: controller.signal, publish });
+        if (controller.signal.aborted) return;
+        publish(data);
+        if (data.state !== 'ready') timer = setTimeout(load, data.state === 'indexing' ? (direct ? 1000 : 3500) : 15000);
+      } catch (value) {
+        const denied = value instanceof ApiError && [401, 403, 404].includes(value.status);
+        if (!controller.signal.aborted) setResponse(previous => ({ key,
+          data: !denied && previous?.key === key ? previous.data : undefined, error: errorMessage(value) }));
+      }
     };
-    timer = setTimeout(load, 240);
-    return () => { active = false; clearTimeout(timer); };
-  }, [key, q, kind, page]);
+    timer = setTimeout(load, direct ? 120 : 240);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [key, q, kind, page, direct]);
   const result = response?.key === key ? response.data : undefined;
   const error = response?.key === key ? response.error : undefined;
   const refresh = async () => {
@@ -68,6 +73,6 @@ export function GlobalSearchDialog({ close, onSelect }: { close: () => void; onS
         <button type="button" onClick={() => { close(); onSelect(hit); }}>{contents}</button>
       </li>;
     })}</ul>}
-    {result && <Pager page={page} data={result} onPage={setPage} />}
+    {result && <Pager page={page} data={result} onPage={setPage} size={20} />}
   </div></Modal>;
 }

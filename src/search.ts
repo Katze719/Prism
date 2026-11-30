@@ -11,7 +11,7 @@ export function searchReference(query: string): { parent: SearchParent; iid: num
   }
 }
 
-function similarTerm(term: string, word: string) {
+export function similarTerm(term: string, word: string) {
   if (word.startsWith(term)) return true;
   if (term.length < 3 || Math.abs(term.length - word.length) > 1) return false;
   let index = 0;

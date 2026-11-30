@@ -500,7 +500,7 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const checklist = [{ username: 'alex', completed: false }, { username: 'sam', completed: false }];
     const requested = await editMerge({ reviewChecklist: checklist, expectedUpdatedAt: assignMilestone.json().updatedAt });
     assert.equal(requested.statusCode, 200, requested.body);
-    assert.equal(requested.json().description, 'Document API pagination.\n\n# Needs Review\n- [ ] @alex\n- [ ] @sam');
+    assert.equal(requested.json().description, 'Document API pagination.\n\n# NeedsReview\n\n- [ ] @alex\n- [ ] @sam');
     assert.deepEqual(requested.json().reviewChecklist, checklist);
     assert.equal(requested.json().reviewers[0].id, profiles.guest.id);
     assert.deepEqual((await run('/api/personal', { token })).json().reviews[0].roles, ['Authored', 'Review requested']);
@@ -508,7 +508,7 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const completed = await editMerge({ reviewChecklist: [{ username: 'alex', completed: true }, { username: '123456', completed: false }],
       expectedUpdatedAt: requested.json().updatedAt });
     assert.equal(completed.statusCode, 200, completed.body);
-    assert.equal(completed.json().description, 'Document API pagination.\n\n# Needs Review\n- [ ] @123456\n- [x] @alex\n');
+    assert.equal(completed.json().description, 'Document API pagination.\n\n# NeedsReview\n\n- [ ] @123456\n- [x] @alex\n');
     assert.equal((await run('/api/personal', { token })).json().counts.reviews, 0);
     assert.equal((await run('/api/personal', { token: guest })).json().counts.reviews, 1);
     for (const [path, thread] of [[issueWork, 'fixture-issue-thread'], [mrWork, 'fixture-merge-thread']]) {

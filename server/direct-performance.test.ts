@@ -1,0 +1,247 @@
+import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
+import { test } from 'node:test';
+import type { DirectCache } from '../src/direct-cache.ts';
+import { DirectRequests } from '../src/direct-requests.ts';
+import { GitLabError, type RawIssue } from '../src/gitlab.ts';
+import { SearchCatalog, type IndexedDocument } from '../src/local-search-index.ts';
+import { searchTerms } from '../src/search.ts';
+import { DirectReader } from '../src/standalone.ts';
+
+const gitlab = 'http://gitlab.example';
+const user = { id: 1, username: 'alex', name: 'Alex' };
+const date = new Date().toISOString();
+const project = { id: 10, name: 'Fixture', path_with_namespace: 'team/fixture' };
+type FixtureIssue = RawIssue & { user_notes_count: number };
+const issue = (iid: number, fields: Partial<FixtureIssue> = {}): FixtureIssue => ({
+  id: iid, iid, project_id: project.id, title: 'Cache refresh', state: 'opened', description: 'Reconcile the index',
+  web_url: gitlab + '/team/fixture/-/issues/' + iid, updated_at: date, created_at: date,
+  labels: [], milestone: null, due_date: null, closed_at: null, confidential: false, user_notes_count: 0, ...fields,
+});
+const url = (suffix: string) => new URL('/api/v4/' + suffix, gitlab);
+type Response = { status: number; headers: [string, string][]; body: unknown };
+const response = (body: unknown, headers: [string, string][] = [], status = 200): Response => ({ body, status, headers });
+const fixtureReader = (transport: (url: URL) => Response | Promise<Response>, cache?: DirectCache, generation = 1) =>
+  new DirectReader({ gitlabUrl: gitlab, generation, writable: false, persisted: Boolean(cache) }, (command, args) => {
+    assert.equal(command, 'prism_direct_request');
+    assert.equal((args as { generation: number }).generation, generation);
+    return Promise.resolve(transport(new URL((args as { url: string }).url)));
+  }, cache);
+
+function memoryCache() {
+  const entries = new Map<string, unknown>();
+  const key = (kind: 'workspace' | 'search', id: number) => kind + ':' + id;
+  return {
+    async read<T>(kind: 'workspace' | 'search', id: number) { return structuredClone(entries.get(key(kind, id))) as T | undefined; },
+    async write(kind, id, value) { entries.set(key(kind, id), structuredClone(value)); },
+    async remove(kind, id) { entries.delete(key(kind, id)); },
+  } satisfies DirectCache;
+}
+
+function deferred<T>() {
+  let resolve: (value: T | PromiseLike<T>) => void = () => undefined;
+  const promise = new Promise<T>(complete => { resolve = complete; });
+  return { promise, resolve };
+}
+
+async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const value = await read();
+    if (ready(value)) return value;
+    await setImmediate();
+  }
+  assert.fail('The fixture did not reach the expected state');
+}
+
+test('personal sections share the viewer, filter mentions, and page the inbox and timeline', async t => {
+  const first = { id: 41, action_name: 'mentioned', target: { title: 'Mention', iid: 1 },
+    project, author: user, state: 'pending', target_url: issue(1).web_url, created_at: date };
+  const second = { ...first, id: 40, action_name: 'directly_addressed' };
+  const groupPage = deferred<Response>();
+  const calls: URL[] = [];
+  const client = fixtureReader(request => {
+    calls.push(request);
+    switch (request.pathname) {
+      case '/api/v4/user': return response(user);
+      case '/api/v4/groups':
+        return request.searchParams.get('page') === '1' ?
+          response([{ id: 6, name: 'Team', full_path: 'team' }], [['x-next-page', '2']]) : groupPage.promise;
+      case '/api/v4/issues': return response([issue(1)]);
+      case '/api/v4/merge_requests': return response([]);
+      case '/api/v4/todos': {
+        const action = request.searchParams.get('action');
+        if (action) return response([action === 'mentioned' ? first : second]);
+        return response([first], [['x-next-page', ''], ['x-total', '1']]);
+      }
+      default: return assert.fail('Unexpected call ' + request.pathname);
+    }
+  });
+  t.after(() => { groupPage.resolve(response([])); client.stop(); });
+  await client.identity();
+  const firstGroups = deferred<number[]>();
+  const groups = client.groups(values => firstGroups.resolve(values.map(value => value.id)));
+  assert.deepEqual(await firstGroups.promise, [6, 0]);
+  const [assigned, mentions] = await Promise.all([client.assigned(), client.myMentions('pending'), client.myMerges()]);
+  assert.equal(assigned.length, 1);
+  assert.deepEqual(mentions.map(item => item.id), [41, 40]);
+  assert.equal(calls.filter(request => request.pathname === '/api/v4/user').length, 1);
+  assert.deepEqual(calls.filter(request => request.pathname === '/api/v4/todos').map(request => request.searchParams.get('action')).sort(),
+    ['directly_addressed', 'mentioned']);
+  assert.equal((await client.personalTimeline('all', 1, 3)).items.length, 1);
+  await client.inbox('pending', 1);
+  assert.deepEqual(calls.filter(request => request.pathname === '/api/v4/todos' && !request.searchParams.has('action'))
+    .map(request => [request.searchParams.get('page'), request.searchParams.get('per_page')]), [['1', '25']]);
+  groupPage.resolve(response([]));
+  await groups;
+});
+
+test('management shows a scoped snapshot before its delta and rechecks confidential issues', async t => {
+  const cache = memoryCache();
+  const delta = deferred<Response>();
+  const deltaRequested = deferred<URL>();
+  const calls: URL[] = [];
+  const client = fixtureReader(request => {
+    calls.push(request);
+    if (request.pathname === '/api/v4/groups') return response([{ id: 6, name: 'Team', full_path: 'team' }]);
+    if (request.pathname === '/api/v4/groups/6/projects') return response([project]);
+    if (request.pathname === '/api/v4/groups/6/issues') {
+      deltaRequested.resolve(request);
+      return delta.promise;
+    }
+    if (request.pathname === '/api/v4/projects/10/issues') {
+      assert.deepEqual(request.searchParams.getAll('iids[]'), ['2']);
+      return response([]);
+    }
+    return assert.fail('Unexpected call ' + request.pathname);
+  }, cache);
+  t.after(() => { delta.resolve(response([])); client.stop(); });
+  const previous = client.normalizeIssue(issue(1));
+  await cache.write('workspace', 6, { updatedAt: date, reconciledAt: date, projectIds: [10, 11], issues: [
+    previous, client.normalizeIssue(issue(2, { confidential: true })), { ...previous, projectId: 11, iid: 3 },
+  ] });
+  const published: { state: string; count: number }[] = [];
+  const overview = client.management(6, {}, false, value => published.push({ state: value.sync.state, count: value.counts.open }));
+  const list = client.managementIssues(6, {}, 1);
+  assert.ok((await deltaRequested.promise).searchParams.has('updated_after'));
+  assert.deepEqual(published, [{ state: 'stale', count: 1 }]);
+  delta.resolve(response([issue(1, { moved_to_id: 9 }), issue(4)]));
+  assert.deepEqual((await list).items.map(item => item.iid), [4]);
+  assert.equal((await overview).sync.state, 'ready');
+  assert.equal((await client.management(6, { q: 'refresh' }, false)).counts.open, 1);
+  assert.equal(calls.filter(request => request.pathname === '/api/v4/groups/6/issues').length, 1);
+});
+
+test('local index preserves accents, typo matching, references and the selected project scope', () => {
+  const catalog = new SearchCatalog();
+  const documents: IndexedDocument[] = [
+    { parent: 'issue', iid: 1, kind: 'epic', noteId: null, title: 'cafe cache', content: 'cafe cache', terms: searchTerms('Café cache'), updated: date },
+    { parent: 'issue', iid: 1, kind: 'comment', noteId: 7, title: '', content: 'reconcile cache', terms: searchTerms('reconcile cache'), updated: date },
+  ];
+  catalog.replace(10, documents);
+  catalog.replace(11, documents);
+  const find = (query: string, kind?: 'epic' | 'comment') => catalog.find({ projects: [10], offset: 0, pageSize: 20, query, kind });
+  assert.deepEqual(find('CAFÉ cahce').items.map(item => item.doc.kind), ['epic']);
+  assert.deepEqual(find('cac', 'comment').items.map(item => item.doc.noteId), [7]);
+  assert.deepEqual(find('#1').items.map(item => item.projectId), [10]);
+  assert.equal(find('!1').items.length, 0);
+});
+
+test('cold reference lookup uses the first authorized project page while discovery continues', async t => {
+  const later = deferred<Response>();
+  const next = url('projects');
+  next.searchParams.set('pagination', 'keyset');
+  next.searchParams.set('id_after', '10');
+  const client = fixtureReader(request => {
+    switch (request.pathname) {
+      case '/api/v4/projects':
+        return request.searchParams.has('id_after') ? later.promise : response([project], [['link', '<' + next.href + '>; rel="next"']]);
+      case '/api/v4/issues':
+        assert.equal(request.searchParams.get('iids[]'), '1');
+        return response([issue(1), issue(2), issue(1, { project_id: 11 })]);
+      case '/api/v4/projects/10/issues':
+      case '/api/v4/projects/10/merge_requests': return response([]);
+      default: return assert.fail('Unexpected call ' + request.pathname);
+    }
+  });
+  t.after(() => { later.resolve(response([])); client.stop(); });
+  const page = await client.search('#1', undefined, 1);
+  assert.equal(page.state, 'indexing');
+  assert.deepEqual(page.items.map(item => [item.projectId, item.iid]), [[10, 1]]);
+});
+
+test('search is usable while comments index, reuses checks, and suppresses denied stored results after restart', async t => {
+  const cache = memoryCache();
+  const notes = deferred<Response>();
+  const startNotes = deferred<void>();
+  const discussion = { id: 'thread1', notes: [{ id: 7, body: 'An authorization comment', author: user, created_at: date, updated_at: date }] };
+  const row = issue(1, { user_notes_count: 1 });
+  let checks = 0;
+  let threadChecks = 0;
+  let revoked = false;
+  const transport = (request: URL) => {
+    switch (request.pathname) {
+      case '/api/v4/projects': return response([project]);
+      case '/api/v4/issues': return response([]);
+      case '/api/v4/projects/10/issues': return response([row]);
+      case '/api/v4/projects/10/merge_requests': return response([]);
+      case '/api/v4/projects/10/issues/1':
+        checks++;
+        return revoked ? response(null, [], 403) : response(row);
+      case '/api/v4/projects/10/issues/1/discussions':
+        startNotes.resolve();
+        return notes.promise;
+      case '/api/v4/projects/10/issues/1/discussions/thread1':
+        threadChecks++;
+        return response(discussion);
+      default: return assert.fail('Unexpected call ' + request.pathname);
+    }
+  };
+  const reader = fixtureReader(transport, cache);
+  t.after(() => { notes.resolve(response([])); reader.stop(); });
+  await reader.search('#1', undefined, 1);
+  await startNotes.promise;
+  const progressive: number[] = [];
+  assert.equal((await reader.search('cache', undefined, 1, { publish: page => progressive.push(page.items.length) })).items.length, 1);
+  assert.deepEqual(progressive, [1]);
+  assert.equal((await reader.search('cahce', undefined, 1)).items.length, 1);
+  assert.equal(checks, 1);
+  notes.resolve(response([discussion]));
+  const comment = await until(() => reader.search('authorization', 'comment', 1), page => page.items.length === 1);
+  assert.equal(comment.items[0].noteId, 7);
+  assert.equal((await reader.search('authorization', 'comment', 1)).items.length, 1);
+  assert.equal(checks, 1);
+  assert.equal(threadChecks, 1);
+  assert.ok(await cache.read('search', 10));
+  reader.stop();
+
+  revoked = true;
+  const restarted = fixtureReader(transport, cache, 2);
+  t.after(() => restarted.stop());
+  const blocked = await until(() => restarted.search('#1', undefined, 1), page => page.state === 'ready');
+  assert.deepEqual(blocked.items, []);
+  assert.equal(checks, 2);
+  assert.equal(threadChecks, 1);
+});
+
+test('rate limits defer all queued work and the scheduler gives interactive work priority', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const requests = new DirectRequests();
+  t.after(() => requests.stop());
+  const gate = deferred<void>();
+  const calls: string[] = [];
+  const enqueue = (name: string, background: boolean) => requests.run(async () => {
+    calls.push(name);
+    if (name !== 'foreground') await gate.promise;
+  }, background);
+  const parallel = [enqueue('first', true), enqueue('second', true), enqueue('third', true), enqueue('foreground', false)];
+  assert.deepEqual(calls, ['first', 'second', 'foreground']);
+  gate.resolve();
+  await Promise.all(parallel);
+  assert.deepEqual(calls, ['first', 'second', 'foreground', 'third']);
+  await assert.rejects(requests.run(async () => { throw new GitLabError(429, 5); }, true), /rate-limiting/);
+  await assert.rejects(enqueue('blocked', false), /rate-limiting/);
+  now += 5_000;
+  await enqueue('retried', true);
+  assert.deepEqual(calls.slice(-2), ['third', 'retried']);
+});

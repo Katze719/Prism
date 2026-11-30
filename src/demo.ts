@@ -96,7 +96,8 @@ const issueSearchHit = (issue: Issue): SearchHit => ({
 const mergeSearchHits = merges.map((merge): SearchHit => ({
   projectId: projects.find(project => project.name === merge.project)!.id, iid: merge.iid, parent: 'merge_request',
   kind: 'merge_request', noteId: null, title: merge.title, url: merge.url, project: merge.project,
-  snippet: merge.id === 1 ? `Add request IDs to the audit logging pipeline.\n\n# Needs Review\n- [ ] @${demoUser.username}` : '',
+  snippet: merge.id === 1 ? writeReviewChecklist('Add request IDs to the audit logging pipeline.',
+    [{ username: demoUser.username, completed: false }]) : '',
 }));
 const commentSearchHits: SearchHit[] = [
   { ...issueSearchHit(issues[0]), kind: 'comment', noteId: 1, snippet: 'A burst allowance will keep integrations from hitting the throttling limit.' },
