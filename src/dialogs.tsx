@@ -13,18 +13,21 @@ import { themePresets } from './theme-presets.ts';
 import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
 import { ShortcutSettings } from './workspace-settings.tsx';
 
-export function Modal({ title, close, children, width = '', initialFocus }: {
-  title: string; close: () => void; children: ReactNode; width?: string; initialFocus?: RefObject<HTMLElement | null>;
+export function Modal({ title, close, children, width = '', initialFocus, closeDisabled = false }: {
+  title: string; close: () => void; children: ReactNode; width?: string; initialFocus?: RefObject<HTMLElement | null>; closeDisabled?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
-    ref.current?.showModal();
+    const dialog = ref.current;
+    dialog?.showModal();
     initialFocus?.current?.focus({ preventScroll: true });
+    return () => dialog?.close();
   }, [initialFocus]);
-  return <dialog ref={ref} className={`modal ${width}`} aria-label={title} onCancel={event => { event.stopPropagation(); event.preventDefault(); close(); }}
-    onClick={event => { if (event.target === event.currentTarget) close(); }}>
+  return <dialog ref={ref} className={`modal ${width}`} aria-label={title} onCancel={event => {
+    event.stopPropagation(); event.preventDefault(); if (!closeDisabled) close();
+  }} onClick={event => { if (event.target === event.currentTarget && !closeDisabled) close(); }}>
     <div className="modal-inner">
-      <header><h2>{title}</h2><button className="icon-button" aria-label="Close dialog" onClick={close} type="button"><X size={19} /></button></header>
+      <header><h2>{title}</h2><button className="icon-button" aria-label="Close dialog" onClick={close} disabled={closeDisabled} type="button"><X size={19} /></button></header>
       {children}
     </div>
   </dialog>;
