@@ -285,10 +285,54 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .chart-pair > span:nth-child(2) { background: var(--chart-closed); }
 .table-actions { display: flex; align-items: center; gap: 10px; }
 .checkbox { display: flex; align-items: center; gap: 8px; min-height: 44px; color: var(--muted); font-size: 12px; white-space: nowrap; }
-input[type="checkbox"] { width: 22px; height: 22px; flex: 0 0 22px; margin: 0; padding: 0; accent-color: var(--primary); }
+input[type="checkbox"] {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--dim);
+  border-radius: 5px;
+  background: var(--control);
+  color: var(--on-primary);
+}
+input[type="checkbox"]:is(:checked, :indeterminate) { border-color: var(--primary-border); background: var(--primary); }
+input[type="checkbox"]:checked::before {
+  content: "";
+  box-sizing: border-box;
+  width: 11px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+input[type="checkbox"]:indeterminate::before {
+  content: "";
+  width: 9px;
+  height: 2px;
+  border: 0;
+  border-radius: 1px;
+  background: currentColor;
+  transform: none;
+}
+input[type="checkbox"]:disabled { opacity: .55; }
 label:has(> input[type="checkbox"]:enabled) { cursor: pointer; }
 .checkbox-target { display: inline-flex; min-width: 44px; min-height: 44px; align-items: center; justify-content: center; }
 input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (forced-colors: active) {
+  input[type="checkbox"],
+  input[type="checkbox"]:is(:checked, :indeterminate, :disabled) {
+    appearance: auto;
+    background: revert;
+    border: revert;
+    color: revert;
+    opacity: 1;
+  }
+  input[type="checkbox"]:is(:checked, :indeterminate)::before { content: none; }
+}
 
 .modal { max-width: calc(100vw - 24px); width: 535px; max-height: 88vh; padding: 0; background: var(--panel-raised); border: 1px solid var(--border-control); border-radius: 12px; color: var(--text); box-shadow: 0 20px 75px var(--modal-shadow); }
 .wide-modal { width: 690px; }
