@@ -345,7 +345,7 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
             id,
             "issues" | "merge_requests",
             iid,
-            "discussions",
+            "discussions" | "participants",
         ] if positive_id(id) && positive_id(iid) => true,
         ["user" | "notification_settings"] => false,
         ["projects", id] if positive_id(id) => false,
@@ -1115,6 +1115,8 @@ mod tests {
             "projects/32/issues?scope=all&order_by=created_at&sort=asc&per_page=100&pagination=keyset&cursor=opaque%2Bcursor%3D%3D",
             "projects/32/issues/4",
             "projects/32/merge_requests/4/discussions?per_page=100&page=2",
+            "projects/32/merge_requests/4/participants?per_page=100&page=1",
+            "projects/32/issues/4/participants?per_page=100&page=1",
             "groups/12/milestones/3",
             "groups/12/merge_requests?milestone=Release+1&scope=all&page=1",
         ] {

@@ -56,14 +56,15 @@ pub enum CacheRequest {
     Remove,
 }
 
-/// Accesses a disposable cache entry owned by the verified direct connection.
-/// Returns a cache miss when the connection, key or file is unavailable.
+/// Accesses a disposable cache entry or an individual part owned by the verified direct connection.
+/// A successful write returns `true`. Reads and failed writes have no value on a cache miss.
 #[tauri::command]
 pub async fn prism_direct_cache(
     app: AppHandle,
     generation: u64,
     kind: CacheKind,
     id: u64,
+    part: Option<u16>,
     request: CacheRequest,
 ) -> Option<Value> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -84,19 +85,29 @@ pub async fn prism_direct_cache(
             CacheKind::Workspace => "workspace",
             CacheKind::Search => "search",
         };
-        let scope = format!("{DIRECTORY}:{}:{user}:{kind}:{id}", connection.base);
+        let mut scope = format!("{DIRECTORY}:{}:{user}:{kind}:{id}", connection.base);
         let name = hex::encode(Sha256::digest(scope.as_bytes()));
-        let path = root.join(name);
+        let path = part.map_or_else(
+            || root.join(&name),
+            |part| {
+                scope.push('.');
+                scope.push_str(&part.to_string());
+                root.join(format!("{name}.{part:04x}"))
+            },
+        );
         let result = match request {
             CacheRequest::Read => read(&path, &cipher, scope.as_bytes()),
             CacheRequest::Write { value } => {
-                if write(&path, &cipher, scope.as_bytes(), &value).is_some() {
+                write(&path, &cipher, scope.as_bytes(), &value).map(|()| {
                     trim(&root, &path);
-                }
-                None
+                    Value::Bool(true)
+                })
             }
             CacheRequest::Remove => {
                 let _ = fs::remove_file(path);
+                if part.is_none() {
+                    remove_parts(&root, &name);
+                }
                 None
             }
         };
@@ -106,6 +117,26 @@ pub async fn prism_direct_cache(
     .await
     .ok()
     .flatten()
+}
+
+fn hex_length(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn remove_parts(root: &Path, parent: &str) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|name| name.split_once('.'))
+            .is_some_and(|(name, part)| name == parent && hex_length(part, 4))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn read(path: &Path, cipher: &XChaCha20Poly1305, scope: &[u8]) -> Option<Value> {
@@ -174,10 +205,11 @@ fn trim(root: &Path, keep: &Path) {
             let info = entry.metadata().ok()?;
             let name = entry.file_name();
             let name = name.to_str()?;
-            if !info.is_file()
-                || name.len() != 64
-                || !name.bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
+            let recognized = name.split_once('.').map_or_else(
+                || hex_length(name, 64),
+                |(name, part)| hex_length(name, 64) && hex_length(part, 4),
+            );
+            if !info.is_file() || !recognized {
                 return None;
             }
             total = total.saturating_add(info.len());

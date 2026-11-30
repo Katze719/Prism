@@ -1,5 +1,5 @@
 import { Check, CircleDot, Columns3, Download, ListTodo, LoaderCircle, RefreshCw } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, desktop } from './api.ts';
 import { mapLimit } from './concurrency.ts';
@@ -109,7 +109,7 @@ export function WorkspaceFilterBar({ data, value, onChange, extra }: {
       milestones: [...milestones].sort((a,b) => a[1].localeCompare(b[1])),
       teams: [...teams].sort(), labels: [...new Set([...labels, ...value.labels])].sort(),
     };
-  }, [data, value.labels]);
+  }, [data.issues, value.labels]);
   return <div className="workspace-filter-stack">
     <div className="filter-bar workspace-filter-bar">
       <TabSearch label="Search issues" value={value.q} onChange={q => set({ q })} />
@@ -147,7 +147,9 @@ export function PersonalBoard({ groups, preference, revision, open }: {
   const [mode, setMode] = usePreference<'board' | 'list'>(preference + ':display', 'board');
   const [page, setPage] = useState(1);
   const workspace = useWorkspace(group?.id, revision);
-  const selected = workspace.data?.issues.filter(issue => !issue.epic && matchesWorkspace(issue, filters)) ?? [];
+  const matching = useDeferredValue(filters);
+  const selected = useMemo(() => workspace.data?.issues.filter(issue => !issue.epic && matchesWorkspace(issue, matching)) ?? [],
+    [workspace.data?.issues, matching]);
   const lanes = [
     { name: 'Open', filter: (issue: Issue) => issue.state === 'opened' && !hasLabel(issue, 'In progress'), icon: CircleDot },
     { name: 'In progress', filter: (issue: Issue) => issue.state === 'opened' && hasLabel(issue, 'In progress'), icon: ListTodo },
@@ -302,20 +304,20 @@ export function WorkPlanning({ group, revision, preference, base, writable, open
   const [snapshotPage, setSnapshotPage] = useState(1);
   const [snapshotError, setSnapshotError] = useState('');
 
-  const available = workspace.data?.issues.map(issue => {
+  const available = useMemo(() => workspace.data?.issues.map(issue => {
     const updated = patched.get(issueKey(issue));
     return updated && updated.updatedAt >= issue.updatedAt ? updated : issue;
-  }) ?? [];
-  const filtered = available.filter(issue => {
+  }) ?? [], [workspace.data?.issues, patched]);
+  const filtered = useMemo(() => available.filter(issue => {
     if (!matchesWorkspace(issue, filters)) return false;
     if (mode === 'assign') return issue.state === 'opened' && !issue.assignees.length;
     if (mode === 'milestone') return issue.state === 'opened' && !issue.milestone;
-    if (mode === 'time') return issue.assignees.length > 0 && (!filters.state ? issue.state === 'opened' : true) && !issue.time?.estimate;
+    if (mode === 'time') return issue.assignees.length > 0 && (Boolean(filters.state) || issue.state === 'opened') && !issue.time?.estimate;
     if (mode === 'complete') return issue.state === 'closed' && (!hasLabel(issue, 'Completed') || recent.has(issueKey(issue)) ||
       showCompleted && Boolean(issue.closedAt && Date.parse(issue.closedAt) >= Date.now() - days * 86_400_000));
     if (mode === 'feedback') return hasLabel(issue, 'Feedback');
     return !issue.epic;
-  });
+  }), [available, filters, mode, recent, showCompleted, days]);
   const tablePage = pageOf(filtered, page);
   const reset = () => { select(new Map()); setPage(1); };
   const check = (items: Issue[], checked: boolean) => {

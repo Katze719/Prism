@@ -1,5 +1,5 @@
 import { Bell } from 'lucide-react';
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -10,10 +10,15 @@ import type { WorkRef, Todo } from './model.ts';
 import { Card, errorMessage, Notice } from './ui.tsx';
 import { usePreference } from './workspace-state.ts';
 
-type Destination = { ref?: WorkRef; noteId?: number };
+type InboxItem = Pick<Todo, 'id' | 'createdAt'>;
+type InboxReadState = { readThrough: number; opened: Record<number, true> };
+type Destination = { ref?: WorkRef; noteId?: number; todo?: InboxItem };
 type Settings = { enabled: boolean; choices: DesktopChoices };
-type Progress = { checked: number; seen: Record<number, number> };
-type Controls = { settings: Settings; save: (settings: Settings) => void; error: string };
+type Progress = { checked: number; seen: Record<number, number>; unread?: boolean };
+type Controls = {
+  settings: Settings; save: (settings: Settings) => void; error: string; unread: boolean; readInbox: () => void;
+  isUnread: (todo: InboxItem) => boolean; readTodo: (todo: InboxItem) => void; readAllTodos: () => void;
+};
 const Context = createContext<Controls | undefined>(undefined);
 const defaults: Settings = { enabled: false, choices: { assignments: 0, mentions: 0, reviewRequests: 0 } };
 const interval = 60_000;
@@ -22,40 +27,63 @@ function send(account: string, title: string, body: string, destination: Destina
   return invoke('prism_send_notification', { title, body, target: { ...destination, account } });
 }
 
-export function DesktopNotificationProvider({ account, viewerId, onOpen, children }: {
-  account: string; viewerId: number; onOpen: (destination: Destination) => void; children: ReactNode;
+export function DesktopNotificationProvider({ account, viewerId, inboxOpen, onOpen, children }: {
+  account: string; viewerId: number; inboxOpen: boolean; onOpen: (destination: Destination) => void; children: ReactNode;
 }) {
   const key = account + ':desktop-notifications';
   const [settings, saveSettings] = usePreference(key, defaults);
-  const [initial, saveProgress] = usePreference<Progress>(key + ':progress', { checked: 0, seen: {} });
+  const [notificationProgress, saveProgress] = usePreference<Progress>(key + ':progress', { checked: 0, seen: {} });
+  const [inboxRead, saveInboxRead] = usePreference<InboxReadState>(account + ':inbox-read', { readThrough: Date.now(), opened: {} });
   const [error, setError] = useState('');
-  const progress = useRef(initial);
+  const progress = useRef(notificationProgress);
+  const inbox = useRef(inboxRead);
   const current = useRef(settings);
   const open = useRef(onOpen);
   open.current = onOpen;
   const commit = useRef(saveProgress);
   commit.current = saveProgress;
+  const persist = useCallback((value: Progress) => { progress.current = value; commit.current(value); }, []);
+  const storeInboxRead = useRef(saveInboxRead);
+  storeInboxRead.current = saveInboxRead;
+  const persistInbox = useCallback((value: InboxReadState) => { inbox.current = value; storeInboxRead.current(value); }, []);
+  const isUnread = useCallback((todo: InboxItem) => Date.parse(todo.createdAt) > inbox.current.readThrough && !inbox.current.opened[todo.id], []);
+  const readTodo = useCallback((todo: InboxItem) => {
+    if (isUnread(todo)) persistInbox({ ...inbox.current, opened: { ...inbox.current.opened, [todo.id]: true } });
+  }, [isUnread, persistInbox]);
+  const readInbox = useCallback(() => {
+    if (progress.current.unread) persist({ ...progress.current, unread: false });
+  }, [persist]);
+  const readAllTodos = () => {
+    persistInbox({ readThrough: Math.max(Date.now(), inbox.current.readThrough), opened: {} });
+    readInbox();
+  };
   const watching = desktop && settings.enabled && desktopEventKeys.some(event => settings.choices[event] !== undefined);
+
+  // Persist the initial cutoff even if no activity has been opened yet.
+  useEffect(() => { persistInbox(inbox.current); }, [persistInbox]);
+  useEffect(() => { if (inboxOpen) readInbox(); }, [inboxOpen, readInbox]);
 
   useEffect(() => {
     if (!desktop) return;
     let active = true;
     const subscription = listen<Destination & { account: string }>('prism-notification-open', ({ payload }) => {
-      if (active && payload.account === account) open.current(payload);
+      if (active && payload.account === account) {
+        if (payload.todo) readTodo(payload.todo);
+        readInbox(); open.current(payload);
+      }
     });
     void subscription.catch(() => undefined);
     return () => { active = false; void subscription.then(stop => stop()).catch(() => undefined); };
-  }, [account]);
+  }, [account, readInbox, readTodo]);
 
   useEffect(() => {
     if (!watching) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
-    const persist = (value: Progress) => { progress.current = value; commit.current(value); };
     const remember = (items: Todo[]) => {
       const seen = { ...progress.current.seen };
       for (const item of items) seen[item.id] = Date.parse(item.createdAt);
-      persist({ ...progress.current, seen });
+      persist({ ...progress.current, seen, unread: progress.current.unread || items.some(isUnread) });
     };
     const poll = async () => {
       const started = Date.now();
@@ -74,11 +102,13 @@ export function DesktopNotificationProvider({ account, viewerId, onOpen, childre
           if (!active || !current.current.enabled || current.current.choices[desktopEvent(item.action)] === undefined) continue;
           const label = desktopEvents[desktopEvent(item.action)];
           const body = [item.title, item.project === 'GitLab' ? '' : item.project].filter(Boolean).join(' · ');
-          await send(account, `Prism · ${label}`, body || 'New activity in GitLab.', { ref: item.ref, noteId: item.noteId });
+          await send(account, `Prism · ${label}`, body || 'New activity in GitLab.', {
+            ref: item.ref, noteId: item.noteId, todo: { id: item.id, createdAt: item.createdAt },
+          });
           if (!active) return;
           remember([item]);
         }
-        persist({ checked: started, seen: Object.fromEntries(Object.entries(progress.current.seen).filter(([, at]) => at >= since)) });
+        persist({ ...progress.current, checked: started, seen: Object.fromEntries(Object.entries(progress.current.seen).filter(([, at]) => at >= since)) });
         setError('');
       } catch (value) {
         if (active) setError(errorMessage(value));
@@ -88,10 +118,16 @@ export function DesktopNotificationProvider({ account, viewerId, onOpen, childre
     };
     timer = setTimeout(() => void poll(), 0);
     return () => { active = false; clearTimeout(timer); };
-  }, [watching, account, viewerId]);
+  }, [watching, account, viewerId, persist, isUnread]);
 
   const save = (value: Settings) => { current.current = value; saveSettings(value); setError(''); };
-  return <Context.Provider value={{ settings, save, error }}>{children}</Context.Provider>;
+  return <Context.Provider value={{ settings, save, error, unread: notificationProgress.unread === true, readInbox, isUnread, readTodo, readAllTodos }}>{children}</Context.Provider>;
+}
+
+export function useInboxActivity() {
+  const controls = useContext(Context);
+  if (!controls) throw new Error('Activity Inbox is unavailable.');
+  return controls;
 }
 
 export function DesktopNotificationSettings({ account }: { account: string }) {

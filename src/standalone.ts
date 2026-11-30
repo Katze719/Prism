@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { CommentInbox } from './comment-inbox.ts';
 import { mapLimit } from './concurrency.ts';
 import { changeIssue, createDraftIssue } from './workspace-writes.ts';
 import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData } from './workspace-tools.ts';
@@ -11,7 +12,7 @@ import { GitLabError, GitLabReader, HttpError } from './gitlab.ts';
 import { LocalSearch, type SearchProjects, type SearchUpdates } from './local-search.ts';
 import { summarize } from './metrics.ts';
 import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, Project, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
-import { canEditMetadata, isMention, issueKey, pageOf, personalOverview, timeline, timelinePage } from './model.ts';
+import { canEditMetadata, isMention, issueKey, pageOf, personalOverview, timeline, timelinePage, todoPage } from './model.ts';
 import { Recent } from './recent.ts';
 
 type DirectInfo = { gitlabUrl: string | null; persisted: boolean; writable: boolean; generation: number; oauth?: boolean };
@@ -38,9 +39,11 @@ export class DirectReader extends GitLabReader {
   private readonly issues = new Recent<Issue[]>(60_000);
   private readonly issuePreview = new Recent<Page<Issue>>(60_000);
   private readonly mergeList = new Recent<MergeRequest[]>(60_000);
-  private readonly todoLists = new Recent<Todo[]>(60_000);
+  // An open Activity Inbox refreshes every 30 seconds, including when a search is active.
+  private readonly todoLists = new Recent<Todo[]>(25_000);
   private readonly mentions = new Recent<Todo[]>(60_000);
-  private readonly todoPages = new Recent<Page<Todo>>(60_000, 64);
+  private readonly todoPages = new Recent<Page<Todo>>(25_000, 64);
+  private readonly commentInbox = new CommentInbox();
   private readonly groupList = new Recent<Group[]>(45_000);
   private readonly projectsList = new Recent<Project[]>(45_000);
   private readonly roadmap = new Recent<Epic[]>(120_000, 24);
@@ -85,7 +88,7 @@ export class DirectReader extends GitLabReader {
   stop() {
     clearTimeout(this.warmTimer);
     this.groupListeners.clear(); this.projectListeners.clear();
-    this.searchIndex.stop(); this.workspace.stop(); this.requests.stop();
+    this.searchIndex.stop(); this.workspace.stop(); this.commentInbox.stop(); this.requests.stop();
   }
   warmSearch() { this.warmTimer ??= setTimeout(() => this.searchIndex.start(), 2_000); }
   identity() { return this.identityCache.get('user', this.user); }
@@ -126,6 +129,13 @@ export class DirectReader extends GitLabReader {
   myTodos(state: 'pending' | 'done') { return this.todoLists.get(state, () => super.todos(state)); }
   inbox(state: 'pending' | 'done', page: number) {
     return this.todoPages.get(state + ':' + page, () => this.todoPage(state, page));
+  }
+  async activityInbox(state: Todo['state'], page: number, query: string) {
+    if (state === 'pending') {
+      void this.commentInbox.refresh(this.background, (await this.identity()).id);
+      if (this.commentInbox.hasComments) return this.commentInbox.page(this, await this.myTodos(state), page, query);
+    }
+    return query ? todoPage(await this.myTodos(state), page, false, query) : this.inbox(state, page);
   }
   myMentions(state: 'pending' | 'done') {
     return this.mentions.get(state, async () => {

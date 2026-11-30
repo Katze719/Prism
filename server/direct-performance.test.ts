@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import type { DirectCache } from '../src/direct-cache.ts';
+import { directCache } from '../src/direct-cache.ts';
 import { DirectRequests } from '../src/direct-requests.ts';
 import { GitLabError, type RawIssue } from '../src/gitlab.ts';
 import { SearchCatalog, type IndexedDocument } from '../src/local-search-index.ts';
@@ -146,6 +147,36 @@ test('local index preserves accents, typo matching, references and the selected 
   assert.deepEqual(find('cac', 'comment').items.map(item => item.doc.noteId), [7]);
   assert.deepEqual(find('#1').items.map(item => item.projectId), [10]);
   assert.equal(find('!1').items.length, 0);
+  const updated = { ...documents[1], content: 'followup decision', terms: ['followup', 'decision'] };
+  catalog.replaceNotes(10, 'issue', 1, [updated]);
+  assert.equal(find('reconcile', 'comment').items.length, 0);
+  assert.deepEqual(find('follow', 'comment').items.map(item => item.doc.noteId), [7]);
+  assert.deepEqual(find('#1').items.map(item => item.doc.kind), ['epic']);
+  catalog.replaceNotes(10, 'issue', 1, []);
+  assert.equal(find('follow', 'comment').items.length, 0);
+  assert.equal(catalog.find({ projects: [11], offset: 0, pageSize: 20, query: 'reconcile' }).items.length, 1);
+});
+
+test('encrypted cache transport publishes bounded parts and rejects an incomplete snapshot', async () => {
+  const files = new Map<number | undefined, unknown>();
+  const cache = directCache(1, async <T>(_command: string, args?: unknown) => {
+    const { part, request } = args as { part?: number; request: { action: string; value: unknown } };
+    if (request.action === 'read') return files.get(part) as T;
+    const page = request.value as { rows?: unknown[]; format?: string };
+    if (part === undefined) assert.ok(files.size > 1 && page.format === 'parts-v1');
+    else assert.ok(page.rows && page.rows.length <= 128);
+    files.set(part, structuredClone(request.value));
+    return true as T;
+  });
+  const snapshot = { issues: Array.from({ length: 500 }, (_, i) => issue(i + 1)), updatedAt: date };
+  files.set(undefined, snapshot);
+  assert.deepEqual(await cache.read('workspace', 10), snapshot);
+  await cache.write('workspace', 10, snapshot);
+  assert.deepEqual(await cache.read('workspace', 10), snapshot);
+  files.set(2, { ...files.get(2) as object, version: 'different' });
+  assert.equal(await cache.read('workspace', 10), undefined);
+  files.delete(2);
+  assert.equal(await cache.read('workspace', 10), undefined);
 });
 
 test('cold reference lookup uses the first authorized project page while discovery continues', async t => {

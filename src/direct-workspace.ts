@@ -14,6 +14,7 @@ const denied = (error: unknown) => error instanceof HttpError && [403, 404].incl
 
 export class DirectWorkspace {
   private readonly entries = new Map<number, Entry>();
+  private readonly cacheWork = new Map<number, Promise<void>>();
   private stopped = false;
 
   constructor(private readonly client: GitLabReader, private readonly scope: (group: number) => Promise<Project[]>,
@@ -41,7 +42,8 @@ export class DirectWorkspace {
     const current = previous && previous.projectIds.length === ids.size && previous.projectIds.every(id => ids.has(id));
     const visible = (data: StoredSnapshot, stale: boolean, live: boolean): WorkspaceSnapshot => ({
       projects, updatedAt: data.updatedAt, stale,
-      issues: data.issues.filter(issue => ids.has(issue.projectId) && (live || !issue.confidential)),
+      issues: live && data.projectIds.every(id => ids.has(id)) ? data.issues :
+        data.issues.filter(issue => ids.has(issue.projectId) && (live || !issue.confidential)),
     });
     if (!force && !entry.dirty && entry.live && previous && current && Date.now() - Date.parse(previous.updatedAt) < refreshAfter) {
       return visible(previous, false, true);
@@ -52,11 +54,15 @@ export class DirectWorkspace {
     if (!entry.refresh) {
       entry.dirty = false;
       const client = foreground && (force || !previous) ? foreground : this.client;
-      entry.refresh = this.refresh(client, group, projects, full ? undefined : previous).then(async snapshot => {
+      entry.refresh = this.refresh(client, group, projects, full ? undefined : previous).then(snapshot => {
         if (!this.stopped && this.entries.get(group) === entry) {
           entry.value = snapshot;
           entry.live = true;
-          await this.cache?.write('workspace', group, snapshot);
+          this.queueCache(group, async cache => {
+            if (!this.stopped && this.entries.get(group) === entry && entry.value === snapshot) {
+              await cache.write('workspace', group, snapshot);
+            }
+          });
         }
         return snapshot;
       }).catch(error => {
@@ -73,7 +79,8 @@ export class DirectWorkspace {
     const current = this.entries.get(group);
     if (current) return current;
     const entry: Entry = { loaded: Promise.resolve(), live: false, dirty: true };
-    if (this.cache) entry.loaded = this.cache.read<StoredSnapshot>('workspace', group).then(value => { entry.value = value; });
+    if (this.cache) entry.loaded = Promise.resolve(this.cacheWork.get(group))
+      .then(() => this.cache!.read<StoredSnapshot>('workspace', group)).then(value => { entry.value = value; });
     if (this.entries.size >= 24) {
       const idle = [...this.entries].find(([, item]) => !item.refresh);
       if (idle) this.entries.delete(idle[0]);
@@ -85,8 +92,20 @@ export class DirectWorkspace {
   private clear(group: number, entry: Entry) {
     if (this.entries.get(group) === entry) {
       this.entries.delete(group);
-      void this.cache?.remove('workspace', group);
+      this.queueCache(group, cache => cache.remove('workspace', group));
     }
+  }
+
+  private queueCache(group: number, operation: (cache: DirectCache) => Promise<void>) {
+    const cache = this.cache;
+    if (!cache) return;
+    // Let the synchronized snapshot reach the view before sending it to disk.
+    const pending = Promise.resolve(this.cacheWork.get(group))
+      .then(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
+      .then(() => operation(cache)).catch(() => undefined).finally(() => {
+        if (this.cacheWork.get(group) === pending) this.cacheWork.delete(group);
+      });
+    this.cacheWork.set(group, pending);
   }
 
   private async refresh(client: GitLabReader, group: number, projects: Project[], previous: StoredSnapshot | undefined) {

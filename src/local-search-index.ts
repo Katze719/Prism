@@ -10,30 +10,58 @@ export type SearchCandidate = { projectId: number; doc: IndexedDocument; rank: n
 export type SearchQuery = { projects: number[]; query: string; kind?: SearchKind; offset: number; pageSize: number };
 export type Candidates = { items: SearchCandidate[]; hasMore: boolean };
 export type WorkerRequest = { type: 'replace'; project: number; docs: IndexedDocument[] } |
+  { type: 'notes'; project: number; parent: SearchParent; iid: number; notes: IndexedDocument[] } |
   { type: 'find'; id: number; query: SearchQuery };
 
 class ProjectWords {
   private readonly words = new Map<string, Set<IndexedDocument>>();
-  private readonly lengths = new Map<number, string[]>();
+  private readonly lengths = new Map<number, Set<string>>();
   private readonly references = new Map<string, IndexedDocument>();
-  private readonly dictionary: string[];
+  private readonly notes = new Map<string, IndexedDocument[]>();
+  private dictionary?: string[];
 
   constructor(docs: IndexedDocument[]) {
     for (const doc of docs) {
-      if (!doc.noteId) this.references.set(`${doc.parent}:${doc.iid}`, doc);
-      for (const term of doc.terms) {
-        let postings = this.words.get(term);
-        if (!postings) {
-          postings = new Set();
-          this.words.set(term, postings);
-          const group = this.lengths.get(term.length) ?? [];
-          group.push(term);
-          this.lengths.set(term.length, group);
-        }
-        postings.add(doc);
+      const key = `${doc.parent}:${doc.iid}`;
+      if (doc.noteId === null) this.references.set(key, doc);
+      else {
+        const notes = this.notes.get(key);
+        if (notes) notes.push(doc);
+        else this.notes.set(key, [doc]);
+      }
+      this.add(doc);
+    }
+  }
+
+  replaceNotes(parent: SearchParent, iid: number, notes: IndexedDocument[]) {
+    const key = `${parent}:${iid}`;
+    for (const previous of this.notes.get(key) ?? []) for (const term of previous.terms) {
+      const postings = this.words.get(term);
+      postings?.delete(previous);
+      if (postings?.size === 0) {
+        this.words.delete(term);
+        this.lengths.get(term.length)?.delete(term);
+        this.dictionary = undefined;
       }
     }
-    this.dictionary = [...this.words.keys()].sort();
+    if (notes.length) this.notes.set(key, notes);
+    else this.notes.delete(key);
+    for (const doc of notes) this.add(doc);
+  }
+
+  private add(doc: IndexedDocument) {
+    for (const term of doc.terms) {
+      let postings = this.words.get(term);
+      if (!postings) {
+        postings = new Set();
+        this.words.set(term, postings);
+        const group = this.lengths.get(term.length) ?? new Set<string>();
+        group.add(term);
+        this.lengths.set(term.length, group);
+        this.dictionary = undefined;
+      }
+      postings.add(doc);
+    }
   }
 
   reference(parent: SearchParent, iid: number) { return this.references.get(`${parent}:${iid}`); }
@@ -44,18 +72,19 @@ class ProjectWords {
   }
 
   private term(term: string) {
+    const dictionary = this.dictionary ??= [...this.words.keys()].sort();
     const docs = new Set<IndexedDocument>();
     const add = (word: string) => {
       for (const doc of this.words.get(word) ?? []) docs.add(doc);
     };
     let first = 0;
-    let last = this.dictionary.length;
+    let last = dictionary.length;
     while (first < last) {
       const middle = Math.floor((first + last) / 2);
-      if (this.dictionary[middle] < term) first = middle + 1;
+      if (dictionary[middle] < term) first = middle + 1;
       else last = middle;
     }
-    for (let index = first; this.dictionary[index]?.startsWith(term); index++) add(this.dictionary[index]);
+    for (let index = first; dictionary[index]?.startsWith(term); index++) add(dictionary[index]);
     if (term.length >= 3) {
       for (let length = term.length - 1; length <= term.length + 1; length++) {
         for (const word of this.lengths.get(length) ?? []) {
@@ -73,6 +102,10 @@ export class SearchCatalog {
   replace(project: number, docs: IndexedDocument[]) {
     if (docs.length) this.projects.set(project, new ProjectWords(docs));
     else this.projects.delete(project);
+  }
+
+  replaceNotes(project: number, parent: SearchParent, iid: number, notes: IndexedDocument[]) {
+    this.projects.get(project)?.replaceNotes(parent, iid, notes);
   }
 
   find({ projects, query, kind, offset, pageSize }: SearchQuery): Candidates {

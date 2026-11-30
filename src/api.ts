@@ -134,7 +134,7 @@ export const api = {
   refreshPersonal: () => directRead(async client => { client.refreshPersonal(); }),
   todos: async (view: 'mentions' | 'inbox', state: 'pending' | 'done', page: number, q = '') => {
     if (direct()) return directRead(async client => view === 'mentions' ? todoPage(await client.myMentions(state), page, false, q) :
-      q ? todoPage(await client.myTodos(state), page, false, q) : client.inbox(state, page));
+      client.activityInbox(state, page, q));
     return isDemo ? (await sample()).mentions(view, state, page, q) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page, q }));
   },
   merges: async (page: number, role?: MergeRole, q = '') => {

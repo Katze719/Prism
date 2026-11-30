@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, desktop, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
+import { ActivityInbox } from './activity-inbox.tsx';
 import { DependencyPanel, ItemDialog, SettingsDialog } from './dialogs.tsx';
 import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, TimelineKind, Todo, Viewer } from './model.ts';
 import { isOverdue, issueKey, matchesTabQuery, mergeRoles, timelinePage } from './model.ts';
@@ -16,7 +17,7 @@ import { SignInHelpLauncher } from './sign-in-help.tsx';
 import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TabSearch, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 import { NotificationProvider } from './notification-state.tsx';
-import { DesktopNotificationProvider, DesktopNotificationSettings } from './desktop-notifications.tsx';
+import { DesktopNotificationProvider, DesktopNotificationSettings, useInboxActivity } from './desktop-notifications.tsx';
 import { MentionProvider } from './mentions.tsx';
 import { defaultShortcuts, preferenceKey, shortcutChord, tableScale } from './workspace-shortcuts.ts';
 
@@ -189,12 +190,16 @@ function Sidebar({ current, user, go, settings, mobile, close, connected }: {
 function Header({ current, user, go, search, settings, menu }: {
   current: Location; user: Person; go: (view: View, space?: Space) => void; search: () => void; settings: () => void; menu: () => void;
 }) {
+  const { unread, readInbox } = useInboxActivity();
   return <header className="topbar">
     <button className="icon-button mobile-menu" type="button" aria-label="Open navigation" onClick={menu}><Menu size={20} /></button>
     <div className="breadcrumbs"><button type="button" onClick={() => go('overview')}>{spaceTitle(current.space)}</button><ChevronRight size={13} /><span>{navigation(current.space).find(item => item.id === current.view)?.title}</span></div>
     <div className="header-actions">
       <button className="search-trigger" type="button" onClick={search} aria-label="Search GitLab"><Search size={16} /><span>Search GitLab...</span><kbd>{navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'} K</kbd></button>
-      <button className="icon-button notification" type="button" onClick={() => go('inbox', 'personal')} aria-label="Activity inbox"><Bell size={18} /></button>
+      <button className="icon-button notification" type="button" onClick={() => { readInbox(); go('inbox', 'personal'); }}
+        aria-label={unread ? 'Activity inbox, new activity' : 'Activity inbox'}><Bell size={18} />
+        {unread && <span className="notification-dot" aria-hidden="true" />}
+      </button>
       <span className="header-divider" />
       <button className="account" type="button" onClick={settings} aria-label={user.name + ' settings'}><Avatar user={user} small /><span>{user.name}</span><ChevronDown size={14} /></button>
     </div>
@@ -209,6 +214,8 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
   view: View; user: Person; go: (view: View) => void; onIssue: ShowIssue; onItem: ShowItem; onRecord: ShowRecord; revision: number; direct: boolean;
   mergeRole?: MergeRole; onMergeRole: (role?: MergeRole) => void;
 }) {
+  const { isUnread, readTodo } = useInboxActivity();
+  const openActivity = (todo: Todo) => { readTodo(todo); onItem(todo); };
   const [paging, setPaging] = useState({ page: 1, role: mergeRole });
   const page = paging.role === mergeRole ? paging.page : 1;
   const setPage = (page: number) => setPaging({ page, role: mergeRole });
@@ -228,17 +235,17 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
   const personal = useResource(`personal:${revision}`, () => api.personal(), !direct && (overview || view === 'timeline'));
   const assigned = useResource<{ items: Issue[]; complete: boolean }>(`assigned:${revision}`, api.directAssigned, direct && overview);
   const mentions = useResource(`mentions:${revision}`, api.directMentions, direct && overview);
+  const inbox = useResource(`overview-inbox:${revision}`, () => api.todos('inbox', 'pending', 1), overview, 30_000);
   const reviews = useResource(`reviews:${revision}`, api.directReviews, direct && overview);
   const activity = useResource(`timeline:${overview}:${timelineKind}:${page}:${query}:${revision}`,
     () => api.directTimeline(overview ? 'all' : timelineKind, overview ? 1 : page, overview ? 3 : 25, query), direct && (overview || view === 'timeline'));
   const issues = useResource(`personal-issues:${page}:${query}:${revision}`, () => api.personalIssues(page, query), view === 'issues');
   const todos = useResource(`personal-${view}:${state}:${page}:${query}:${revision}`,
-    () => api.todos(view === 'mentions' ? 'mentions' : 'inbox', state, page, query), view === 'mentions' || view === 'inbox');
+    () => api.todos('mentions', state, page, query), view === 'mentions');
   const merges = useResource(`personal-merges:${mergeRole ?? ''}:${page}:${query}:${revision}`, () => api.merges(page, mergeRole, query), view === 'merges');
   const data = personal.data;
   const overviewIssues = direct ? assigned.data?.items : data?.issues;
   const completeIssues = assigned.data?.complete ? assigned.data.items : undefined;
-  const overviewMentions = direct ? mentions.data : data?.mentions;
   const overviewReviews = direct ? reviews.data : data?.reviews;
   const overviewTimeline = direct ? activity.data?.items : data?.timeline;
   const refresh = async () => {
@@ -246,6 +253,7 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
     try {
       if (direct) { await api.refreshPersonal(); assigned.reload(); mentions.reload(); reviews.reload(); activity.reload(); }
       else { await api.personal(true); personal.reload(); }
+      if (overview) inbox.reload();
       issues.reload(); todos.reload(); merges.reload();
     }
     catch (error) { setRefreshError(errorMessage(error)); }
@@ -266,25 +274,27 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
         <Stat icon={GitPullRequest} tone="green" label="Review requests" value={direct ? reviews.data?.length : data?.counts.reviews} detail="Open merge requests" onClick={() => onMergeRole('Review requested')} />
         <Stat icon={TriangleAlert} tone="orange" label="Overdue" value={direct ? completeIssues?.filter(issue => isOverdue(issue)).length : data?.counts.overdue} detail="Issues past their due date" onClick={() => go('timeline')} />
       </div>
-      <div className="dashboard-grid">
-        <Card title="My Issues" icon={CircleDot} action={<TextLink onClick={() => go('issues')}>View all issues</TextLink>}>
-          <ErrorNotice error={assigned.error} retry={assigned.reload} />
-          {overviewIssues ? <IssueTable issues={overviewIssues.slice(0, 5)} onIssue={onIssue} compact /> : !assigned.error && <Pending />}
-        </Card>
-        <Card title="Recent Mentions" icon={AtSign} action={<TextLink onClick={() => go('mentions')}>View all</TextLink>}>
-          <ErrorNotice error={mentions.error} retry={mentions.reload} />
-          {overviewMentions ? <TodoList items={overviewMentions.slice(0, 3)} onTodo={onItem} compact /> : !mentions.error && <Pending />}
-        </Card>
-      </div>
-      <div className="dashboard-grid bottom-grid">
-        <Card title="My Timeline" icon={CalendarDays} action={<TextLink onClick={() => go('timeline')}>Full timeline</TextLink>}>
-          <ErrorNotice error={activity.error} retry={activity.reload} />
-          {overviewTimeline ? <Timeline items={overviewTimeline.slice(0, 3)} onNavigate={onRecord} /> : !activity.error && <Pending />}
-        </Card>
-        <Card title="Review Queue" icon={GitPullRequest} action={<TextLink onClick={() => onMergeRole('Review requested')}>View all review requests</TextLink>}>
-          <ErrorNotice error={reviews.error} retry={reviews.reload} />
-          {overviewReviews ? <MRList items={overviewReviews.slice(0, 2)} onMerge={onItem} /> : !reviews.error && <Pending />}
-        </Card>
+      <div className="dashboard-grid personal-overview-grid">
+        <div className="overview-column">
+          <Card title="My Issues" icon={CircleDot} action={<TextLink onClick={() => go('issues')}>View all issues</TextLink>}>
+            <ErrorNotice error={assigned.error} retry={assigned.reload} />
+            {overviewIssues ? <IssueTable issues={overviewIssues.slice(0, 5)} onIssue={onIssue} compact /> : !assigned.error && <Pending />}
+          </Card>
+          <Card title="My Timeline" icon={CalendarDays} action={<TextLink onClick={() => go('timeline')}>Full timeline</TextLink>}>
+            <ErrorNotice error={activity.error} retry={activity.reload} />
+            {overviewTimeline ? <Timeline items={overviewTimeline.slice(0, 3)} onNavigate={onRecord} /> : !activity.error && <Pending />}
+          </Card>
+        </div>
+        <div className="overview-column">
+          <Card title="Activity Inbox" icon={Inbox} action={<TextLink onClick={() => go('inbox')}>Open inbox</TextLink>}>
+            <ErrorNotice error={inbox.error} retry={inbox.reload} />
+            {inbox.data ? <TodoList items={inbox.data.items.slice(0, 3)} onTodo={openActivity} isUnread={isUnread} compact /> : !inbox.error && <Pending />}
+          </Card>
+          <Card title="Review Queue" icon={GitPullRequest} action={<TextLink onClick={() => onMergeRole('Review requested')}>View all review requests</TextLink>}>
+            <ErrorNotice error={reviews.error} retry={reviews.reload} />
+            {overviewReviews ? <MRList items={overviewReviews.slice(0, 2)} onMerge={onItem} /> : !reviews.error && <Pending />}
+          </Card>
+        </div>
       </div>
     </>}
   </>;
@@ -295,17 +305,16 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
       {issues.data ? <><IssueTable issues={issues.data.items} onIssue={onIssue} /><Pager page={page} data={issues.data} onPage={setPage} /></> : !issues.error && <Pending />}
     </Card></>;
 
-  if (view === 'mentions' || view === 'inbox') {
-    const mentions = view === 'mentions';
-    return <><Title title={mentions ? 'My Mentions' : 'Activity Inbox'} detail={mentions ? 'Mentions available in your GitLab To-do history.' : 'GitLab To-dos that need your attention.'} />
+  if (view === 'mentions') {
+    return <><Title title="My Mentions" detail="Mentions available in your GitLab To-do history." />
       <ErrorNotice error={todos.error} retry={todos.reload} />
-      <Card title={mentions ? 'Mentions' : 'To-dos'} icon={mentions ? AtSign : Inbox} action={<div className="table-actions">
-        <TabSearch label={mentions ? 'Search mentions' : 'Search to-dos'} value={draft} onChange={setDraft} />
+      <Card title="Mentions" icon={AtSign} action={<div className="table-actions">
+        <TabSearch label="Search mentions" value={draft} onChange={setDraft} />
         <div className="segments" role="group" aria-label="To-do status">
           {(['pending', 'done'] as const).map(status => <button key={status} type="button" aria-pressed={state === status} onClick={() => { setState(status); setPage(1); }}>{status === 'pending' ? 'Pending' : 'Done'}</button>)}
         </div>
       </div>}>
-        {todos.data ? <><TodoList items={todos.data.items} onTodo={onItem} emptyTitle={query ? (mentions ? 'No matching mentions' : 'No matching to-dos') : undefined} />
+        {todos.data ? <><TodoList items={todos.data.items} onTodo={openActivity} emptyTitle={query ? 'No matching mentions' : undefined} />
           <Pager page={page} data={todos.data} onPage={setPage} /></> : !todos.error && <Pending />}
       </Card></>;
   }
@@ -659,6 +668,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const personalPreference = preferenceKey(viewer, 'personal');
 
   return <NotificationProvider key={personalPreference}><DesktopNotificationProvider account={personalPreference} viewerId={viewer.user.id}
+    inboxOpen={current.space === 'personal' && current.view === 'inbox'}
     onOpen={({ ref, noteId }) => {
       go('inbox', 'personal');
       if (ref) openRecord(ref, noteId);
@@ -673,6 +683,9 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
         {current.space === 'personal' ? current.view === 'board' ? <>
           <Title title="Work Item Board" detail="Browse and filter GitLab issues by status." />
           <PersonalBoard key={personalPreference} groups={groups} preference={personalPreference + ':board'} revision={revision} open={showIssue} />
+        </> : current.view === 'inbox' ? <>
+          <Title title="Activity Inbox" detail="GitLab To-dos that need your attention." />
+          <ActivityInbox preference={personalPreference} revision={revision} direct={direct} onTodo={showItem} />
         </> : current.view === 'notifications' ? <>
           <Title title="GitLab Notifications" detail={desktop ? 'Manage desktop alerts and GitLab project email settings.' : 'Manage GitLab project email settings.'} />
           <DesktopNotificationSettings account={personalPreference} />

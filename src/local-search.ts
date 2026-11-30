@@ -2,7 +2,7 @@ import { mapLimit } from './concurrency.ts';
 import type { DirectCache } from './direct-cache.ts';
 import { epicMetadata } from './epics.ts';
 import { GitLabError, type GitLabReader, type SearchItem } from './gitlab.ts';
-import { SearchCatalog, type Candidates, type IndexedDocument, type SearchQuery } from './local-search-index.ts';
+import { SearchCatalog, type Candidates, type IndexedDocument, type SearchQuery, type WorkerRequest } from './local-search-index.ts';
 import type { Discussion, Project, SearchHit, SearchKind, SearchPage, SearchParent, WorkRef } from './model.ts';
 import { Recent } from './recent.ts';
 import { normalizeSearchText, searchReference, searchSnippet, searchTerms } from './search.ts';
@@ -10,6 +10,7 @@ import { normalizeSearchText, searchReference, searchSnippet, searchTerms } from
 const minute = 60_000;
 const refreshAfter = 2 * minute;
 const reconcileAfter = 24 * 60 * minute;
+const checkpointInterval = 30_000;
 const pageSize = 20;
 const parents = ['issue', 'merge_request'] as const;
 const denied = (error: unknown) => error instanceof GitLabError && [403, 404].includes(error.status);
@@ -221,9 +222,13 @@ export class LocalSearch {
     const index = this.indexes.get(ref.projectId);
     const item = index?.items.get(itemKey(ref));
     if (!index || !item || !this.active) return;
-    if (note === undefined) index.items.delete(itemKey(ref));
-    else item.notes = item.notes.filter(doc => doc.noteId !== note);
-    this.updateCatalog(ref.projectId, index);
+    if (note === undefined) {
+      index.items.delete(itemKey(ref));
+      this.updateCatalog(ref.projectId, index);
+    } else {
+      item.notes = item.notes.filter(doc => doc.noteId !== note);
+      this.updateNotes(ref, item.notes);
+    }
   }
 
   private closeWorker() {
@@ -254,8 +259,13 @@ export class LocalSearch {
   private updateCatalog(project: number, index?: ProjectIndex) {
     if (!this.worker && !this.inline) return;
     const docs = index ? [...index.items.values()].flatMap(item => [item.doc, ...item.notes]) : [];
-    this.worker?.postMessage({ type: 'replace', project, docs });
+    this.worker?.postMessage({ type: 'replace', project, docs } satisfies WorkerRequest);
     this.inline?.replace(project, docs);
+  }
+
+  private updateNotes(ref: WorkRef, notes: IndexedDocument[]) {
+    this.worker?.postMessage({ type: 'notes', project: ref.projectId, parent: ref.kind, iid: ref.iid, notes } satisfies WorkerRequest);
+    this.inline?.replaceNotes(ref.projectId, ref.kind, ref.iid, notes);
   }
 
   private schedule(scope: SearchProjects, force = false, queue = force) {
@@ -325,7 +335,8 @@ export class LocalSearch {
     await mapLimit(projects, 2, async project => {
       const index = this.indexes.get(project.id);
       if (!index || !this.active) return;
-      let pending = 0;
+      let dirty = false;
+      let checkpoint = performance.now() + checkpointInterval;
       try {
         const pendingNotes = [...index.items].filter(([, item]) => item.pending)
           .sort((a, b) => b[1].doc.updated.localeCompare(a[1].doc.updated));
@@ -336,12 +347,16 @@ export class LocalSearch {
           if (!this.active || index.items.get(key) !== item) continue;
           item.notes = docs;
           item.pending = false;
-          pending++;
-          if (pending === 1) this.updateCatalog(project.id, index);
-          if (pending % 16 === 0) await this.save(project.id, index);
+          this.updateNotes(ref, docs);
+          dirty = true;
+          if (performance.now() >= checkpoint) {
+            await this.save(project.id, index);
+            checkpoint = performance.now() + checkpointInterval;
+            dirty = false;
+          }
         }
       } finally {
-        if (pending % 16) await this.save(project.id, index);
+        if (dirty) await this.save(project.id, index);
       }
     });
   }
@@ -378,6 +393,7 @@ export class LocalSearch {
     if (this.changes.get(project.id) === changed) this.changes.delete(project.id);
     const index = { updated: now, reconciled: full ? now : previous.reconciled, items };
     this.indexes.set(project.id, index);
+    this.updateCatalog(project.id, index);
     await this.save(project.id, index);
   }
 
@@ -410,8 +426,7 @@ export class LocalSearch {
   }
 
   private async save(project: number, index: ProjectIndex) {
-    if (!this.active) return;
-    this.updateCatalog(project, index);
-    await this.cache?.write('search', project, { ...index, items: [...index.items] } satisfies StoredProject);
+    if (!this.active || !this.cache) return;
+    await this.cache.write('search', project, { ...index, items: [...index.items] } satisfies StoredProject);
   }
 }

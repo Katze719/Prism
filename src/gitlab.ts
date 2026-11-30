@@ -24,18 +24,19 @@ export type RawIssue = {
   state: 'opened' | 'closed'; labels: string[]; assignees?: RawPerson[]; assignee?: RawPerson | null;
   milestone: RawMilestone | null; due_date: string | null; created_at: string; updated_at: string; closed_at: string | null;
   confidential: boolean; moved_to_id?: number | null; references?: { full: string }; description?: string | null; author?: RawPerson;
-  subscribed?: boolean;
+  subscribed?: boolean; user_notes_count?: number;
   time_stats?: { time_estimate: number; total_time_spent: number };
 };
 export type RawMerge = {
   id: number; iid: number; title: string; web_url: string; draft?: boolean; work_in_progress?: boolean;
   updated_at: string; references?: { full: string }; author?: RawPerson; assignees?: RawPerson[]; reviewers?: RawPerson[];
   project_id?: number; target_project_id?: number; created_at?: string; state?: WorkState; description?: string | null;
-  source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[];
+  source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[]; user_notes_count?: number;
 };
 type RawTodo = {
   id: number; target: { title?: string; name?: string; iid?: number } | null; target_url: string; author?: RawPerson | null;
   project: { id?: number; name: string } | null; group?: { name: string }; action_name: string; state: 'pending' | 'done'; created_at: string;
+  note?: { id?: number } | null;
 };
 type RawDiscussionNote = { id: number; body: string; author?: RawPerson; created_at: string; updated_at: string; system?: boolean;
   internal?: boolean; confidential?: boolean; resolved?: boolean; resolvable?: boolean;
@@ -50,6 +51,7 @@ export type SearchItem = {
   user_notes_count: number; moved_to_id?: number | null;
 };
 export type SearchNote = { id: number; body: string; system: boolean; updated_at: string };
+export type CommentTarget = { ref: WorkRef; url: string; title: string; project: string; updatedAt: string; participant: boolean };
 const asProject = ({ id, name, path_with_namespace }: RawProject): Project => ({ id, name, path: path_with_namespace });
 const itemPath = (project: number, parent: SearchParent) =>
   `projects/${project}/${parent === 'issue' ? 'issues' : 'merge_requests'}`;
@@ -329,6 +331,33 @@ export abstract class GitLabReader {
     return this.normalizeDiscussion(await this.rest<RawDiscussion>(workPath(ref) + '/discussions/' + encodeURIComponent(thread)));
   }
 
+  async *commentTargets(kind: WorkRef['kind'], viewer: number, after: string, before: string) {
+    const route = kind === 'issue' ? 'issues' : 'merge_requests';
+    for await (const batch of this.batches<RawIssue | RawMerge>(route, {
+      scope: 'all', state: 'all', non_archived: true, order_by: 'updated_at', sort: 'desc', updated_after: after, updated_before: before,
+    })) {
+      yield batch.flatMap(raw => {
+        const mr = raw as RawMerge;
+        const issue = raw as RawIssue;
+        const projectId = kind === 'merge_request' ? mr.target_project_id ?? mr.project_id : issue.project_id;
+        const url = this.link(raw.web_url);
+        const project = this.workProjectPath(url, kind).split('/').at(-1);
+        if (!projectId || !project || !raw.iid || raw.user_notes_count === 0 || issue.moved_to_id) return [];
+        return [{ ref: { kind, projectId, iid: raw.iid }, url, project, title: raw.title, updatedAt: raw.updated_at,
+          participant: raw.author?.id === viewer || issue.assignee?.id === viewer ||
+            Boolean(raw.assignees?.some(person => person.id === viewer) || mr.reviewers?.some(person => person.id === viewer)),
+        } satisfies CommentTarget];
+      });
+    }
+  }
+
+  async hasParticipant(ref: WorkRef, viewer: number) {
+    for await (const batch of this.batches<RawPerson>(workPath(ref) + '/participants')) {
+      if (batch.some(person => person.id === viewer)) return true;
+    }
+    return false;
+  }
+
   normalizeMilestoneDetail(ref: MilestoneRef, raw: RawMilestone): MilestoneDetail {
     return { milestone: { ...this.normalizeMilestone(raw), scope: { namespace: ref.namespace, ownerId: ref.ownerId } },
       description: raw.description ?? '', updatedAt: raw.updated_at ?? '', editable: false };
@@ -376,10 +405,10 @@ export abstract class GitLabReader {
     return { ...result, items, total: items.length === result.items.length ? result.total : null };
   }
 
-  async desktopTodos(since: number) {
+  async desktopTodos(since: number, states: Todo['state'][] = ['pending', 'done']) {
     const items = new Map<number, Todo>();
     // Read completed items second so that a To-do completed during the poll is still picked up.
-    for (const state of ['pending', 'done']) {
+    for (const state of states) {
       for await (const batch of this.batches<RawTodo>('todos', { state }, false, 25)) {
         const recent = batch.filter(item => Date.parse(item.created_at) >= since);
         for (const item of this.normalizeTodos(recent, true)) items.set(item.id, item);
@@ -395,13 +424,14 @@ export abstract class GitLabReader {
       const title = raw.target?.title ?? raw.target?.name ?? '';
       const url = this.link(raw.target_url);
       const kind = url.includes('/-/merge_requests/') ? 'merge_request' : url.includes('/-/issues/') || url.includes('/-/work_items/') ? 'issue' : undefined;
-      const noteId = url.match(/#note_(\d+)$/)?.[1];
+      const anchor = url.match(/#note_(\d+)$/)?.[1];
+      const noteId = anchor ? Number(anchor) : raw.note?.id;
       return includeUntitled || title && url ? [{
         id: raw.id, title, url, project: raw.project?.name ?? raw.group?.name ?? 'GitLab',
         author: raw.author ? this.person(raw.author) : { id: 0, name: 'GitLab', username: '' },
         action: raw.action_name, state: raw.state, createdAt: raw.created_at,
         ref: kind && raw.project?.id && raw.target?.iid ? { kind, projectId: raw.project.id, iid: raw.target.iid } : undefined,
-        noteId: noteId ? Number(noteId) : undefined,
+        noteId,
       } satisfies Todo] : [];
     });
   }

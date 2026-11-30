@@ -78,6 +78,8 @@ code, kbd { font-family: ui-monospace, "SF Mono", monospace; }
 .search-trigger span { text-align: left; flex: 1; }
 kbd { padding: 1px 5px; white-space: nowrap; color: var(--muted); border: 1px solid var(--border-control); border-radius: 4px; background: var(--button); font-size: 10px; }
 .icon-button { display: inline-grid; place-items: center; padding: 0; width: 34px; height: 34px; color: var(--muted); border-radius: 7px; border: 1px solid transparent; flex-shrink: 0; }
+.notification { position: relative; }
+.notification-dot { position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; background: var(--red); border-radius: 50%; box-shadow: 0 0 0 2px var(--panel); }
 .icon-button.border { background: var(--control); border-color: var(--border); width: 36px; height: 36px; }
 .icon-button.border:hover { background: var(--button); }
 .header-divider { height: 24px; width: 1px; background: var(--border); }
@@ -108,6 +110,7 @@ button.stat:hover { border-color: var(--accent-border); background: linear-gradi
 
 .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 .dashboard-grid > .card { align-self: stretch; }
+.overview-column { display: grid; gap: 16px; min-width: 0; }
 .card { min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
 .card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 55px; padding: 11px 15px; border-bottom: 1px solid var(--border); }
 .card-head h2 { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 670; letter-spacing: -.12px; min-width: 0; }
@@ -148,6 +151,14 @@ button.stat:hover { border-color: var(--accent-border); background: linear-gradi
 .feed li + li, .epics li + li, .workload li + li { border-top: 1px solid var(--border); }
 .feed-row { display: flex; align-items: center; gap: 10px; text-align: left; min-height: 61px; padding: 11px 15px; width: 100%; }
 button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--panel-hover); }
+.feed-row-with-actions { display: flex; }
+.feed-row-with-actions > .feed-row { width: auto; min-width: 0; flex: 1; }
+.activity-inbox-actions { display: flex; align-items: center; gap: 3px; padding-right: 10px; }
+.activity-inbox-actions .inbox-saved[aria-pressed=true] { color: var(--accent-hover); background: var(--accent-bg); }
+.activity-inbox-actions .inbox-flagged[aria-pressed=true] { color: var(--orange); background: var(--orange-bg); }
+.activity-inbox-actions button[aria-pressed=true] svg { fill: currentColor; }
+.activity-inbox-filters { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 15px; border-bottom: 1px solid var(--border); }
+.activity-inbox-filters .segments { flex-wrap: wrap; }
 .feed-text { display: grid; flex: 1; min-width: 0; gap: 2px; }
 .feed-text strong, .feed-text small, .feed-by { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .feed-text strong { font-size: 13px; font-weight: 620; }
@@ -157,8 +168,9 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .feed-time { align-self: start; white-space: nowrap; display: flex; align-items: center; gap: 6px; padding-top: 2px; }
 .compact-feed .feed-row { min-height: 78px; align-items: flex-start; padding-top: 13px; }
 .unread { width: 6px; height: 6px; border-radius: 100%; background: var(--accent); }
+.activity-unread { width: 7px; height: 7px; border-radius: 50%; background: var(--red); flex: none; }
 .timeline .feed-time, .merge-list .feed-time { align-self: center; }
-.bottom-grid .merge-list .tags { display: none; }
+.personal-overview-grid .merge-list .tags { display: none; }
 
 .empty { min-height: 160px; display: grid; align-content: center; justify-items: center; text-align: center; padding: 17px; color: var(--muted); }
 .empty > span { background: var(--button); width: 39px; height: 39px; color: var(--accent); border-radius: 11px; display: grid; place-items: center; margin-bottom: 8px; }

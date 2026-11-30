@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { Issue, MergeRequest, Person, Todo, Viewer } from '../src/model.ts';
 import { canEditMetadata, issueKey, mergePage, mergeRoles, pageOf, personalOverview, todoPage } from '../src/model.ts';
 import { avatarOrigins } from '../src/gitlab.ts';
+import { CommentInbox } from '../src/comment-inbox.ts';
 import { configuration, HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import { GitLab, GitLabError, limitedBody } from './gitlab.ts';
@@ -104,8 +105,24 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
   const search = new Search(store, app.log);
   const assigned = new Recent<Issue[]>(25_000);
   const todoLists = new Recent<Todo[]>(25_000);
+  const commentInboxes = new Map<number, CommentInbox>();
   const mergeLists = new Recent<MergeRequest[]>(25_000);
   const desktopAttempts = new Map<string, { count: number; until: number }>();
+
+  function clearCommentInbox(viewer: number) {
+    commentInboxes.get(viewer)?.stop();
+    commentInboxes.delete(viewer);
+  }
+
+  function commentInbox(viewer: number) {
+    const state = commentInboxes.get(viewer);
+    if (state) return state;
+    const oldest = commentInboxes.keys().next().value;
+    if (commentInboxes.size >= 256 && oldest !== undefined) clearCommentInbox(oldest);
+    const created = new CommentInbox();
+    commentInboxes.set(viewer, created);
+    return created;
+  }
 
   app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_request, body, done) =>
     done(null, Object.fromEntries(new URLSearchParams(String(body)))));
@@ -180,6 +197,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
       return { user: profile, groups, personalToken: tokens.has(user.id), gitlabUrl: cfg.gitlabUrl, workspaceAI: Boolean(cfg.workspaceAI) };
     } catch (error) {
       if (error instanceof HttpError && error.status === 401) {
+        clearCommentInbox(user.id);
         const token = sessionToken(request);
         if (token) await store.logout(token);
         forget(reply);
@@ -214,6 +232,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
       const gitlab = new GitLab(cfg, { kind: 'oauth', token: grant.access });
       const user = await gitlab.user();
       await store.saveGrant(user, grant);
+      clearCommentInbox(user.id);
       management.invalidateViewer(user.id);
       const old = sessionToken(request);
       if (old) await store.logout(old);
@@ -234,6 +253,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
       const user = await store.session(token);
       await store.logout(token);
       if (user) {
+        clearCommentInbox(user.id);
         management.invalidateViewer(user.id);
         assigned.clear(`${user.id}:`); todoLists.clear(`${user.id}:`); mergeLists.clear(`${user.id}:`);
       }
@@ -332,6 +352,11 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     app.get('/api/personal/' + view, async request => {
       const { user, gitlab } = await authed(request);
       const { page, state, q } = z.object({ page: pagination, state: z.enum(['pending', 'done']).default('pending'), q: filters.shape.q }).parse(request.query);
+      if (view === 'inbox' && state === 'pending') {
+        const inbox = commentInbox(user.id);
+        void inbox.refresh(gitlab, user.id);
+        if (inbox.hasComments) return inbox.page(gitlab, await myTodos(user, gitlab, state), page, q ?? '');
+      }
       return todoPage(await myTodos(user, gitlab, state), page, view === 'mentions', q ?? '');
     });
   }
@@ -690,7 +715,12 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     } catch { throw new HttpError(503, 'Build the Prism frontend or start the Vite development server.'); }
   });
 
-  app.addHook('onClose', async () => { await Promise.all([management.stop(), search.stop()]); await store.pool.end(); });
+  app.addHook('onClose', async () => {
+    for (const inbox of commentInboxes.values()) inbox.stop();
+    commentInboxes.clear();
+    await Promise.all([management.stop(), search.stop()]);
+    await store.pool.end();
+  });
   return { app, store, management };
 }
 
