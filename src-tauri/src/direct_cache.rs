@@ -34,6 +34,7 @@ fn directory(app: &AppHandle) -> Option<PathBuf> {
 
 /// Best-effort removal of the direct cache after its credential has been replaced or removed.
 pub(super) fn purge(app: &AppHandle) {
+    super::index::purge(app);
     if let Some(path) = directory(app) {
         let _ = fs::remove_dir_all(path);
     }

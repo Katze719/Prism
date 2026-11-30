@@ -82,7 +82,7 @@ export type Viewer = {
   workspaceAI?: boolean;
   direct?: { persisted: boolean; writable: boolean; oauth?: boolean };
 };
-export type Page<T> = { items: T[]; total: number | null; hasMore: boolean };
+export type Page<T> = { items: T[]; total: number | null; hasMore: boolean; partial?: boolean };
 export type PersonalOverview = {
   issues: Issue[];
   mentions: Todo[];
@@ -110,6 +110,7 @@ export type ManagementOverview = {
   medianDays: number | null;
   counts: { open: number; overdue: number; unassigned: number; closed: number };
   milestones: Milestone[];
+  labels?: string[];
   sync: { updatedAt: string | null; state: 'ready' | 'loading' | 'stale'; indexed: boolean };
 };
 export type Dependency = {
@@ -153,7 +154,9 @@ export type MilestoneEdit = { title: string; description: string; startDate: str
   state: 'active' | 'closed'; expectedUpdatedAt: string };
 export type SearchKind = SearchParent | 'comment' | 'epic';
 export type SearchHit = IssueRef & { kind: SearchKind; parent: SearchParent; noteId: number | null; title: string; project: string; url: string; snippet: string };
-export type SearchPage = Page<SearchHit> & { indexedProjects: number; totalProjects: number; state: 'ready' | 'indexing' | 'partial' };
+export type SearchPage = Page<SearchHit> & {
+  indexedProjects: number; totalProjects: number; state: 'ready' | 'indexing' | 'partial'; indexStage?: 'metadata' | 'comments';
+};
 
 export const issueKey = ({ projectId, iid }: IssueRef) => `${projectId}:${iid}`;
 export const milestoneRef = (milestone: Milestone | null | undefined): MilestoneRef | undefined =>

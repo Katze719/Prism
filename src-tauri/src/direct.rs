@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use futures_util::future::AbortHandle;
 use reqwest::{Client, Method, Response, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,6 +7,7 @@ use std::sync::{
     Mutex, MutexGuard,
     atomic::{AtomicU64, Ordering},
 };
+use std::{collections::HashMap, io::Read as _};
 use tauri::{AppHandle, State};
 use url::Url;
 
@@ -13,11 +15,14 @@ use crate::Desktop;
 
 #[path = "direct_cache.rs"]
 pub mod cache;
+#[path = "direct_index.rs"]
+pub mod index;
 #[path = "direct_oauth.rs"]
 pub mod oauth;
 
 const SERVICE: &str = "org.prismworkspace.desktop.gitlab";
 const GANTT_LIMIT: usize = 12_000_000;
+const JSON_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 /// Owns the active GitLab connection and serializes credential changes.
@@ -26,6 +31,10 @@ pub struct Direct {
     generation: AtomicU64,
     oauth_attempt: Mutex<Option<oauth::Cancellation>>,
     oauth_refresh: tauri::async_runtime::Mutex<()>,
+    requests: Mutex<HashMap<(u64, u64), AbortHandle>>,
+    index: Mutex<Option<index::Index>>,
+    index_queries: Mutex<Option<index::Index>>,
+    index_overviews: Mutex<Option<index::Index>>,
 }
 
 #[derive(Default)]
@@ -69,6 +78,7 @@ pub struct DirectInfo {
     writable: bool,
     generation: u64,
     oauth: bool,
+    workspace_ai: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +87,7 @@ pub struct DirectResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Value,
+    bytes: usize,
 }
 
 #[derive(Deserialize)]
@@ -104,7 +115,7 @@ impl Direct {
     fn load(&self) -> Option<Connection> {
         let stored = Self::entry().ok()?.get_password().ok()?;
         let stored: StoredConnection = serde_json::from_str(&stored).ok()?;
-        Some(Connection {
+        let mut connection = Connection {
             base: instance(&stored.url).ok()?,
             token: stored.token,
             persisted: true,
@@ -113,7 +124,14 @@ impl Direct {
             oauth: stored.oauth,
             cache_key: stored.cache_key,
             verified_user: None,
-        })
+        };
+        if connection.cache_key.is_none() {
+            connection.cache_key = cache::new_key();
+            if !Self::persist(&connection) {
+                connection.cache_key = None;
+            }
+        }
+        Some(connection)
     }
 
     fn current(&self) -> Result<MutexGuard<'_, ConnectionState>, String> {
@@ -160,6 +178,7 @@ impl Direct {
                 writable: connection.writable,
                 generation: connection.generation,
                 oauth: connection.oauth.is_some(),
+                workspace_ai: ai_target().map(|_| true),
             },
             None => DirectInfo {
                 gitlab_url: None,
@@ -167,6 +186,7 @@ impl Direct {
                 writable: false,
                 generation: 0,
                 oauth: false,
+                workspace_ai: None,
             },
         })
     }
@@ -209,6 +229,7 @@ impl Direct {
             writable,
             generation,
             oauth: has_oauth,
+            workspace_ai: ai_target().map(|_| true),
         })
     }
 
@@ -388,6 +409,7 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
                     | "search"
                     | "iids[]"
                     | "action"
+                    | "assignee_id"
                     | "archived"
                     | "membership"
                     | "min_access_level"
@@ -398,6 +420,8 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
                     | "id_before"
                     | "updated_after"
                     | "updated_before"
+                    | "created_after"
+                    | "created_before"
                     | "milestone"
                     | "issue_type"
                     | "include_subgroups"
@@ -484,6 +508,42 @@ fn permission_query(body: Option<&Value>) -> bool {
     ].contains(&query.as_str())
 }
 
+fn desktop_query(body: Option<&Value>) -> Option<Value> {
+    let body = body.filter(|value| only_fields(Some(value), &["operation", "variables"]))?;
+    let operation = body.get("operation")?.as_str()?;
+    let variables = body.get("variables")?;
+    let query = match operation {
+        "review_roles" if variables.as_object().is_some_and(serde_json::Map::is_empty) => {
+            "query PrismReviewRoles {
+                currentUser {
+                    authoredMergeRequests(first: 10, state: opened) { nodes { ...PrismReview } pageInfo { hasNextPage } }
+                    assignedMergeRequests(first: 10, state: opened) { nodes { ...PrismReview } pageInfo { hasNextPage } }
+                    reviewRequestedMergeRequests(first: 10, state: opened) { nodes { ...PrismReview } pageInfo { hasNextPage } }
+                }
+            }
+            fragment PrismReview on MergeRequest { id iid title draft updatedAt webUrl project { id } }"
+        }
+        "index_merges" if only_fields(Some(variables), &["path", "cursor", "after", "before"])
+            && variables.get("path").and_then(Value::as_str).is_some_and(|path| !path.is_empty() && path.len() <= 1024)
+            && variables.as_object()?.iter().all(|(name, value)| match name.as_str() {
+                "cursor" => value.is_null() || value.as_str().is_some_and(|cursor| cursor.len() <= 4096),
+                "after" | "before" => value.is_null() || value.as_str().is_some_and(|time| time.len() <= 35),
+                _ => true,
+            }) => {
+            "query PrismIndexMerges($path: ID!, $cursor: String, $after: Time, $before: Time) {
+                project(fullPath: $path) {
+                    mergeRequests(first: 50, after: $cursor, sort: CREATED_ASC, updatedAfter: $after, updatedBefore: $before) {
+                        nodes { iid title description updatedAt webUrl userNotesCount }
+                        pageInfo { hasNextPage endCursor }
+                    }
+                }
+            }"
+        }
+        _ => return None,
+    };
+    Some(serde_json::json!({ "query": query, "variables": variables }))
+}
+
 fn request_url(
     base: &Url,
     requested: &str,
@@ -500,7 +560,7 @@ fn request_url(
         return Err(invalid.into());
     }
     if method == Method::POST
-        && (path == "graphql" && permission_query(body)
+        && (path == "graphql" && (permission_query(body) || desktop_query(body).is_some())
             || path == "glql" && only_fields(body, &["glql_yaml", "after"]))
     {
         return Ok(target);
@@ -686,6 +746,7 @@ async fn authenticated_request(
     method: Method,
     body: Option<&Value>,
     oauth: bool,
+    gzip: bool,
 ) -> Result<Response, String> {
     let bearer;
     let value = if oauth {
@@ -708,6 +769,11 @@ async fn authenticated_request(
             },
             credential,
         );
+    let request = if gzip {
+        request.header("Accept-Encoding", "gzip")
+    } else {
+        request
+    };
     let request = match body {
         Some(data) => request.json(data),
         None => request,
@@ -730,6 +796,35 @@ async fn limited_body(mut response: Response, limit: usize) -> Result<Vec<u8>, S
         data.extend_from_slice(&chunk);
     }
     Ok(data)
+}
+
+async fn gitlab_json(response: Response) -> Result<(Value, usize), String> {
+    let gzip = response
+        .headers()
+        .get("content-encoding")
+        .is_some_and(|value| value == "gzip");
+    let data = limited_body(response, JSON_LIMIT).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = data.len();
+        let value = if gzip {
+            let mut decoder = flate2::read::GzDecoder::new(data.as_slice()).take(67_108_865);
+            let mut json_bytes = Vec::new();
+            decoder
+                .read_to_end(&mut json_bytes)
+                .map_err(|_| "GitLab returned an invalid response.")?;
+            if json_bytes.len() > JSON_LIMIT {
+                return Err("The GitLab response was too large.");
+            }
+            serde_json::from_slice(&json_bytes)
+        } else {
+            serde_json::from_slice(&data)
+        }
+        .map_err(|_| "GitLab returned an invalid response.")?;
+        Ok((value, bytes))
+    })
+    .await
+    .map_err(|_| "Could not read the GitLab response.")?
+    .map_err(str::to_owned)
 }
 
 fn archive_url(target: &Url, base: &Url) -> bool {
@@ -756,7 +851,8 @@ async fn verify(client: &Client, base: &Url, token: &str) -> Result<bool, String
     let token_url = base
         .join("api/v4/personal_access_tokens/self")
         .map_err(|_| "Invalid GitLab URL.")?;
-    let info = authenticated_request(client, token_url, token, Method::GET, None, false).await?;
+    let info =
+        authenticated_request(client, token_url, token, Method::GET, None, false, false).await?;
     if matches!(info.status().as_u16(), 401 | 403 | 404) {
         return Err(scope_error.into());
     }
@@ -777,7 +873,8 @@ async fn verify(client: &Client, base: &Url, token: &str) -> Result<bool, String
     let user_url = base
         .join("api/v4/user")
         .map_err(|_| "Invalid GitLab URL.")?;
-    let user = authenticated_request(client, user_url, token, Method::GET, None, false).await?;
+    let user =
+        authenticated_request(client, user_url, token, Method::GET, None, false, false).await?;
     if !user.status().is_success() {
         return Err(scope_error.into());
     }
@@ -803,20 +900,18 @@ async fn verify(client: &Client, base: &Url, token: &str) -> Result<bool, String
 pub mod commands {
     use super::{
         AppHandle, ConnectionState, Desktop, DirectInfo, DirectResponse, Method, State, Value,
-        ai_target, archive_body, archive_url, authenticated_request, cache, instance, limited_body,
-        oauth, request_url, verify,
+        ai_target, archive_body, archive_url, authenticated_request, cache, desktop_query,
+        gitlab_json, instance, limited_body, oauth, request_url, verify,
     };
+    use futures_util::future::{AbortHandle, Abortable};
+    use tauri::Manager as _;
 
     /// Reads the saved connection status. Fails if the active connection cannot be locked.
     #[tauri::command]
-    pub async fn prism_direct_info(state: State<'_, Desktop>) -> Result<DirectInfo, String> {
-        state.direct.info()
-    }
-
-    /// Reports whether the desktop runtime is configured with an optional workspace AI service.
-    #[tauri::command]
-    pub fn prism_workspace_ai_enabled() -> bool {
-        ai_target().is_some()
+    pub async fn prism_direct_info(app: AppHandle) -> Result<DirectInfo, String> {
+        tauri::async_runtime::spawn_blocking(move || app.state::<Desktop>().direct.info())
+            .await
+            .map_err(|_| "GitLab connection unavailable.")?
     }
 
     /// Submits the selected workspace text to the configured AI service.
@@ -904,6 +999,59 @@ pub mod commands {
         method: String,
         body: Option<Value>,
         generation: u64,
+        request_id: u64,
+    ) -> Result<DirectResponse, String> {
+        let key = (generation, request_id);
+        let (handle, registration) = AbortHandle::new_pair();
+        {
+            let mut requests = state
+                .direct
+                .requests
+                .lock()
+                .map_err(|_| "GitLab requests unavailable.")?;
+            if requests.contains_key(&key) || requests.len() >= 32 {
+                return Err("Too many GitLab requests.".into());
+            }
+            requests.insert(key, handle);
+        }
+        let result = Abortable::new(
+            direct_request(&state, &url, &method, body.as_ref(), generation),
+            registration,
+        )
+        .await;
+        state
+            .direct
+            .requests
+            .lock()
+            .map_err(|_| "GitLab requests unavailable.")?
+            .remove(&key);
+        result.map_err(|_| "The GitLab request was cancelled.".to_owned())?
+    }
+
+    /// Cancels an in-flight read after its last desktop consumer leaves.
+    #[tauri::command]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Tauri injects State as an owned command argument"
+    )]
+    pub fn prism_direct_cancel_request(
+        state: State<'_, Desktop>,
+        generation: u64,
+        request_id: u64,
+    ) {
+        if let Ok(requests) = state.direct.requests.lock()
+            && let Some(handle) = requests.get(&(generation, request_id))
+        {
+            handle.abort();
+        }
+    }
+
+    async fn direct_request(
+        state: &Desktop,
+        url: &str,
+        method: &str,
+        body: Option<&Value>,
+        generation: u64,
     ) -> Result<DirectResponse, String> {
         let connection = state
             .direct
@@ -914,16 +1062,16 @@ pub mod commands {
         }
         let method =
             Method::from_bytes(method.as_bytes()).map_err(|_| "Invalid GitLab request method.")?;
-        let target = request_url(
-            &connection.base,
-            &url,
-            &method,
-            body.as_ref(),
-            connection.writable,
-        )?;
+        let target = request_url(&connection.base, url, &method, body, connection.writable)?;
         let identity =
             method == Method::GET && connection.base.join("api/v4/user").as_ref() == Ok(&target);
         let archive = method == Method::GET && archive_url(&target, &connection.base);
+        let graphql = if method == Method::POST && target.path().ends_with("/api/graphql") {
+            desktop_query(body)
+        } else {
+            None
+        };
+        let body = graphql.as_ref().or(body);
         let connection = match oauth::fresh(&state.direct, &state.client, connection).await {
             Ok(value) => value,
             Err(oauth::RefreshError::Expired) => {
@@ -932,6 +1080,7 @@ pub mod commands {
                     status: 401,
                     headers: vec![],
                     body: Value::Null,
+                    bytes: 0,
                 });
             }
             Err(oauth::RefreshError::Other(error)) => return Err(error),
@@ -941,8 +1090,9 @@ pub mod commands {
             target,
             &connection.token,
             method,
-            body.as_ref(),
+            body,
             connection.oauth.is_some(),
+            !archive,
         )
         .await?;
         let status = response.status().as_u16();
@@ -957,15 +1107,12 @@ pub mod commands {
                     .map(|value| (name.to_owned(), value.to_owned()))
             })
             .collect();
-        let body = if response.status().is_success() && archive {
-            archive_body(response).await?
+        let (body, bytes) = if response.status().is_success() && archive {
+            (archive_body(response).await?, 0)
         } else if response.status().is_success() && status != 204 {
-            response
-                .json()
-                .await
-                .map_err(|_| "GitLab returned an invalid response.")?
+            gitlab_json(response).await?
         } else {
-            Value::Null
+            (Value::Null, 0)
         };
         if identity || status == 401 {
             let user = body.get("id").and_then(Value::as_u64).filter(|id| *id > 0);
@@ -979,6 +1126,7 @@ pub mod commands {
             status,
             headers,
             body,
+            bytes,
         })
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "prism-workspace",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -14,6 +14,7 @@
     "check": "tsc --noEmit",
     "test": "node --experimental-transform-types --test server/*.test.ts",
     "gitlab:test": "node scripts/setup-gitlab-test.mjs",
+    "test:desktop:gitlab": "node --experimental-transform-types scripts/benchmark-desktop-gitlab.mjs",
     "preview": "vite preview --host 0.0.0.0",
     "tauri": "tauri"
   },

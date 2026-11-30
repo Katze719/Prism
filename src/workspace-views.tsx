@@ -1,17 +1,17 @@
 import { Check, CircleDot, Columns3, Download, ListTodo, LoaderCircle, RefreshCw } from 'lucide-react';
 import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, desktop } from './api.ts';
+import { api, desktop, desktopIndexEnabled } from './api.ts';
 import { mapLimit } from './concurrency.ts';
-import { Modal } from './dialogs.tsx';
+import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
-import type { Group, Issue, Person, Project } from './model.ts';
+import type { Group, Issue, ManagementOverview, Page, Person, Project } from './model.ts';
 import { issueKey, pageOf } from './model.ts';
 import { useResource } from './resource.ts';
 import { Card, Empty, errorMessage, IssueTable, Notice, Pager, TabSearch, Tags } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
-import type { IssueChange, IssueChangeResult, WorkspaceData, WorkspaceFilters } from './workspace-tools.ts';
-import { displayDuration, hasLabel, initialWorkspaceFilters, matchesWorkspace, milestoneTeam, parseDuration, readWorkspaceSnapshot } from './workspace-tools.ts';
+import type { IssueChange, IssueChangeResult, WorkspaceData, WorkspaceFilters, WorkspacePlanning } from './workspace-tools.ts';
+import { displayDuration, hasLabel, initialWorkspaceFilters, matchesPlanning, matchesWorkspace, milestoneTeam, parseDuration, readWorkspaceSnapshot } from './workspace-tools.ts';
 
 export function downloadFile(name: string, contents: BlobPart, type: string) {
   const blob = new Blob([contents], { type });
@@ -42,18 +42,25 @@ export function downloadFile(name: string, contents: BlobPart, type: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function useWorkspace(group: number | undefined, revision: number, beforeRefresh?: () => void) {
-  const resource = useResource<WorkspaceData>(`workspace:${group}:${revision}`, publish => api.workspace(group, publish));
+export function useWorkspace(group: number | undefined, revision: number, beforeRefresh?: () => void,
+  indexed?: { page: number; plan: WorkspacePlanning }, enabled = true) {
+  const resource = useResource<WorkspaceData>(`workspace:${group}:${revision}:${JSON.stringify(indexed)}`, async (publish, signal) => {
+    if (indexed && group !== undefined) {
+      const data = await api.workbenchPage(group, indexed.page, indexed.plan, publish, signal);
+      if (data) return data;
+    }
+    return api.workspace(group, publish);
+  }, enabled);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState('');
   const [waiting, setWaiting] = useState<string>();
   const dataDate = resource.data?.sync.updatedAt ?? '';
   useEffect(() => {
-    if (waiting === undefined && resource.data?.sync.state !== 'loading') return;
+    if (waiting === undefined && resource.data?.sync.state !== 'loading' && !(indexed && resource.data?.sync.state === 'stale')) return;
     const timer = setInterval(() => resource.reload(), 3500);
     const timeout = setTimeout(() => setWaiting(undefined), 90_000);
     return () => { clearInterval(timer); clearTimeout(timeout); };
-  }, [waiting, resource.data?.sync.state]);
+  }, [waiting, resource.data?.sync.state, Boolean(indexed)]);
   useEffect(() => { if (waiting !== undefined && dataDate && waiting !== dataDate) setWaiting(undefined); }, [dataDate, waiting]);
   const refresh = async (full = false) => {
     beforeRefresh?.();
@@ -89,14 +96,21 @@ export function ScopeChoice({ groups, selected, onChange }: { groups: Group[]; s
     ...groups.map(group => ({ value: group.id, label: group.name }))]} value={selected ?? ''} onChange={value => onChange(value === '' ? undefined : value)} />;
 }
 
-export function WorkspaceFilterBar({ data, value, onChange, extra }: {
-  data: WorkspaceData; value: WorkspaceFilters; onChange: (value: WorkspaceFilters) => void; extra?: ReactNode;
+export function WorkspaceFilterBar({ data, facets, value, onChange, extra }: {
+  data: WorkspaceData; facets?: ManagementOverview; value: WorkspaceFilters; onChange: (value: WorkspaceFilters) => void; extra?: ReactNode;
 }) {
   const set = (patch: Partial<WorkspaceFilters>) => onChange({ ...value, ...patch });
   const [labelSearch, setLabelSearch] = useState('');
   const { people, milestones, teams, labels } = useMemo(() => {
     const people = new Map<number, Person>(), milestones = new Map<number, string>();
     const teams = new Set<string>(), labels = new Set<string>();
+    for (const { person } of facets?.workload ?? []) if (person) people.set(person.id, person);
+    for (const milestone of facets?.milestones ?? []) {
+      milestones.set(milestone.id, milestone.title);
+      const team = milestoneTeam(milestone);
+      if (team) teams.add(team);
+    }
+    for (const label of facets?.labels ?? []) labels.add(label);
     for (const issue of data.issues) {
       issue.assignees.forEach(person => people.set(person.id, person));
       issue.labels.forEach(label => labels.add(label));
@@ -109,7 +123,7 @@ export function WorkspaceFilterBar({ data, value, onChange, extra }: {
       milestones: [...milestones].sort((a,b) => a[1].localeCompare(b[1])),
       teams: [...teams].sort(), labels: [...new Set([...labels, ...value.labels])].sort(),
     };
-  }, [data.issues, value.labels]);
+  }, [data.issues, facets, value.labels]);
   return <div className="workspace-filter-stack">
     <div className="filter-bar workspace-filter-bar">
       <TabSearch label="Search issues" value={value.q} onChange={q => set({ q })} />
@@ -146,8 +160,11 @@ export function PersonalBoard({ groups, preference, revision, open }: {
   const [filters, setFilters] = usePreference(preference + ':filters', initialWorkspaceFilters);
   const [mode, setMode] = usePreference<'board' | 'list'>(preference + ':display', 'board');
   const [page, setPage] = useState(1);
-  const workspace = useWorkspace(group?.id, revision);
   const matching = useDeferredValue(filters);
+  const indexed = Boolean(group && desktopIndexEnabled());
+  const plan: WorkspacePlanning = { mode: 'all', filters: matching, recent: [] };
+  const workspace = useWorkspace(group?.id, revision, undefined, indexed ? { page, plan } : undefined);
+  const facets = useWorkspaceFacets(indexed ? group?.id : undefined, revision);
   const selected = useMemo(() => workspace.data?.issues.filter(issue => !issue.epic && matchesWorkspace(issue, matching)) ?? [],
     [workspace.data?.issues, matching]);
   const lanes = [
@@ -163,31 +180,60 @@ export function PersonalBoard({ groups, preference, revision, open }: {
       </div><WorkspaceRefresh workspace={workspace} full={Boolean(group)} />
     </div>
     <WorkspaceStatus workspace={workspace} />
-    {workspace.data && <WorkspaceFilterBar data={workspace.data} value={filters} onChange={value => { setFilters(value); setPage(1); }} />}
-    {selected.length > 0 && mode === 'board' && <div className="work-board">{lanes.map(lane => {
+    {workspace.data && <WorkspaceFilterBar data={workspace.data} facets={facets} value={filters} onChange={value => { setFilters(value); setPage(1); }} />}
+    {indexed && group && mode === 'board' && <div className="work-board">{lanes.map((lane, index) =>
+      <IndexedBoardLane key={lane.name} group={group.id} {...lane} lane={index === 0 ? 'open' : index === 1 ? 'progress' : 'closed'}
+        revision={revision} plan={plan} onOpen={issue => open(issue, group)} />)}</div>}
+    {!indexed && selected.length > 0 && mode === 'board' && <div className="work-board">{lanes.map(lane => {
       const items = selected.filter(lane.filter);
       return <BoardLane key={lane.name} {...lane} items={items} onOpen={issue => open(issue, group)} />;
     })}</div>}
     {mode === 'list' && workspace.data && <Card title="Work items">
-      <IssueTable issues={pageOf(selected, page).items} onIssue={issue => open(issue, group)} />
-      <Pager page={page} data={pageOf(selected, page)} onPage={setPage} />
+      <IssueTable issues={(workspace.data.page ?? pageOf(selected, page)).items} onIssue={issue => open(issue, group)} />
+      <Pager page={page} data={workspace.data.page ?? pageOf(selected, page)} onPage={setPage} />
     </Card>}
-    {mode === 'board' && workspace.data?.sync.state === 'ready' && !selected.length && <Card title="Work items"><Empty title="No matching issues" /></Card>}
+    {!indexed && mode === 'board' && workspace.data?.sync.state === 'ready' && !selected.length && <Card title="Work items"><Empty title="No matching issues" /></Card>}
   </div>;
 }
 
-function BoardLane({ name, icon, items, onOpen }: { name: string; icon: typeof CircleDot; items: Issue[]; onOpen: (issue: Issue) => void }) {
-  const [limit, setLimit] = useState(25);
-  return <Card title={name} icon={icon} action={<span className="muted">{items.length}</span>}>
-    <div className="work-lane">{!items.length && <p className="muted">No issues</p>}{items.slice(0, limit).map(issue =>
+function IndexedBoardLane({ group, name, icon, lane, revision, plan, onOpen }: {
+  group: number; name: string; icon: typeof CircleDot; lane: WorkspacePlanning['lane']; revision: number; plan: WorkspacePlanning; onOpen: (issue: Issue) => void;
+}) {
+  const [page, setPage] = useState(1);
+  const workspace = useWorkspace(group, revision, undefined, { page, plan: { ...plan, lane } });
+  return <BoardLane name={name} icon={icon} items={workspace.data?.issues ?? []} onOpen={onOpen}
+    paging={{ page, setPage, data: workspace.data?.page }} pending={!workspace.data || workspace.data.sync.state === 'loading'} />;
+}
+
+function BoardLane({ name, icon, items, onOpen, paging, pending }: {
+  name: string; icon: typeof CircleDot; items: Issue[]; onOpen: (issue: Issue) => void;
+  paging?: { page: number; setPage: (page: number) => void; data?: Page<Issue> }; pending?: boolean;
+}) {
+  const [localPage, setLocalPage] = useState(1);
+  const page = paging?.page ?? Math.min(localPage, Math.max(1, Math.ceil(items.length / 25)));
+  const data = paging?.data ?? pageOf(items, page);
+  return <Card title={name} icon={icon} action={data.total !== null && <span className="muted">{data.total}</span>}>
+    <div className="work-lane">{pending ? <p className="muted">Loading issues…</p> : !data.items.length && <p className="muted">No issues</p>}
+      {data.items.map(issue =>
       <button className="work-card" key={issueKey(issue)} type="button" onClick={() => onOpen(issue)}>
         <span className="muted">{issue.project} #{issue.iid}</span><strong>{issue.title}</strong>
         {issue.labels.length > 0 && <Tags values={issue.labels.slice(0, 3)} />}
         <span>{issue.assignees.map(person => person.name).join(', ') || 'Unassigned'}</span>
       </button>)}
-      {items.length > limit && <button className="text-link" type="button" onClick={() => setLimit(limit + 25)}>Show more</button>}
+      <Pager page={page} data={data} onPage={paging?.setPage ?? setLocalPage} />
     </div>
   </Card>;
+}
+
+function useWorkspaceFacets(group: number | undefined, revision: number) {
+  const facets = useResource<ManagementOverview>(`workspace-facets:${group}:${revision}`, publish => api.management(group!, {}, false, publish),
+    group !== undefined);
+  useEffect(() => {
+    if (group === undefined || facets.data?.sync.state === 'ready') return;
+    const timer = setInterval(() => { if (!document.hidden) facets.reload(); }, 5000);
+    return () => clearInterval(timer);
+  }, [group, facets.data?.sync.state]);
+  return facets.data;
 }
 
 function BulkChanges({ group, records, defaultCompleted, close, changed }: {
@@ -299,26 +345,25 @@ export function WorkPlanning({ group, revision, preference, base, writable, open
   const [recent, setRecent] = useState<Set<string>>(new Set());
   const [patched, setPatched] = useState<Map<string, Issue>>(new Map());
   const [page, setPage] = useState(1);
-  const workspace = useWorkspace(group, revision, () => { setRecent(new Set()); select(new Map()); });
+  const indexed = desktopIndexEnabled();
+  const query = useDeferredValue(filters);
+  const indexedPlan: WorkspacePlanning = { mode, filters: query, recent: [...recent],
+    completedSince: showCompleted ? new Date(Date.now() - days * 86_400_000).toISOString() : undefined };
+  const workspace = useWorkspace(group, revision, () => { setRecent(new Set()); select(new Map()); }, indexed ? { page, plan: indexedPlan } : undefined);
+  const facets = useWorkspaceFacets(indexed ? group : undefined, revision);
   const [snapshot, setSnapshot] = useState<{ updatedAt: string; issues: Issue[] }>();
   const [snapshotPage, setSnapshotPage] = useState(1);
   const [snapshotError, setSnapshotError] = useState('');
+  const [snapshotBusy, setSnapshotBusy] = useState(false);
 
   const available = useMemo(() => workspace.data?.issues.map(issue => {
     const updated = patched.get(issueKey(issue));
     return updated && updated.updatedAt >= issue.updatedAt ? updated : issue;
   }) ?? [], [workspace.data?.issues, patched]);
-  const filtered = useMemo(() => available.filter(issue => {
-    if (!matchesWorkspace(issue, filters)) return false;
-    if (mode === 'assign') return issue.state === 'opened' && !issue.assignees.length;
-    if (mode === 'milestone') return issue.state === 'opened' && !issue.milestone;
-    if (mode === 'time') return issue.assignees.length > 0 && (Boolean(filters.state) || issue.state === 'opened') && !issue.time?.estimate;
-    if (mode === 'complete') return issue.state === 'closed' && (!hasLabel(issue, 'Completed') || recent.has(issueKey(issue)) ||
-      showCompleted && Boolean(issue.closedAt && Date.parse(issue.closedAt) >= Date.now() - days * 86_400_000));
-    if (mode === 'feedback') return hasLabel(issue, 'Feedback');
-    return !issue.epic;
-  }), [available, filters, mode, recent, showCompleted, days]);
-  const tablePage = pageOf(filtered, page);
+  const filtered = useMemo(() => workspace.data?.page ? available : available.filter(issue => matchesPlanning(issue, {
+    ...indexedPlan, filters,
+  })), [available, workspace.data?.page, filters, mode, recent, showCompleted, days]);
+  const tablePage = workspace.data?.page ? { ...workspace.data.page, items: available } : pageOf(filtered, page);
   const reset = () => { select(new Map()); setPage(1); };
   const check = (items: Issue[], checked: boolean) => {
     const next = new Map(selection);
@@ -340,31 +385,37 @@ export function WorkPlanning({ group, revision, preference, base, writable, open
     afterChange();
   };
   const selectable = tablePage.items.filter(issue => !recent.has(issueKey(issue)));
+  const withSnapshotData = async (run: (data: WorkspaceData) => void | Promise<void>) => {
+    if (!workspace.data || snapshotBusy) return;
+    setSnapshotBusy(true);
+    setSnapshotError('');
+    try { await run(indexed ? await api.workspace(group) : workspace.data); }
+    catch (error) { setSnapshotError(errorMessage(error)); }
+    finally { setSnapshotBusy(false); }
+  };
   return <div className="workspace-stack">
     <div className="workspace-inline"><Dropdown label="Planning view" value={mode} options={planningModes} onChange={value => { setMode(value); reset(); }} />
       <WorkspaceRefresh workspace={workspace} />
-      <button className="button" type="button" disabled={!workspace.data || workspace.data.sync.state !== 'ready'} onClick={() => {
-        if (!workspace.data) return;
-        const issues = workspace.data.issues.filter(issue => !issue.confidential).map(issue => ({
+      <button className="button" type="button" disabled={snapshotBusy || workspace.data?.sync.state !== 'ready'} onClick={() => void withSnapshotData(data => {
+        const issues = data.issues.filter(issue => !issue.confidential).map(issue => ({
           projectId: issue.projectId, iid: issue.iid, title: issue.title, state: issue.state, labels: issue.labels, dueDate: issue.dueDate,
         }));
-        downloadFile('prism-snapshot.json', JSON.stringify({ version: 1, gitlab: base, group, updatedAt: workspace.data.sync.updatedAt, issues }), 'application/json');
-      }}><Download size={15} /> Save snapshot</button>
+        downloadFile('prism-snapshot.json', JSON.stringify({ version: 1, gitlab: base, group, updatedAt: data.sync.updatedAt, issues }), 'application/json');
+      })}><Download size={15} /> Save snapshot</button>
       <label className="button workspace-file-button">Open snapshot<input type="file" accept=".json,application/json"
-        disabled={workspace.data?.sync.state !== 'ready'} onChange={event => {
+        disabled={snapshotBusy || workspace.data?.sync.state !== 'ready'} onChange={event => {
           const file = event.target.files?.[0]; event.target.value = ''; setSnapshotError('');
           if (!file || !workspace.data) return;
           if (file.size > 25_000_000) { setSnapshotError('Choose a Prism snapshot smaller than 25 MB.'); return; }
-          const authorized = workspace.data.issues;
-          void file.text().then(text => {
-            setSnapshot(readWorkspaceSnapshot(JSON.parse(text), base, group, authorized)); setSnapshotPage(1);
-          }).catch(error => setSnapshotError(errorMessage(error)));
+          void withSnapshotData(async data => {
+            setSnapshot(readWorkspaceSnapshot(JSON.parse(await file.text()), base, group, data.issues)); setSnapshotPage(1);
+          });
         }} /></label>
     </div>
     <WorkspaceStatus workspace={workspace} />
     {snapshotError && <Notice error>{snapshotError}</Notice>}
     {workspace.data && <>
-      <WorkspaceFilterBar data={workspace.data} value={filters} onChange={value => { setFilters(value); reset(); }} />
+      <WorkspaceFilterBar data={workspace.data} facets={facets} value={filters} onChange={value => { setFilters(value); reset(); }} />
       {mode === 'complete' && <div className="workspace-inline">
         <label className="checkbox"><input type="checkbox" checked={showCompleted} onChange={event => { setShowCompleted(event.target.checked); reset(); }} /> Show completed issues</label>
         {showCompleted && <label className="workspace-inline">Last <input aria-label="Days of completion history" type="number" min="1" max="365" value={days}
@@ -385,7 +436,7 @@ export function WorkPlanning({ group, revision, preference, base, writable, open
             <td>{issue.milestone?.title ?? '—'}</td>
             <td>{displayDuration(issue.time?.estimate)} / {displayDuration(issue.time?.spent)}</td>
           </tr>)}</tbody>
-        </table></div> : <Empty title="No matching issues" />}
+        </table></div> : !tablePage.partial && <Empty title="No matching issues" />}
         <Pager page={page} data={tablePage} onPage={setPage} />
       </Card>
     </>}

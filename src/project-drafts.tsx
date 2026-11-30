@@ -3,7 +3,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError } from './api.ts';
 import { mapLimit } from './concurrency.ts';
-import { Modal } from './dialogs.tsx';
+import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { MarkdownEditor } from './markdown-editor.tsx';
 import type { Issue, IssueRef, Project, WorkEdit } from './model.ts';

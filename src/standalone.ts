@@ -2,9 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { CommentInbox } from './comment-inbox.ts';
 import { mapLimit } from './concurrency.ts';
 import { changeIssue, createDraftIssue } from './workspace-writes.ts';
-import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData } from './workspace-tools.ts';
+import { matchesPlanning, type IssueChange, type IssueChangeResult, type IssueDraft, type WorkspaceData, type WorkspacePlanning } from './workspace-tools.ts';
 import type { NotificationEdit } from './workspace-integrations.ts';
 import { directCache, type DirectCache } from './direct-cache.ts';
+import { DesktopIndex } from './desktop-index.ts';
 import { DirectRequests } from './direct-requests.ts';
 import { DirectWorkspace, type WorkspaceSnapshot } from './direct-workspace.ts';
 import { summarizeEpic } from './epics.ts';
@@ -15,8 +16,8 @@ import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, I
 import { canEditMetadata, isMention, issueKey, pageOf, personalOverview, timeline, timelinePage, todoPage } from './model.ts';
 import { Recent } from './recent.ts';
 
-type DirectInfo = { gitlabUrl: string | null; persisted: boolean; writable: boolean; generation: number; oauth?: boolean };
-type DirectResponse = { status: number; headers: [string, string][]; body: unknown };
+type DirectInfo = { gitlabUrl: string | null; persisted: boolean; writable: boolean; generation: number; oauth?: boolean; workspaceAi?: boolean };
+type DirectResponse = { status: number; headers: [string, string][]; body: unknown; bytes?: number };
 type Planning = { assigneeId: number | null; milestoneId: number | null; expectedUpdatedAt: string };
 type Blocker = { source: IssueRef; target: IssueRef };
 const denied = (error: unknown) => error instanceof GitLabError && [403, 404].includes(error.status);
@@ -39,6 +40,7 @@ export class DirectReader extends GitLabReader {
   private readonly issues = new Recent<Issue[]>(60_000);
   private readonly issuePreview = new Recent<Page<Issue>>(60_000);
   private readonly mergeList = new Recent<MergeRequest[]>(60_000);
+  private readonly mergeListeners = new Set<(items: MergeRequest[]) => void>();
   // An open Activity Inbox refreshes every 30 seconds, including when a search is active.
   private readonly todoLists = new Recent<Todo[]>(25_000);
   private readonly mentions = new Recent<Todo[]>(60_000);
@@ -51,6 +53,8 @@ export class DirectReader extends GitLabReader {
   private readonly groupListeners = new Set<(groups: Group[]) => void>();
   private groupPreview?: { groups: Group[]; expires: number };
   private readonly projectListeners = new Set<(value: SearchProjects) => void>();
+  private readonly groupProjectListeners = new Map<number, Set<(value: SearchProjects) => void>>();
+  private readonly groupProjectPreviews = new Map<number, SearchProjects & { expires: number }>();
   private projectPreview?: SearchProjects & { expires: number };
   private projectDiscovery = 0;
   private warmTimer?: ReturnType<typeof setTimeout>;
@@ -59,6 +63,8 @@ export class DirectReader extends GitLabReader {
   private readonly workspace: DirectWorkspace;
   private readonly searchIndex: LocalSearch;
   private readonly background: GitLabReader;
+  private readonly index?: DesktopIndex;
+  private nextRequest = 0;
 
   constructor(readonly info: DirectInfo, private readonly transport = invoke<DirectResponse>, cache?: DirectCache) {
     super(info.gitlabUrl!);
@@ -66,15 +72,41 @@ export class DirectReader extends GitLabReader {
     this.background = new class extends GitLabReader {
       protected http<T>(url: URL, method?: string, body?: unknown) { return reader.request<T>(url, method, body, true); }
     }(this.base.href);
+    if (transport === invoke && import.meta.env?.VITE_PRISM_DESKTOP_INDEX !== 'false') {
+      this.index = new DesktopIndex(info.generation, this.background);
+    }
     this.workspace = new DirectWorkspace(this.background, group => this.scope(group), cache);
-    this.searchIndex = new LocalSearch(this, this.background, () => this.myProjects(), () => this.availableSearchProjects(), cache);
+    this.searchIndex = new LocalSearch(this, this.background, () => this.myProjects(), () => this.availableSearchProjects(), cache,
+      signal => this.scopedReader(signal), this.index);
   }
 
   protected http<T>(url: URL, method?: string, body?: unknown) { return this.request<T>(url, method, body, false); }
 
-  private request<T>(url: URL, method = 'GET', body: unknown, background: boolean) {
-    return this.requests.run(async () => {
-      const response = await this.transport('prism_direct_request', { url: url.href, method, body, generation: this.info.generation });
+  scopedReader(signal?: AbortSignal): GitLabReader {
+    if (!signal) return this;
+    const reader = this;
+    return new class extends GitLabReader {
+      protected http<T>(url: URL, method?: string, body?: unknown) { return reader.request<T>(url, method, body, false, signal); }
+    }(this.base.href);
+  }
+
+  private request<T>(url: URL, method = 'GET', body: unknown, background: boolean, signal?: AbortSignal) {
+    return this.requests.run(async cancel => {
+      const requestId = ++this.nextRequest;
+      const generation = this.info.generation;
+      const abort = () => { if (this.transport === invoke) void invoke('prism_direct_cancel_request', { generation, requestId }).catch(() => undefined); };
+      cancel.addEventListener('abort', abort, { once: true });
+      const started = performance.now();
+      let response: DirectResponse;
+      try { response = await this.transport('prism_direct_request', { url: url.href, method, body, generation, requestId }); }
+      finally { cancel.removeEventListener('abort', abort); }
+      cancel.throwIfAborted();
+      if (typeof window !== 'undefined' && localStorage.getItem('prism-desktop-performance') === 'true') {
+        const endpoint = url.pathname.replace(/\/\d+(?=\/|$)/g, '/:id');
+        window.dispatchEvent(new CustomEvent('prism-desktop-request', { detail: {
+          endpoint, method, status: response.status, bytes: response.bytes, elapsedMs: performance.now() - started, background,
+        } }));
+      }
       const headers = new Headers(response.headers);
       const retry = headers.get('retry-after');
       const wait = retry && (Number.isFinite(Number(retry)) ? Number(retry) : Math.ceil((Date.parse(retry) - Date.now()) / 1000));
@@ -82,15 +114,15 @@ export class DirectReader extends GitLabReader {
       if (response.status >= 400) throw new GitLabError(response.status, typeof wait === 'number' && Number.isFinite(wait) ? Math.max(1, wait) : undefined);
       if (response.status < 200 || response.status >= 300) throw new GitLabError(502);
       return { data: response.body as T, response: { headers } };
-    }, background);
+    }, background, method === 'GET' && body === undefined ? url.href : undefined, signal);
   }
 
   stop() {
     clearTimeout(this.warmTimer);
-    this.groupListeners.clear(); this.projectListeners.clear();
-    this.searchIndex.stop(); this.workspace.stop(); this.commentInbox.stop(); this.requests.stop();
+    this.groupListeners.clear(); this.projectListeners.clear(); this.groupProjectListeners.clear(); this.groupProjectPreviews.clear(); this.mergeListeners.clear();
+    this.index?.stop(); this.searchIndex.stop(); this.workspace.stop(); this.commentInbox.stop(); this.requests.stop();
   }
-  warmSearch() { this.warmTimer ??= setTimeout(() => this.searchIndex.start(), 2_000); }
+  warmSearch() { this.warmTimer ??= setTimeout(() => this.searchIndex.start(), 4_000); }
   identity() { return this.identityCache.get('user', this.user); }
 
   private writeAccess() {
@@ -125,7 +157,21 @@ export class DirectReader extends GitLabReader {
       return first.hasMore ? this.personalIssues({ all: true }) : first.items;
     });
   }
-  myMerges() { return this.mergeList.get('open', async () => this.personalMerges((await this.identity()).username)); }
+  async myMerges(publish?: (items: MergeRequest[]) => void) {
+    if (publish) this.mergeListeners.add(publish);
+    try {
+      return await this.mergeList.get('open', async () => {
+        const preview = this.transport === invoke ? this.personalMergePreview().catch(error => {
+          if (error instanceof HttpError && [401, 429].includes(error.status)) throw error;
+          return undefined;
+        }) : undefined;
+        if (preview) void preview.catch(() => undefined);
+        return this.personalMerges((await this.identity()).username, preview,
+          items => { for (const listener of this.mergeListeners) listener(items); },
+          this.transport === invoke ? this.background : this);
+      });
+    } finally { if (publish) this.mergeListeners.delete(publish); }
+  }
   myTodos(state: 'pending' | 'done') { return this.todoLists.get(state, () => super.todos(state)); }
   inbox(state: 'pending' | 'done', page: number) {
     return this.todoPages.get(state + ':' + page, () => this.todoPage(state, page));
@@ -167,7 +213,7 @@ export class DirectReader extends GitLabReader {
     const result = pageOf([...upcoming, ...timeline([], merges, todos)], page, size);
     return { ...result, total: more ? null : result.total, hasMore: more || result.hasMore };
   }
-  personalPage(page: number, q: string) { return q ? this.personalIssues({ page, q }) : this.assigned().then(items => pageOf(items, page)); }
+  personalPage(page: number, q: string, signal?: AbortSignal) { return this.scopedReader(signal).personalIssues({ page, q }); }
 
   myProjects() {
     return this.projectsList.get('membership', async () => {
@@ -205,7 +251,7 @@ export class DirectReader extends GitLabReader {
       return await this.groupList.get('groups', async () => {
         const groups: Group[] = [];
         const allProjects = { id: 0, name: 'All my projects', path: '', owner: false, indexed: false };
-        const pages = this.background.batches<{ id: number; name: string; full_path: string }>('groups', { all_available: false, min_access_level: 10 });
+        const pages = this.batches<{ id: number; name: string; full_path: string }>('groups', { all_available: false, min_access_level: 10 });
         for await (const batch of pages) {
           groups.push(...batch.map(group => ({ id: group.id, name: group.name, path: group.full_path, owner: false, indexed: false })));
           this.groupPreview = { groups: [...groups, allProjects], expires: Date.now() + this.groupList.ttl };
@@ -216,17 +262,80 @@ export class DirectReader extends GitLabReader {
     } finally { if (publish) this.groupListeners.delete(publish); }
   }
 
-  private async scope(id: number): Promise<Project[]> {
-    if (id === 0) return this.myProjects();
-    return this.projectsList.get('group:' + id + ':', async () => {
-      const known = this.groupPreview && this.groupPreview.expires > Date.now() ? this.groupPreview.groups.find(group => group.id === id) : undefined;
-      const group = known ?? (await this.groups()).find(group => group.id === id);
-      if (!group) throw new HttpError(404, 'This GitLab group is unavailable.');
-      return this.projects(group);
+  private workspaceGroup(id: number) {
+    const known = this.groupPreview && this.groupPreview.expires > Date.now() ? this.groupPreview.groups.find(group => group.id === id) : undefined;
+    if (known) return Promise.resolve(known);
+    return new Promise<Group | undefined>((resolve, reject) => {
+      void this.groups(groups => {
+        const found = groups.find(group => group.id === id);
+        if (found) resolve(found);
+      }).then(groups => resolve(groups.find(group => group.id === id)), reject);
     });
   }
 
-  workspaceProjects(group: number) { return this.scope(group); }
+  private async scope(id: number): Promise<Project[]> {
+    if (id === 0) return this.myProjects();
+    return this.projectsList.get('group:' + id + ':', async () => {
+      const group = await this.workspaceGroup(id);
+      if (!group) throw new HttpError(404, 'This GitLab group is unavailable.');
+      const projects: Project[] = [];
+      const publish = (complete: boolean) => {
+        const value = { projects: complete ? projects : [...projects], complete, expires: Date.now() + this.projectsList.ttl };
+        this.groupProjectPreviews.set(id, value);
+        for (const listener of this.groupProjectListeners.get(id) ?? []) listener(value);
+      };
+      for await (const page of this.background.groupProjectPages(group)) {
+        projects.push(...page);
+        publish(false);
+      }
+      publish(true);
+      return projects;
+    });
+  }
+
+  async workspaceProjects(group: number, publish?: (projects: Project[]) => void) {
+    if (!publish) return this.scope(group);
+    const listener = ({ projects }: SearchProjects) => publish(projects);
+    if (!group) {
+      this.projectListeners.add(listener);
+      if (this.projectPreview && this.projectPreview.expires > Date.now()) listener(this.projectPreview);
+      try { return await this.myProjects(); }
+      finally { this.projectListeners.delete(listener); }
+    }
+    const listeners = this.groupProjectListeners.get(group) ?? new Set();
+    this.groupProjectListeners.set(group, listeners);
+    listeners.add(listener);
+    try {
+      const current = this.groupProjectPreviews.get(group);
+      if (current && current.expires > Date.now()) listener(current);
+      return await this.scope(group);
+    } finally {
+      listeners.delete(listener);
+      if (listeners.size === 0 && this.groupProjectListeners.get(group) === listeners) this.groupProjectListeners.delete(group);
+    }
+  }
+
+  async previewManagementIssues(group: number, filters: Filters & { state?: Issue['state'] }, signal?: AbortSignal): Promise<Page<Issue>> {
+    const live = this.scopedReader(signal);
+    const preview = live.managementPreview(group, filters.project, filters.state, filters.q, filters.assignee);
+    const scope = group && !filters.project ? this.workspaceGroup(group) : new Promise<Project[]>((resolve, reject) => {
+      void this.workspaceProjects(group, projects => {
+        if (filters.project ? projects.some(project => project.id === filters.project) : projects.length > 0) resolve(projects);
+      }).then(resolve, reject);
+    });
+    const [response, authorized] = await Promise.all([preview, scope]);
+    signal?.throwIfAborted();
+    const byId = Array.isArray(authorized) ? new Map(authorized.map(project => [project.id, project.name])) : undefined;
+    const items = response.items.flatMap(raw => {
+      const path = this.projectFromUrl(raw.web_url, '/-/issues/') || this.projectFromUrl(raw.web_url, '/-/work_items/');
+      const project = byId?.get(raw.project_id) ??
+        (!Array.isArray(authorized) && authorized && path.startsWith(authorized.path + '/') ? path.split('/').at(-1) : undefined);
+      if (!project || raw.moved_to_id) return [];
+      const issue = this.normalizeIssue(raw, project);
+      return !issue.epic && matches(issue, filters) ? [issue] : [];
+    });
+    return { items, total: null, hasMore: false, partial: true };
+  }
 
   private async requireProject(group: number, projectId: number) {
     const projects = await this.scope(group);
@@ -244,18 +353,52 @@ export class DirectReader extends GitLabReader {
   async management(group: number, filters: Filters, refresh: boolean, publish?: (overview: ManagementOverview) => void) {
     if (refresh) {
       if (!group) { this.projectPreview = undefined; this.projectDiscovery++; }
+      else this.groupProjectPreviews.delete(group);
       this.projectsList.clear(group ? 'group:' + group + ':' : 'membership');
       this.roadmap.clear(group + ':');
     }
-    const snapshot = await this.workspace.get(group, refresh, publish && (value => publish(this.overview(value, filters))), this);
+    if (this.index) {
+      const projects = await this.scope(group);
+      this.searchIndex.prioritize(projects);
+      const selected = filters.project ? projects.filter(project => project.id === filters.project) : projects;
+      await this.index.schedule(selected, ['issue'], refresh);
+      return this.index.overview(projects, filters);
+    }
+    const snapshot = await this.workspace.get(group, refresh, publish && (value => publish(this.overview(value, filters))));
     if (group) this.searchIndex.prioritize(snapshot.projects);
     return this.overview(snapshot, filters);
   }
 
-  async managementIssues(group: number, filters: Filters & { state?: Issue['state'] }, page: number, publish?: (issues: Page<Issue>) => void) {
+  async managementIssues(group: number, filters: Filters & { state?: Issue['state'] }, page: number,
+    publish?: (issues: Page<Issue>) => void, signal?: AbortSignal) {
+    if (this.index) {
+      const known = group ? this.groupProjectPreviews.get(group) : this.projectPreview;
+      let localShown = false;
+      const live = page === 1 && (!known?.complete || known.expires <= Date.now()) ?
+        this.previewManagementIssues(group, filters, signal).then(value => {
+          if (!localShown && value.items.length && !signal?.aborted) publish?.(value);
+          return value;
+        }).catch(() => undefined) : undefined;
+      const projects = await this.scope(group);
+      signal?.throwIfAborted();
+      await this.index.schedule(filters.project ? projects.filter(project => project.id === filters.project) : projects, ['issue']);
+      const { page: result } = await this.index.workspace(projects, filters, page);
+      localShown = result.items.length > 0 || !result.partial;
+      if (localShown || page !== 1) return result;
+      return await (live ?? this.previewManagementIssues(group, filters, signal)) ?? result;
+    }
     const list = ({ issues }: WorkspaceSnapshot) => pageOf(issues.filter(issue => !issue.epic &&
       (!filters.state || issue.state === filters.state) && matches(issue, filters)), page);
-    return list(await this.workspace.get(group, false, publish && (value => publish(list(value))), this));
+    let newer = false;
+    if (page === 1 && publish) void this.previewManagementIssues(group, filters, signal).then(value => {
+      if (!newer && value.items.length && !signal?.aborted) publish(value);
+    }).catch(() => undefined);
+    try {
+      return list(await this.workspace.get(group, false, publish && (value => {
+        newer = true;
+        publish(list(value));
+      })));
+    } finally { newer = true; }
   }
 
   async workbench(group: number, publish?: (value: WorkspaceData) => void) {
@@ -265,7 +408,43 @@ export class DirectReader extends GitLabReader {
     return data(await this.workspace.get(group, false, publish && (value => publish(data(value))), this));
   }
 
-  refreshWorkbench(group: number, full: boolean) { return this.workspace.get(group, true, undefined, this, full); }
+  async workbenchPage(group: number, page: number, plan: WorkspacePlanning, publish?: (value: WorkspaceData) => void, signal?: AbortSignal) {
+    if (!this.index) return null;
+    const { project, assignee, milestone, state, q } = plan.filters;
+    const filters = { project, assignee, milestone, state, q };
+    const known = group ? this.groupProjectPreviews.get(group) : this.projectPreview;
+    let localShown = false;
+    const preview = async (): Promise<WorkspaceData | undefined> => {
+      const liveState = state ?? (plan.lane === 'closed' || plan.mode === 'complete' ? 'closed' :
+        plan.lane || plan.mode === 'assign' || plan.mode === 'milestone' || plan.mode === 'time' ? 'opened' : undefined);
+      const first = await this.previewManagementIssues(group, { project, assignee, milestone, state: liveState, q }, signal);
+      const issues = first.items.filter(issue => matchesPlanning(issue, plan));
+      if (!issues.length) return undefined;
+      const current = group ? this.groupProjectPreviews.get(group) : this.projectPreview;
+      return { issues, page: { ...first, items: issues }, projects: current?.projects ?? [],
+        sync: { updatedAt: null, state: 'loading', indexed: true } };
+    };
+    const early = page === 1 && (!known?.complete || known.expires <= Date.now()) ? preview().then(value => {
+      if (!localShown && value && !signal?.aborted) publish?.(value);
+      return value;
+    }).catch(() => undefined) : undefined;
+    const projects = await this.scope(group);
+    signal?.throwIfAborted();
+    this.index.prioritize(projects);
+    await this.index.schedule(projects, ['issue']);
+    const result = await this.index.workspace(projects, filters, page, plan);
+    localShown = result.page.items.length > 0 || !result.page.partial;
+    if (!localShown && page === 1) {
+      const first = await (early ?? preview().catch(() => undefined));
+      if (first) return { ...first, projects };
+    }
+    return { ...result, projects, issues: result.page.items };
+  }
+
+  async refreshWorkbench(group: number, full: boolean) {
+    if (this.index) await this.index.schedule(await this.scope(group), ['issue'], true, full);
+    else await this.workspace.get(group, true, undefined, this, full);
+  }
 
   async projectWorkOptions(group: number, project: number) {
     await this.requireProject(group, project);
@@ -560,10 +739,11 @@ async function replace(info?: DirectInfo) {
 
 export const standalone = {
   reader,
+  suspend: () => replace(),
   async viewer(): Promise<Viewer> {
     const { info, reader } = await getConnection();
     const value = { user: null, groups: [], personalToken: false, gitlabUrl: info.gitlabUrl,
-      direct: { persisted: info.persisted, writable: info.writable, oauth: info.oauth } };
+      workspaceAI: info.workspaceAi, direct: { persisted: info.persisted, writable: info.writable, oauth: info.oauth } };
     if (!reader) return value;
     try {
       const user = await reader.identity();

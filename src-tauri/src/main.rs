@@ -16,10 +16,15 @@ mod direct;
 struct Desktop {
     server: Option<Url>,
     client: Client,
-    session: Mutex<Option<String>>,
+    session: Mutex<ServerSession>,
     pairing: Mutex<Option<Pairing>>,
     gitlab: Mutex<Option<Url>>,
     direct: direct::Direct,
+}
+
+enum ServerSession {
+    Unloaded,
+    Ready(Option<String>),
 }
 
 #[derive(Clone, Deserialize)]
@@ -45,7 +50,6 @@ struct ApiResponse {
 #[serde(rename_all = "camelCase")]
 struct DesktopInfo {
     server: Option<String>,
-    server_session: bool,
 }
 
 impl Desktop {
@@ -71,15 +75,9 @@ impl Desktop {
                             && url.scheme() == "http"
                             && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
             });
-        let session = server
-            .as_ref()
-            .and_then(|url| Self::credentials(url).ok())
-            .and_then(|entry| entry.get_password().ok())
-            .filter(|token| valid_token(token));
-
         Ok(Self {
             server,
-            session: Mutex::new(session),
+            session: Mutex::new(ServerSession::Unloaded),
             pairing: Mutex::new(None),
             gitlab: Mutex::new(None),
             direct: direct::Direct::default(),
@@ -92,6 +90,25 @@ impl Desktop {
 
     fn credentials(server: &Url) -> Result<keyring::Entry, keyring::Error> {
         keyring::Entry::new("org.prismworkspace.desktop", server.as_str())
+    }
+
+    fn session(&self) -> Result<Option<String>, String> {
+        let mut session = self.session.lock().map_err(|_| "Session unavailable.")?;
+        let token = match &*session {
+            ServerSession::Ready(token) => token.clone(),
+            ServerSession::Unloaded => {
+                let token = self
+                    .server
+                    .as_ref()
+                    .and_then(|url| Self::credentials(url).ok())
+                    .and_then(|entry| entry.get_password().ok())
+                    .filter(|token| valid_token(token));
+                *session = ServerSession::Ready(token.clone());
+                token
+            }
+        };
+        drop(session);
+        Ok(token)
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, String> {
@@ -121,15 +138,8 @@ impl Desktop {
             .client
             .request(method, url)
             .header("Accept", "application/json");
-        if signed {
-            let token = self
-                .session
-                .lock()
-                .map_err(|_| "Session unavailable.")?
-                .clone();
-            if let Some(value) = token {
-                request = request.bearer_auth(value);
-            }
+        if signed && let Some(token) = self.session()? {
+            request = request.bearer_auth(token);
         }
         if let Some(value) = body {
             request = request.json(&value);
@@ -146,15 +156,10 @@ impl Desktop {
     reason = "Tauri injects State as an owned command argument"
 )]
 #[tauri::command]
-fn prism_desktop_info(state: State<'_, Desktop>) -> Result<DesktopInfo, String> {
-    Ok(DesktopInfo {
+fn prism_desktop_info(state: State<'_, Desktop>) -> DesktopInfo {
+    DesktopInfo {
         server: state.server.as_ref().map(Url::to_string),
-        server_session: state
-            .session
-            .lock()
-            .map_err(|_| "Session unavailable.")?
-            .is_some(),
-    })
+    }
 }
 
 // Validate session credentials without panicking on input supplied by the server.
@@ -180,8 +185,8 @@ fn valid_api_path(path: &str) -> bool {
 )]
 mod server_commands {
     use super::{
-        ApiResponse, Desktop, LoginCode, Method, Pairing, State, Url, Value, json, valid_api_path,
-        valid_token,
+        ApiResponse, Desktop, LoginCode, Method, Pairing, ServerSession, State, Url, Value, json,
+        valid_api_path, valid_token,
     };
     use tauri_plugin_opener::OpenerExt;
 
@@ -306,7 +311,8 @@ mod server_commands {
         if let Some(Ok(entry)) = state.server.as_ref().map(Desktop::credentials) {
             let _ = entry.set_password(session);
         }
-        *state.session.lock().map_err(|_| "Session unavailable.")? = Some(session.to_owned());
+        *state.session.lock().map_err(|_| "Session unavailable.")? =
+            ServerSession::Ready(Some(session.to_owned()));
         *state
             .pairing
             .lock()
@@ -324,7 +330,7 @@ fn prism_forget_session(state: State<'_, Desktop>) -> Result<(), String> {
     if let Some(Ok(entry)) = state.server.as_ref().map(Desktop::credentials) {
         let _ = entry.delete_credential();
     }
-    *state.session.lock().map_err(|_| "Session unavailable.")? = None;
+    *state.session.lock().map_err(|_| "Session unavailable.")? = ServerSession::Ready(None);
     *state
         .pairing
         .lock()
@@ -379,10 +385,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             direct::commands::prism_direct_connect,
             direct::commands::prism_direct_disconnect,
             direct::commands::prism_direct_request,
-            direct::commands::prism_workspace_ai_enabled,
+            direct::commands::prism_direct_cancel_request,
             direct::commands::prism_workspace_ai,
             workspace_export::prism_save_workspace_export,
             direct::cache::prism_direct_cache,
+            direct::index::prism_direct_index,
             direct::oauth::commands::prism_direct_oauth,
             direct::oauth::commands::prism_direct_cancel_oauth,
             server_commands::prism_request,

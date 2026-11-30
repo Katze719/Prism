@@ -349,6 +349,7 @@ pub mod commands {
             Method::GET,
             None,
             true,
+            false,
         )
         .await?;
         if !user.status().is_success() {

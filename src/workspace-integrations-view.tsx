@@ -2,7 +2,7 @@ import { Bell, ExternalLink, GitBranch, LoaderCircle, RefreshCw, Settings } from
 import { useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from './api.ts';
-import { Modal } from './dialogs.tsx';
+import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { matchesTabQuery } from './model.ts';
 import { useResource } from './resource.ts';

@@ -2,7 +2,8 @@ import { ExternalLink, Layers3, List, Network, Plus, Trash2 } from 'lucide-react
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from './api.ts';
-import { Modal, SearchDialog } from './dialogs.tsx';
+import { SearchDialog } from './dialogs.tsx';
+import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { EpicGraph } from './epic-graph.tsx';
 import type { Epic, EpicDetail, Group, Issue, Project } from './model.ts';

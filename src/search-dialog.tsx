@@ -1,7 +1,7 @@
 import { AtSign, ChevronRight, CircleDot, GitPullRequest, Layers3, LoaderCircle, RefreshCw, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, isDemo } from './api.ts';
-import { Modal } from './dialogs.tsx';
+import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
 import type { SearchHit, SearchKind, SearchPage } from './model.ts';
 import { Empty, errorMessage, Notice, Pager } from './ui.tsx';
@@ -31,7 +31,7 @@ export function GlobalSearchDialog({ close, onSelect, direct }: { close: () => v
         const data = await api.search(q, kind, page, { signal: controller.signal, publish });
         if (controller.signal.aborted) return;
         publish(data);
-        if (data.state !== 'ready') timer = setTimeout(load, data.state === 'indexing' ? (direct ? 1000 : 3500) : 15000);
+        if (data.state !== 'ready') timer = setTimeout(load, data.state === 'indexing' ? 3500 : 15000);
       } catch (value) {
         const denied = value instanceof ApiError && [401, 403, 404].includes(value.status);
         if (!controller.signal.aborted) setResponse(previous => ({ key,
@@ -62,7 +62,8 @@ export function GlobalSearchDialog({ close, onSelect, direct }: { close: () => v
     {refreshError && <Notice error>{refreshError}</Notice>}
     {error && <Notice error action={<button className="button small-button" type="button" onClick={() => setRetry(value => value + 1)}>Retry</button>}>{error}</Notice>}
     {q.length >= 2 && !result && !error && <p className="loading-inline" role="status"><LoaderCircle size={15} /> Searching…</p>}
-    {result?.state === 'indexing' && <p className="loading-inline" role="status"><LoaderCircle size={15} /> Indexing GitLab projects · {result.indexedProjects} / {result.totalProjects}</p>}
+    {result?.state === 'indexing' && <p className="loading-inline" role="status"><LoaderCircle size={15} />
+      {result.indexStage === 'comments' ? 'Indexing GitLab comments…' : `Indexing GitLab projects · ${result.indexedProjects} / ${result.totalProjects}`}</p>}
     {result?.state === 'partial' && <Notice>Some GitLab projects are still missing from the index. Search will retry automatically.</Notice>}
     {result?.state === 'ready' && !result.items.length && <Empty icon={Search} title="No matches" />}
     {result && result.items.length > 0 && <ul className="search-results global-search-results">{result.items.map(hit => {

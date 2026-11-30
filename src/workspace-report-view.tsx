@@ -2,7 +2,7 @@ import { Activity, BarChart3, CalendarDays, Download, Users } from 'lucide-react
 import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from './api.ts';
-import { Modal } from './dialogs.tsx';
+import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { RichText } from './markdown-editor.tsx';
 import type { Issue } from './model.ts';

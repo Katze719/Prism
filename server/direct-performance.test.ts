@@ -6,6 +6,7 @@ import { directCache } from '../src/direct-cache.ts';
 import { DirectRequests } from '../src/direct-requests.ts';
 import { GitLabError, type RawIssue } from '../src/gitlab.ts';
 import { SearchCatalog, type IndexedDocument } from '../src/local-search-index.ts';
+import type { Issue, Page } from '../src/model.ts';
 import { searchTerms } from '../src/search.ts';
 import { DirectReader } from '../src/standalone.ts';
 
@@ -277,4 +278,53 @@ test('rate limits defer all queued work and the scheduler gives interactive work
   now += 5_000;
   await enqueue('retried', true);
   assert.deepEqual(calls.slice(-2), ['third', 'retried']);
+});
+
+test('a shared GitLab read survives until its last consumer cancels', async t => {
+  const scheduler = new DirectRequests();
+  t.after(() => scheduler.stop());
+  const first = new AbortController();
+  const second = new AbortController();
+  const cancelled = deferred<void>();
+  let calls = 0;
+  const read = (signal: AbortSignal) => new Promise<void>((_resolve, reject) => {
+    calls++;
+    signal.addEventListener('abort', () => { cancelled.resolve(); reject(signal.reason); }, { once: true });
+  });
+  const a = scheduler.run(read, true, '/api/v4/projects', first.signal);
+  const b = scheduler.run(read, false, '/api/v4/projects', second.signal);
+  assert.equal(calls, 1);
+  first.abort();
+  await assert.rejects(a, { name: 'AbortError' });
+  second.abort();
+  await assert.rejects(b, { name: 'AbortError' });
+  await cancelled.promise;
+});
+
+test('first management rows use the authorized group without waiting for project discovery', async t => {
+  const projectPage = deferred<Response>();
+  const full = deferred<Response>();
+  const shown = deferred<Page<Issue>>();
+  const client = fixtureReader(request => {
+    if (request.pathname === '/api/v4/groups') return response([{ id: 6, name: 'Team', full_path: 'team' }]);
+    if (request.pathname === '/api/v4/groups/6/projects') return projectPage.promise;
+    if (request.pathname === '/api/v4/groups/6/issues') {
+      if (request.searchParams.get('per_page') !== '25') return full.promise;
+      return response([
+        { ...issue(1), web_url: gitlab + '/team/fixture/-/issues/1' },
+        { ...issue(2), web_url: gitlab + '/unrelated/fixture/-/issues/2' },
+        { ...issue(3), web_url: 'https://unrelated.example/team/fixture/-/issues/3' },
+      ]);
+    }
+    return assert.fail('Unexpected GitLab endpoint ' + request.pathname);
+  });
+  t.after(() => { projectPage.resolve(response([project])); full.resolve(response([])); client.stop(); });
+  const result = client.managementIssues(6, { state: 'opened' }, 1, shown.resolve);
+  void result.catch(() => undefined);
+  const preview = await shown.promise;
+  assert.equal(preview.partial, true);
+  assert.deepEqual(preview.items.map(item => item.iid), [1]);
+  projectPage.resolve(response([project]));
+  full.resolve(response([{ ...issue(1), web_url: gitlab + '/team/fixture/-/issues/1' }]));
+  assert.deepEqual((await result).items.map(item => item.iid), [1]);
 });

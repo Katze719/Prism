@@ -3,15 +3,16 @@ import { issueKey, mergePage, pageOf, todoPage } from './model.ts';
 import type { Group, MergeRole } from './model.ts';
 import type { SearchUpdates } from './local-search.ts';
 import type { DirectReader } from './standalone.ts';
-import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData, WorkspacePage } from './workspace-tools.ts';
+import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData, WorkspacePage, WorkspacePlanning } from './workspace-tools.ts';
 import type { GanttSource, NotificationEdit, NotificationSnapshot, WorkspaceAIAction, WorkspaceAIInput } from './workspace-integrations.ts';
 import { workspaceAIPrompt } from './workspace-integrations.ts';
 
 export const desktop = '__TAURI_INTERNALS__' in window;
 export type DesktopMode = 'direct' | 'server';
-type DesktopInfo = { server: string | null; serverSession: boolean };
+type DesktopInfo = { server: string | null };
 let desktopMode: DesktopMode = 'direct';
 const direct = () => desktop && desktopMode === 'direct';
+export const desktopIndexEnabled = () => direct() && import.meta.env.VITE_PRISM_DESKTOP_INDEX !== 'false';
 export const isDemo = !desktop && (import.meta.env.VITE_PRISM_DEMO === 'true' ||
   (import.meta.env.DEV && import.meta.env.MODE !== 'gitlab' && import.meta.env.VITE_PRISM_DEMO !== 'false'));
 
@@ -70,16 +71,19 @@ async function directRead<T>(read: (client: DirectReader) => Promise<T>) {
 
 export const api = {
   desktopInfo: async () => (await import('@tauri-apps/api/core')).invoke<DesktopInfo>('prism_desktop_info'),
-  setDesktopMode: (mode: DesktopMode) => { desktopMode = mode; },
+  prepareDirect: () => { void local().catch(() => undefined); },
+  setDesktopMode: (mode: DesktopMode) => {
+    if (desktopMode === 'direct' && mode === 'server') {
+      void local().then(client => { if (desktopMode === 'server') return client.suspend(); }).catch(() => undefined);
+    }
+    desktopMode = mode;
+  },
   connectDirect: async (url: string, token: string) => (await local()).connect(url, token),
   connectDirectOauth: async (url: string, clientId: string) => (await local()).connectOauth(url, clientId),
   cancelDirectOauth: async () => (await local()).cancelOauth(),
   viewer: async (): Promise<Viewer> => {
     if (!direct()) return isDemo ? (await sample()).viewer() : request('/api/viewer');
-    const value = await (await local()).viewer();
-    if (!value.user) return value;
-    const { invoke } = await import('@tauri-apps/api/core');
-    return { ...value, workspaceAI: await invoke<boolean>('prism_workspace_ai_enabled').catch(() => false) };
+    return (await local()).viewer();
   },
   search: async (q: string, kind: SearchKind | undefined, page: number, updates?: SearchUpdates) =>
     direct() ? directRead(client => client.search(q, kind, page, updates)) :
@@ -115,20 +119,23 @@ export const api = {
     if (direct()) return directRead(client => client.personal(refresh));
     return isDemo ? (await sample()).personal() : request<PersonalOverview>('/api/personal' + params({ refresh: refresh || undefined }));
   },
-  personalIssues: async (page: number, q: string) => {
-    if (direct()) return directRead(client => client.personalPage(page, q));
+  personalIssues: async (page: number, q: string, signal?: AbortSignal) => {
+    if (direct()) return directRead(client => client.personalPage(page, q, signal));
     if (!isDemo) return request<Page<Issue>>('/api/personal/issues' + params({ page, q }));
     return pageOf((await sample()).personal().issues.filter(issue => `${issue.title} ${issue.project} #${issue.iid}`.toLowerCase().includes(q.toLowerCase())), page);
   },
   directGroups: (publish?: (groups: Group[]) => void) => directRead(client => client.groups(publish)),
-  directProjects: (group: number) => directRead(client => client.workspaceProjects(group)),
+  directProjects: (group: number, publish?: (projects: Project[]) => void) => directRead(client => client.workspaceProjects(group, publish)),
   directAssigned: (publish: (value: { items: Issue[]; complete: boolean }) => void) => directRead(async client => {
     const first = await client.assignedPreview();
     if (first.hasMore) publish({ items: first.items, complete: false });
     return { items: await client.assigned(), complete: true };
   }),
   directMentions: () => directRead(client => client.myMentions('pending')),
-  directReviews: () => directRead(async client => (await client.myMerges()).filter(item => item.roles.includes('Review requested'))),
+  directReviews: (publish?: (items: MergeRequest[]) => void) => directRead(async client => {
+    const reviews = (items: MergeRequest[]) => items.filter(item => item.roles.includes('Review requested'));
+    return reviews(await client.myMerges(publish && (items => { const value = reviews(items); if (value.length) publish(value); })));
+  }),
   directTimeline: (kind: 'all' | 'upcoming' | 'activity', page: number, size = 25, q = '') =>
     directRead(client => client.personalTimeline(kind, page, size, q)),
   refreshPersonal: () => directRead(async client => { client.refreshPersonal(); }),
@@ -137,8 +144,11 @@ export const api = {
       client.activityInbox(state, page, q));
     return isDemo ? (await sample()).mentions(view, state, page, q) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page, q }));
   },
-  merges: async (page: number, role?: MergeRole, q = '') => {
-    if (direct()) return directRead(async client => mergePage(await client.myMerges(), page, role, q));
+  merges: async (page: number, role?: MergeRole, q = '', publish?: (items: Page<MergeRequest>) => void) => {
+    if (direct()) return directRead(async client => mergePage(await client.myMerges(page === 1 && publish ? items => {
+      const first = mergePage(items, page, role, q);
+      if (first.items.length) publish({ ...first, partial: true, total: null });
+    } : undefined), page, role, q));
     return isDemo ? (await sample()).merges(page, role, q) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page, role, q }));
   },
   userProfile: async (username: string): Promise<UserProfile | null> =>
@@ -168,8 +178,9 @@ export const api = {
     if (isDemo) return (await sample()).setEpicMember(ref, member, remove);
     await request(`/api/groups/${group}/epics/${refPath(ref)}/members`, remove ? 'DELETE' : 'PUT', member);
   },
-  managementIssues: async (group: number, filters: Filters & { state?: 'opened' | 'closed' }, page: number, publish?: (value: Page<Issue>) => void) => {
-    if (direct()) return directRead(client => client.managementIssues(group, filters, page, publish));
+  managementIssues: async (group: number, filters: Filters & { state?: 'opened' | 'closed' }, page: number,
+    publish?: (value: Page<Issue>) => void, signal?: AbortSignal) => {
+    if (direct()) return directRead(client => client.managementIssues(group, filters, page, publish, signal));
     if (!isDemo) return request<Page<Issue>>(`/api/groups/${group}/issues` + params({ ...filters, page }));
     const { issues } = (await sample()).management(filters);
     return pageOf(issues.filter(issue => !filters.state || issue.state === filters.state), page);
@@ -199,6 +210,8 @@ export const api = {
     }
     return { issues: [...records.values()], projects, sync };
   },
+  workbenchPage: (group: number, page: number, plan: WorkspacePlanning, publish?: (value: WorkspaceData) => void, signal?: AbortSignal) =>
+    directRead(client => client.workbenchPage(group, page, plan, publish, signal)),
   changeWorkspaceIssues: async (group: number, patches: IssueChange[]): Promise<IssueChangeResult[]> =>
     direct() ? directRead(client => client.changeWorkspaceIssues(group, patches)) : isDemo ? (await sample()).changeWorkspaceIssues(patches) :
       request(`/api/groups/${group}/workspace/changes`, 'POST', patches),

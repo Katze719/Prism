@@ -1,5 +1,6 @@
 import { mapLimit } from './concurrency.ts';
 import type { DirectCache } from './direct-cache.ts';
+import type { DesktopIndex } from './desktop-index.ts';
 import { epicMetadata } from './epics.ts';
 import { GitLabError, type GitLabReader, type SearchItem } from './gitlab.ts';
 import { SearchCatalog, type Candidates, type IndexedDocument, type SearchQuery, type WorkerRequest } from './local-search-index.ts';
@@ -46,10 +47,13 @@ export class LocalSearch {
   private active = true;
   private retryAt = 0;
   private failed = false;
+  private hasNativeResults = false;
 
   constructor(private readonly client: GitLabReader, private readonly background: GitLabReader,
     private readonly listProjects: () => Promise<Project[]>, private readonly availableProjects: () => Promise<SearchProjects>,
-    private readonly cache?: DirectCache) {
+    private readonly cache?: DirectCache, private readonly reader = (_signal?: AbortSignal) => client,
+    private readonly native?: DesktopIndex) {
+    if (native) return;
     if (typeof Worker === 'undefined') return;
     try {
       this.worker = new Worker(new URL('./local-search-worker.ts', import.meta.url), { type: 'module' });
@@ -78,7 +82,7 @@ export class LocalSearch {
     this.referencePreviews.clear();
   }
 
-  prioritize(projects: Project[]) { this.priority = new Set(projects.map(project => project.id)); }
+  prioritize(projects: Project[]) { this.priority = new Set(projects.map(project => project.id)); this.native?.prioritize(projects); }
 
   invalidate(ref: WorkRef) {
     if (!this.active) return;
@@ -86,6 +90,11 @@ export class LocalSearch {
     this.threads.clear(parentKey(ref));
     this.previews.clear();
     this.referencePreviews.clear(parentKey(ref));
+    if (this.native) {
+      this.native.invalidate(ref);
+      void this.availableProjects().then(scope => this.native?.schedule(scope.projects.filter(project => project.id === ref.projectId), [ref.kind], true)).catch(() => undefined);
+      return;
+    }
     const updated = new Map(this.changes.get(ref.projectId));
     updated.set(itemKey(ref), ref);
     this.changes.set(ref.projectId, updated);
@@ -104,23 +113,36 @@ export class LocalSearch {
   async refresh() { this.schedule(await this.availableProjects(), true); }
 
   async find(query: string, kind: SearchKind | undefined, page: number, { signal, publish }: SearchUpdates = {}): Promise<SearchPage> {
+    const reference = searchReference(query);
+    const canPreview = page === 1 && kind !== 'comment' && (query.length >= 3 || reference);
+    const preview = canPreview && reference?.parent !== 'merge_request' && this.indexes.size === 0 && !this.hasNativeResults ?
+      this.previewRequests(query, kind, signal) : undefined;
+    if (preview) void preview.catch(() => undefined);
     const scope = await this.availableProjects();
     const { projects, complete } = scope;
     signal?.throwIfAborted();
-    this.schedule(scope);
     const offset = (page - 1) * pageSize;
     const byId = new Map(projects.map(project => [project.id, project]));
-    const { items, hasMore } = await this.candidates({ projects: [...byId.keys()], query, kind, offset, pageSize });
+    const native = await this.native?.search(projects, query, kind, offset, pageSize).catch(() => undefined);
+    if (native?.indexed) this.hasNativeResults = true;
+    const { items, hasMore } = native ??
+      (this.native ? { items: [], hasMore: false } : await this.candidates({ projects: [...byId.keys()], query, kind, offset, pageSize }));
     signal?.throwIfAborted();
-    const indexedProjects = projects.filter(project => this.indexes.has(project.id)).length;
-    const state = this.running || !complete ? 'indexing' : this.failed || indexedProjects !== projects.length ? 'partial' : 'ready';
+    const indexedProjects = native?.indexed ?? projects.filter(project => this.indexes.has(project.id)).length;
+    const failed = native?.failed ?? (this.native ? true : this.failed);
+    const state = failed && complete ? 'partial' : this.running || !complete || native?.syncing || indexedProjects !== projects.length ? 'indexing' : 'ready';
     const result = (items: SearchHit[], more = hasMore): SearchPage => ({
       items, total: null, hasMore: more, indexedProjects, totalProjects: projects.length, state,
+      indexStage: native?.commentsPending && complete && indexedProjects === projects.length ? 'comments' :
+        state === 'indexing' ? 'metadata' : undefined,
     });
-    if (!items.length && page === 1 && kind !== 'comment' && state !== 'ready' && (query.length >= 3 || searchReference(query))) {
-      const items = await this.preview(query, kind, byId, signal);
-      return result(this.active ? items : []);
+    if (!items.length && canPreview && state !== 'ready') {
+      try {
+        const items = await this.preview(query, kind, byId, signal, preview);
+        return result(this.active ? items : []);
+      } finally { this.schedule(scope); }
     }
+    this.schedule(scope);
 
     const verified: SearchHit[] = [];
     let next = 0;
@@ -137,22 +159,31 @@ export class LocalSearch {
     return result(this.active ? verified.filter(Boolean) : []);
   }
 
-  private async preview(query: string, kind: SearchKind | undefined, projects: Map<number, Project>, signal?: AbortSignal) {
+  private previewRequests(query: string, kind: SearchKind | undefined, signal?: AbortSignal, projects?: Map<number, Project>) {
     const reference = searchReference(query);
     const selected = parents.filter(parent => (!reference || reference.parent === parent) &&
       (kind === undefined || kind === parent || kind === 'epic' && parent === 'issue'));
-    const pages = await Promise.all(selected.map(async parent => {
+    return Promise.all(selected.map(async parent => {
       try {
-        const items = reference?.parent === 'merge_request' ? await this.previewMerge(reference.iid, [...projects.values()]) :
-          (await this.previews.get(parent + ':' + query, () => this.client.searchPreview(parent, query, reference?.iid))).items;
+        const fetch = () => this.reader(signal).searchPreview(parent, query, reference?.iid);
+        const items = reference?.parent === 'merge_request' ? await this.previewMerge(reference.iid, [...(projects?.values() ?? [])], signal) :
+          (await (signal ? fetch() : this.previews.get(parent + ':' + query, fetch))).items;
         return { parent, items };
       } catch (error) {
-        if (error instanceof GitLabError && [400, 403, 404].includes(error.status)) return { parent, items: [] };
+        if (error instanceof GitLabError && [400, 403, 404, 429].includes(error.status)) {
+          return { parent, items: [], rateLimit: error.status === 429 ? error : undefined };
+        }
         throw error;
       }
     }));
+  }
+
+  private async preview(query: string, kind: SearchKind | undefined, projects: Map<number, Project>, signal?: AbortSignal,
+    pending?: ReturnType<LocalSearch['previewRequests']>) {
+    const reference = searchReference(query);
+    const pages = await (pending ?? this.previewRequests(query, kind, signal, projects));
     signal?.throwIfAborted();
-    return pages.flatMap(({ parent, items }) => items.flatMap(raw => {
+    const hits = pages.flatMap(({ parent, items }) => items.flatMap(raw => {
       const project = projects.get(raw.project_id);
       const url = this.client.link(raw.web_url);
       const type = kindOf(parent, raw);
@@ -160,16 +191,20 @@ export class LocalSearch {
       return [{ updated: raw.updated_at, hit: { kind: type, parent, projectId: project.id, iid: raw.iid, title: raw.title,
         project: project.path, url, noteId: null, snippet: searchSnippet(raw.description ?? '', query) } satisfies SearchHit }];
     })).sort((a, b) => b.updated.localeCompare(a.updated)).slice(0, pageSize).map(item => item.hit);
+    const limited = pages.find(page => page.rateLimit)?.rateLimit;
+    if (!hits.length && limited) throw limited;
+    return hits;
   }
 
-  private async previewMerge(iid: number, projects: Project[]) {
+  private async previewMerge(iid: number, projects: Project[], signal?: AbortSignal) {
     const prioritized = projects.sort((a, b) => Number(this.priority.has(b.id)) - Number(this.priority.has(a.id))).slice(0, 4);
     const items = await Promise.all(prioritized.map(async project => {
       const ref: WorkRef = { kind: 'merge_request', iid, projectId: project.id };
-      const item = await this.referencePreviews.get(parentKey(ref), async () => {
-        try { return await this.client.searchItem(project.id, ref.kind, iid); }
+      const fetch = async () => {
+        try { return await this.reader(signal).searchItem(project.id, ref.kind, iid); }
         catch (error) { if (!denied(error)) throw error; return null; }
-      });
+      };
+      const item = await (signal ? fetch() : this.referencePreviews.get(parentKey(ref), fetch));
       return item && { ...item, project_id: project.id };
     }));
     return items.filter(item => item !== null);
@@ -219,6 +254,7 @@ export class LocalSearch {
   }
 
   private remove(ref: WorkRef, note?: number) {
+    if (this.native) { this.native.remove(ref, note); return; }
     const index = this.indexes.get(ref.projectId);
     const item = index?.items.get(itemKey(ref));
     if (!index || !item || !this.active) return;
@@ -274,6 +310,10 @@ export class LocalSearch {
     if (!complete && !this.discovering) {
       this.discovering = this.listProjects().then(all => this.schedule({ projects: all, complete: true }, false, true))
         .catch(() => undefined).finally(() => { this.discovering = undefined; });
+    }
+    if (this.native) {
+      void this.native.schedule(projects, parents, force).catch(() => undefined);
+      return;
     }
     if (this.running) {
       if (queue && (complete || !this.scanNext?.complete)) this.scanNext = { ...scope, force: force || Boolean(this.scanNext?.force) };

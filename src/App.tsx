@@ -3,17 +3,11 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, desktop, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
-import { ActivityInbox } from './activity-inbox.tsx';
-import { DependencyPanel, ItemDialog, SettingsDialog } from './dialogs.tsx';
-import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, TimelineKind, Todo, Viewer } from './model.ts';
+import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, Project, TimelineKind, Todo, Viewer } from './model.ts';
 import { isOverdue, issueKey, matchesTabQuery, mergeRoles, timelinePage } from './model.ts';
-import { MilestoneDialog, WorkDialog } from './details.tsx';
 import { Dropdown } from './dropdown.tsx';
-import { MilestoneSchedule } from './milestone-schedule.tsx';
-import { CreateEpicDialog, EpicMembers } from './roadmap.tsx';
-import { GlobalSearchDialog } from './search-dialog.tsx';
+import { Modal } from './modal.tsx';
 import { useResource } from './resource.ts';
-import { SignInHelpLauncher } from './sign-in-help.tsx';
 import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TabSearch, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 import { NotificationProvider } from './notification-state.tsx';
@@ -27,6 +21,21 @@ const ProjectDrafts = lazy(() => import('./project-drafts.tsx').then(module => (
 const WorkspaceReports = lazy(() => import('./workspace-report-view.tsx').then(module => ({ default: module.WorkspaceReports })));
 const DependencyGantt = lazy(() => import('./workspace-integrations-view.tsx').then(module => ({ default: module.DependencyGantt })));
 const NotificationProjects = lazy(() => import('./workspace-integrations-view.tsx').then(module => ({ default: module.NotificationProjects })));
+const ActivityInbox = lazy(() => import('./activity-inbox.tsx').then(module => ({ default: module.ActivityInbox })));
+const DependencyPanel = lazy(() => import('./dialogs.tsx').then(module => ({ default: module.DependencyPanel })));
+const ItemDialog = lazy(() => import('./dialogs.tsx').then(module => ({ default: module.ItemDialog })));
+const SettingsDialog = lazy(() => import('./dialogs.tsx').then(module => ({ default: module.SettingsDialog })));
+const MilestoneDialog = lazy(() => import('./details.tsx').then(module => ({ default: module.MilestoneDialog })));
+const WorkDialog = lazy(() => import('./details.tsx').then(module => ({ default: module.WorkDialog })));
+const MilestoneSchedule = lazy(() => import('./milestone-schedule.tsx').then(module => ({ default: module.MilestoneSchedule })));
+const CreateEpicDialog = lazy(() => import('./roadmap.tsx').then(module => ({ default: module.CreateEpicDialog })));
+const EpicMembers = lazy(() => import('./roadmap.tsx').then(module => ({ default: module.EpicMembers })));
+const GlobalSearchDialog = lazy(() => import('./search-dialog.tsx').then(module => ({ default: module.GlobalSearchDialog })));
+const SignInHelp = lazy(() => import('./sign-in-help.tsx').then(module => ({ default: module.SignInHelpLauncher })));
+
+function SignInHelpLauncher(props: React.ComponentProps<typeof SignInHelp>) {
+  return <Suspense fallback={null}><SignInHelp {...props} /></Suspense>;
+}
 
 const personalNav = [
   { id: 'overview', title: 'Overview', icon: LayoutGrid },
@@ -239,10 +248,10 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
   const reviews = useResource(`reviews:${revision}`, api.directReviews, direct && overview);
   const activity = useResource(`timeline:${overview}:${timelineKind}:${page}:${query}:${revision}`,
     () => api.directTimeline(overview ? 'all' : timelineKind, overview ? 1 : page, overview ? 3 : 25, query), direct && (overview || view === 'timeline'));
-  const issues = useResource(`personal-issues:${page}:${query}:${revision}`, () => api.personalIssues(page, query), view === 'issues');
+  const issues = useResource<Page<Issue>>(`personal-issues:${page}:${query}:${revision}`, (_, signal) => api.personalIssues(page, query, signal), view === 'issues');
   const todos = useResource(`personal-${view}:${state}:${page}:${query}:${revision}`,
     () => api.todos('mentions', state, page, query), view === 'mentions');
-  const merges = useResource(`personal-merges:${mergeRole ?? ''}:${page}:${query}:${revision}`, () => api.merges(page, mergeRole, query), view === 'merges');
+  const merges = useResource<Page<MergeRequest>>(`personal-merges:${mergeRole ?? ''}:${page}:${query}:${revision}`, publish => api.merges(page, mergeRole, query, publish), view === 'merges');
   const data = personal.data;
   const overviewIssues = direct ? assigned.data?.items : data?.issues;
   const completeIssues = assigned.data?.complete ? assigned.data.items : undefined;
@@ -329,7 +338,8 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
     </div>
     <ErrorNotice error={merges.error} retry={merges.reload} /><Card title="Open merge requests" icon={GitPullRequest}>
       {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} emptyTitle={mergeRole || query ? 'No matching merge requests' : undefined} />
-        <Pager page={page} data={merges.data} onPage={setPage} /></> : !merges.error && <Pending />}
+        {merges.data.partial ? <p className="loading-inline" role="status">Checking for more merge requests…</p> :
+          <Pager page={page} data={merges.data} onPage={setPage} />}</> : !merges.error && <Pending />}
     </Card></>;
 
   const timelineError = direct ? activity.error : personal.error;
@@ -395,16 +405,23 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
   const key = `${group.id}:${JSON.stringify(filters)}:${revision}`;
   const needsOverview = view !== 'milestones' && !(direct && view === 'roadmap');
   const data = useResource<ManagementOverview>(key, publish => api.management(group.id, filters, false, publish), needsOverview);
-  const projectOptions = useResource(`projects:${group.id}:${revision}`, () => api.directProjects(group.id), Boolean(direct) && view === 'roadmap');
+  const projectOptions = useResource<Project[]>(`projects:${group.id}:${revision}`, publish => api.directProjects(group.id, publish), Boolean(direct) && view !== 'milestones');
+  const projectsPending = !projectOptions.data && !projectOptions.error;
   const milestoneVersion = `${group.id}:${revision}:${milestoneRefresh}`;
   const catalog = useResource(`milestones:${milestoneVersion}`, () => api.milestones(group.id, milestoneRefresh > 0), view === 'milestones');
   const epics = useResource(`epics:${group.id}:${revision}`, () => api.epics(group.id), view === 'overview' || view === 'roadmap');
   const epic = useResource(`epic:${selectedEpic && issueKey(selectedEpic)}:${revision}`, () => api.epic(group.id, selectedEpic!), view === 'roadmap' && Boolean(selectedEpic));
   const hasTable = view === 'sprints' || view === 'dependencies' || view === 'workload' && (filters.assignee !== undefined || Boolean(filters.q));
-  const issues = useResource<Page<Issue>>(`list:${key}:${page}:${showClosed}:${view}`, publish => api.managementIssues(group.id,
-    { ...filters, state: hasTable && !showClosed && ['sprints', 'workload'].includes(view) ? 'opened' : undefined }, page, publish), hasTable);
+  const issues = useResource<Page<Issue>>(`list:${key}:${page}:${showClosed}:${view}`, (publish, signal) => api.managementIssues(group.id,
+    { ...filters, state: hasTable && !showClosed && ['sprints', 'workload'].includes(view) ? 'opened' : undefined }, page, publish, signal), hasTable);
   const requestData = data.reload;
   const requestIssues = issues.reload;
+  const indexing = data.data?.sync.indexed && data.data.sync.state !== 'ready' || issues.data?.partial;
+  useEffect(() => {
+    if (!direct || !indexing) return;
+    const timer = setInterval(() => { if (!document.hidden) { requestData(); requestIssues(); } }, 3500);
+    return () => clearInterval(timer);
+  }, [Boolean(direct), indexing, key, page]);
   useEffect(() => {
     const interval = setInterval(() => {
       if (direct && document.hidden) return;
@@ -447,7 +464,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
     </Title>
     {tabs}
     {view !== 'roadmap' && view !== 'milestones' && <div className="filter-bar">
-      <Dropdown label="Filter by project" caption="Project" value={filters.project ?? ''}
+      <Dropdown label="Filter by project" caption="Project" value={filters.project ?? ''} disabled={Boolean(direct) && projectsPending && !projects.length}
         options={[{ value: '', label: 'All projects' }, ...projects.map(project => ({ value: project.id, label: project.path }))]}
         onChange={project => filter({ project: project || undefined })} />
       <Dropdown label="Filter by assignee" caption="Assignee" value={filters.assignee ?? ''}
@@ -465,9 +482,9 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
     {!overview && !data.error && needsOverview && !hasTable && <Pending />}
     {overview && view === 'overview' && <>
       <div className="stats">
-        <Stat icon={CircleDot} tone="blue" label="Open issues" value={overview.counts.open} detail="Across selected projects" onClick={() => go('sprints')} />
-        <Stat icon={TriangleAlert} tone="orange" label="Overdue" value={overview.counts.overdue} detail="Past their due date" onClick={() => go('workload')} />
-        <Stat icon={Users} tone="purple" label="Unassigned" value={overview.counts.unassigned} detail="Open issues without an owner" onClick={() => go('workload')} />
+        <Stat icon={CircleDot} tone="blue" label="Open issues" value={overview.sync.state === 'loading' ? undefined : overview.counts.open} detail="Across selected projects" onClick={() => go('sprints')} />
+        <Stat icon={TriangleAlert} tone="orange" label="Overdue" value={overview.sync.state === 'loading' ? undefined : overview.counts.overdue} detail="Past their due date" onClick={() => go('workload')} />
+        <Stat icon={Users} tone="purple" label="Unassigned" value={overview.sync.state === 'loading' ? undefined : overview.counts.unassigned} detail="Open issues without an owner" onClick={() => go('workload')} />
         <Stat icon={Layers3} tone="green" label="Epics" value={epics.data?.length} detail="Across the group" onClick={() => go('roadmap')} />
       </div>
       <div className="dashboard-grid">
@@ -510,7 +527,8 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
           onChange={event => { setShowClosed(event.target.checked); setPage(1); }} /> Include closed</label>}>
         <ErrorNotice error={issues.error} retry={issues.reload} />
         {issues.data ? <><IssueTable compact={view === 'dependencies'} issues={issues.data.items} onIssue={view === 'dependencies' ? setSelected : issueAction} />
-          <Pager page={page} data={issues.data} onPage={setPage} /></> : !issues.error && <Pending />}
+          {issues.data.partial ? <p className="loading-inline" role="status">More issues are synchronizing…</p> :
+            <Pager page={page} data={issues.data} onPage={setPage} />}</> : !issues.error && <Pending />}
       </Card>
       {view === 'dependencies' && <Card title="Relationships" icon={Link2}>{selected ? <DependencyPanel key={issueKey(selected)} group={group} issue={selected} onIssue={setSelected} onDevice={Boolean(direct)} /> :
         <Empty icon={Link2} title="Choose an issue" detail="Select an issue to see what it blocks and what it depends on." />}</Card>}
@@ -570,7 +588,8 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const [revision, setRevision] = useState(0);
   const [workspaceExport, setWorkspaceExport] = useState<{ message: string; error: boolean }>();
   const viewerRequest = useRef(0);
-  const groupsResource = useResource<Group[]>(`groups:${viewer?.gitlabUrl}:${viewer?.user?.id}:${revision}`, api.directGroups, direct && Boolean(viewer?.user));
+  const groupsResource = useResource<Group[]>(`groups:${viewer?.gitlabUrl}:${viewer?.user?.id}:${revision}`, api.directGroups,
+    direct && Boolean(viewer?.user) && (current.space === 'management' || current.view === 'board' || dialog === 'settings' || history.length > 0));
 
   const reloadViewer = async () => {
     const request = ++viewerRequest.current;
@@ -704,6 +723,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
         </Suspense>
       </main>
     </div>
+    <Suspense fallback={<Modal title="Loading…" close={() => { setHistory([]); setItem(undefined); setDialog(undefined); }}><Pending /></Modal>}>
     {record && (record.target.kind === 'milestone' ?
       <MilestoneDialog key={JSON.stringify(record.target)} target={record.target} {...detailNavigation} /> :
       <WorkDialog key={JSON.stringify([record.target, record.noteId])} target={record.target} noteId={record.noteId} group={record.group ?? recordGroup}
@@ -715,6 +735,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
       await reloadViewer(); setRevision(n => n + 1);
     }} onLogout={() => void logout()} switchMode={switchMode} />}
     {item && <ItemDialog item={item} close={() => setItem(undefined)} />}
+    </Suspense>
     {workspaceExport && <div className="workspace-export-status"><Notice error={workspaceExport.error}>{workspaceExport.message}</Notice></div>}
   </div></MentionProvider></DesktopNotificationProvider></NotificationProvider>;
 }
@@ -732,9 +753,10 @@ function DesktopApp() {
   const load = async () => {
     setError('');
     try {
+      const preferred = localStorage.getItem('prism-desktop-mode');
+      if (preferred !== 'server') api.prepareDirect();
       const info = await api.desktopInfo();
       setHasServer(Boolean(info.server));
-      const preferred = localStorage.getItem('prism-desktop-mode');
       choose(info.server && preferred === 'server' ? 'server' : 'direct');
     } catch (value) { setError(errorMessage(value)); }
   };

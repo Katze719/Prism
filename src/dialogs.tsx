@@ -1,8 +1,9 @@
-import { AtSign, ChevronRight, CircleDot, ExternalLink, GitPullRequest, KeyRound, Link2, LoaderCircle, LogOut, Monitor, Moon, Palette, Plus, Search, Settings, Sun, Timer, Trash2, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode, RefObject } from 'react';
+import { AtSign, ChevronRight, CircleDot, ExternalLink, GitPullRequest, KeyRound, Link2, LoaderCircle, LogOut, Monitor, Moon, Palette, Plus, Search, Settings, Sun, Timer, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import { api, isDemo, sameIssue } from './api.ts';
 import { Dropdown } from './dropdown.tsx';
+import { Modal } from './modal.tsx';
 import { InlineMentions, PersonMention } from './mentions.tsx';
 import type { Dependency, Group, Issue, IssueRef, MergeRequest, Todo, Viewer } from './model.ts';
 import { issueKey } from './model.ts';
@@ -12,26 +13,6 @@ import { ThemeEditor } from './theme-editor.tsx';
 import { themePresets } from './theme-presets.ts';
 import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
 import { ShortcutSettings } from './workspace-settings.tsx';
-
-export function Modal({ title, close, children, width = '', initialFocus, closeDisabled = false }: {
-  title: string; close: () => void; children: ReactNode; width?: string; initialFocus?: RefObject<HTMLElement | null>; closeDisabled?: boolean;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const dialog = ref.current;
-    dialog?.showModal();
-    initialFocus?.current?.focus({ preventScroll: true });
-    return () => dialog?.close();
-  }, [initialFocus]);
-  return <dialog ref={ref} className={`modal ${width}`} aria-label={title} onCancel={event => {
-    event.stopPropagation(); event.preventDefault(); if (!closeDisabled) close();
-  }} onClick={event => { if (event.target === event.currentTarget && !closeDisabled) close(); }}>
-    <div className="modal-inner">
-      <header><h2>{title}</h2><button className="icon-button" aria-label="Close dialog" onClick={close} disabled={closeDisabled} type="button"><X size={19} /></button></header>
-      {children}
-    </div>
-  </dialog>;
-}
 
 export function ItemDialog({ item, close }: { item: Todo | MergeRequest; close: () => void }) {
   const isTodo = 'author' in item;

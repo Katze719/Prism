@@ -24,6 +24,7 @@ export type RawIssue = {
   state: 'opened' | 'closed'; labels: string[]; assignees?: RawPerson[]; assignee?: RawPerson | null;
   milestone: RawMilestone | null; due_date: string | null; created_at: string; updated_at: string; closed_at: string | null;
   confidential: boolean; moved_to_id?: number | null; references?: { full: string }; description?: string | null; author?: RawPerson;
+  issue_type?: string;
   subscribed?: boolean; user_notes_count?: number;
   time_stats?: { time_estimate: number; total_time_spent: number };
 };
@@ -33,6 +34,9 @@ export type RawMerge = {
   project_id?: number; target_project_id?: number; created_at?: string; state?: WorkState; description?: string | null;
   source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[]; user_notes_count?: number;
 };
+const mergeScopes = { created_by_me: 'Authored', assigned_to_me: 'Assigned', reviews_for_me: 'Review requested' } as const;
+type MergeScope = keyof typeof mergeScopes;
+type MergePreview = Partial<Record<MergeScope, { items: RawMerge[]; hasMore: boolean }>>;
 type RawTodo = {
   id: number; target: { title?: string; name?: string; iid?: number } | null; target_url: string; author?: RawPerson | null;
   project: { id?: number; name: string } | null; group?: { name: string }; action_name: string; state: 'pending' | 'done'; created_at: string;
@@ -135,8 +139,12 @@ export abstract class GitLabReader {
   }
 
   async *batches<T>(path: string, query: Query = {}, keyset = false, size = 100): AsyncGenerator<T[]> {
+    for await (const { items } of this.batchPages<T>(path, query, keyset, size)) yield items;
+  }
+
+  async *batchPages<T>(path: string, query: Query = {}, keyset = false, size = 100, resume?: string) {
     const start = this.url(path, { ...query, per_page: size, ...(keyset ? { pagination: 'keyset' } : { page: 1 }) });
-    let url: URL | undefined = start;
+    let url: URL | undefined = resume ? this.nextBatch(start, new URL(resume), keyset) : start;
     const visited = new Set<string>();
     while (url) {
       if (visited.has(url.href) || url.origin !== this.base.origin || !url.pathname.startsWith(this.apiRoot)) {
@@ -144,39 +152,40 @@ export abstract class GitLabReader {
       }
       visited.add(url.href);
       const { data, response } = await this.http<T[]>(url);
-      yield data;
       const cursorMode = url.searchParams.get('pagination') === 'keyset';
       const { next, nextPage, hasMore } = listHeaders(response, data.length, size, cursorMode);
       if (next) {
-        const link = new URL(next, url);
-        if (link.origin !== start.origin || link.pathname !== start.pathname || link.username || link.password || link.hash) {
-          throw new HttpError(502, 'GitLab returned an invalid pagination link.');
-        }
-        const cursorParams = ['cursor', 'id_after', 'id_before'];
-        const nextUsesCursor = cursorMode && (link.searchParams.get('pagination') === 'keyset' ||
-          cursorParams.some(name => link.searchParams.has(name)));
-        const continuation = nextUsesCursor ? cursorParams : ['page'];
-        const following = new URL(start);
-        if (keyset && !nextUsesCursor) following.searchParams.delete('pagination');
-        let hasPosition = false;
-        // GitLab adds endpoint defaults and route parameters to its links.
-        for (const name of continuation) {
-          const value = link.searchParams.get(name);
-          if (!value) continue;
-          if (name !== 'cursor' && !/^[1-9]\d*$/.test(value)) {
-            throw new HttpError(502, 'GitLab returned an invalid pagination link.');
-          }
-          following.searchParams.set(name, value);
-          hasPosition = true;
-        }
-        if (!hasPosition) throw new HttpError(502, 'GitLab returned an invalid pagination link.');
-        url = following;
-      } else if (!cursorMode && hasMore) {
+        url = this.nextBatch(start, new URL(next, url), cursorMode);
+      } else if ((!cursorMode && hasMore) || nextPage) {
         const page = nextPage ?? Number(url.searchParams.get('page')) + 1;
-        url = new URL(url);
+        url = new URL(start);
+        url.searchParams.delete('pagination');
         url.searchParams.set('page', String(page));
       } else url = undefined;
+      yield { items: data, next: url?.href };
     }
+  }
+
+  private nextBatch(start: URL, link: URL, cursorMode: boolean) {
+    const invalid = () => new HttpError(502, 'GitLab returned an invalid pagination link.');
+    if (link.origin !== start.origin || link.pathname !== start.pathname || link.username || link.password || link.hash) throw invalid();
+    const cursorParams = ['cursor', 'id_after', 'id_before'];
+    const nextUsesCursor = cursorMode && (link.searchParams.get('pagination') === 'keyset' ||
+      cursorParams.some(name => link.searchParams.has(name)));
+    const continuation = nextUsesCursor ? cursorParams : ['page'];
+    const following = new URL(start);
+    if (!nextUsesCursor) following.searchParams.delete('pagination');
+    let hasPosition = false;
+    // Retain the original filters rather than accepting GitLab's endpoint defaults.
+    for (const name of continuation) {
+      const value = link.searchParams.get(name);
+      if (!value) continue;
+      if (name !== 'cursor' && !/^[1-9]\d*$/.test(value)) throw invalid();
+      following.searchParams.set(name, value);
+      hasPosition = true;
+    }
+    if (!hasPosition) throw invalid();
+    return following;
   }
 
   async all<T>(path: string, query: Query = {}, keyset = false) {
@@ -436,8 +445,8 @@ export abstract class GitLabReader {
     });
   }
 
-  async personalMerges(username?: string) {
-    const scopes = { created_by_me: 'Authored', assigned_to_me: 'Assigned', reviews_for_me: 'Review requested' };
+  async personalMerges(username?: string, preview?: Promise<MergePreview | undefined>, publish?: (items: MergeRequest[]) => void,
+    checklistReader: GitLabReader = this) {
     const items = new Map<number, MergeRequest>();
     const query = { state: 'opened', order_by: 'updated_at', sort: 'desc', non_archived: false };
     const add = (raw: RawMerge, role: string) => {
@@ -445,10 +454,12 @@ export abstract class GitLabReader {
       if (!current) items.set(raw.id, this.normalizeMerge(raw, [role]));
       else if (!current.roles.includes(role)) current.roles.push(role);
     };
+    const snapshot = () => [...items.values()].map(item => ({ ...item, roles: [...item.roles].sort() }))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id - a.id);
     const checklist = async () => {
       const handle = (username ?? (await this.user()).username).toLowerCase();
       // Search for candidates, then match the exact pending username in the Markdown section.
-      for await (const batch of this.batches<RawMerge>('merge_requests', { ...query, scope: 'all', search: 'Needs', in: 'description' })) {
+      for await (const batch of checklistReader.batches<RawMerge>('merge_requests', { ...query, scope: 'all', search: 'Needs', in: 'description' })) {
         for (const raw of batch) {
           if (readReviewChecklist(raw.description ?? '').some(entry => !entry.completed && entry.username.toLowerCase() === handle)) {
             add(raw, 'Review requested');
@@ -456,13 +467,24 @@ export abstract class GitLabReader {
         }
       }
     };
-    await Promise.all([checklist(), ...Object.entries(scopes).map(async ([scope, role]) => {
-      for await (const batch of this.batches<RawMerge>('merge_requests', { ...query, scope })) {
-        for (const raw of batch) add(raw, role);
+    const loadRoles = async () => {
+      const first = await preview;
+      if (first) {
+        for (const scope of Object.keys(mergeScopes) as MergeScope[]) {
+          for (const raw of first[scope]?.items ?? []) add(raw, mergeScopes[scope]);
+        }
+        if (items.size) publish?.(snapshot());
       }
-    })]);
-    for (const item of items.values()) item.roles.sort();
-    return [...items.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id - a.id);
+      await Promise.all((Object.keys(mergeScopes) as MergeScope[]).map(async scope => {
+        if (first?.[scope] && !first[scope].hasMore) return;
+        for await (const batch of this.batches<RawMerge>('merge_requests', { ...query, scope })) {
+          for (const raw of batch) add(raw, mergeScopes[scope]);
+          if (items.size) publish?.(snapshot());
+        }
+      }));
+    };
+    await Promise.all([loadRoles(), checklist()]);
+    return snapshot();
   }
 
   async group(id: number): Promise<Pick<Group, 'id' | 'name' | 'path'>> {
@@ -480,10 +502,17 @@ export abstract class GitLabReader {
     }
   }
 
-  async projects(group: Pick<Group, 'id' | 'path'>): Promise<Project[]> {
-    const raw = await this.all<RawProject>(`groups/${group.id}/projects`, { include_subgroups: true, with_shared: false, archived: false, with_issues_enabled: true });
-    return raw.filter(project => !project.archived && project.issues_enabled !== false && project.issues_access_level !== 'disabled' &&
+  async *groupProjectPages(group: Pick<Group, 'id' | 'path'>) {
+    for await (const raw of this.batches<RawProject>(`groups/${group.id}/projects`, {
+      include_subgroups: true, with_shared: false, archived: false, with_issues_enabled: true,
+    })) yield raw.filter(project => !project.archived && project.issues_enabled !== false && project.issues_access_level !== 'disabled' &&
       project.path_with_namespace.startsWith(group.path + '/')).map(asProject);
+  }
+
+  async projects(group: Pick<Group, 'id' | 'path'>): Promise<Project[]> {
+    const projects: Project[] = [];
+    for await (const page of this.groupProjectPages(group)) projects.push(...page);
+    return projects;
   }
 
   async searchProjects() {
@@ -574,6 +603,57 @@ export abstract class GitLabReader {
       scope: 'all', order_by: 'created_at', sort: 'asc',
       updated_after: after, updated_before: before,
     }, parent === 'issue');
+  }
+
+  indexPages(project: number, parent: SearchParent, after: string | undefined, before: string, resume?: string,
+    window?: { start: string; end: string }) {
+    return this.batchPages<SearchItem & (RawIssue | RawMerge)>(itemPath(project, parent), {
+      scope: 'all', order_by: 'created_at', sort: 'asc',
+      updated_after: after, updated_before: before, created_after: window?.start, created_before: window?.end,
+    }, parent === 'issue' && !window, 100, resume);
+  }
+
+  private async desktopQuery<T>(operation: string, variables: object) {
+    const { data } = await this.http<{ data?: T; errors?: unknown[] }>(new URL(this.base.pathname + 'api/graphql', this.base),
+      'POST', { operation, variables });
+    if (!data.data || data.errors?.length) throw new HttpError(400, 'GitLab does not support this GraphQL query.');
+    return data.data;
+  }
+
+  async personalMergePreview(): Promise<MergePreview> {
+    type Node = { id: string; iid: string; title: string; draft: boolean; updatedAt: string; webUrl: string; project: { id: string } };
+    type Connection = { nodes: Node[]; pageInfo: { hasNextPage: boolean } };
+    const { currentUser } = await this.desktopQuery<{ currentUser: {
+      authoredMergeRequests: Connection; assignedMergeRequests: Connection; reviewRequestedMergeRequests: Connection;
+    } | null }>('review_roles', {});
+    if (!currentUser) throw new HttpError(401, 'Your GitLab authorization expired. Sign in again.');
+    const preview = ({ nodes, pageInfo }: Connection) => ({
+      items: nodes.map(node => ({
+        id: Number(node.id.split('/').at(-1)), iid: Number(node.iid), title: node.title, draft: node.draft,
+        updated_at: node.updatedAt, web_url: node.webUrl, project_id: Number(node.project.id.split('/').at(-1)),
+      })),
+      hasMore: pageInfo.hasNextPage,
+    });
+    return {
+      created_by_me: preview(currentUser.authoredMergeRequests),
+      assigned_to_me: preview(currentUser.assignedMergeRequests),
+      reviews_for_me: preview(currentUser.reviewRequestedMergeRequests),
+    };
+  }
+
+  async indexMergeCursor(project: Project, after: string | undefined, before: string, cursor?: string) {
+    type Node = { iid: string; title: string; description: string | null; webUrl: string; updatedAt: string; userNotesCount: number };
+    const result = await this.desktopQuery<{ project: { mergeRequests: {
+      nodes: Node[]; pageInfo: { hasNextPage: boolean; endCursor: string | null };
+    } } | null }>('index_merges', { path: project.path, cursor, after, before });
+    if (!result.project) throw new HttpError(404, 'This project is unavailable.');
+    const { nodes, pageInfo } = result.project.mergeRequests;
+    if (pageInfo.hasNextPage && (!pageInfo.endCursor || pageInfo.endCursor === cursor)) {
+      throw new HttpError(502, 'GitLab returned an invalid merge request cursor.');
+    }
+    return { items: nodes.map(node => ({ iid: Number(node.iid), title: node.title, description: node.description,
+      web_url: node.webUrl, updated_at: node.updatedAt, user_notes_count: node.userNotesCount })),
+    next: pageInfo.hasNextPage ? pageInfo.endCursor ?? undefined : undefined };
   }
 
   searchPreview(parent: SearchParent, query: string, iid?: number) {
@@ -859,6 +939,16 @@ export abstract class GitLabReader {
       ...response, total: items.length === response.items.length ? response.total : null,
       items,
     };
+  }
+
+  managementPreview(group: number, project: number | undefined, state: Issue['state'] | undefined, q: string | undefined, assignee?: number) {
+    const path = project ? `projects/${project}/issues` : group ? `groups/${group}/issues` : 'issues';
+    const iid = q?.match(/^#(\d+)$/)?.[1];
+    return this.page<RawIssue>(path, {
+      scope: 'all', state, issue_type: 'issue', non_archived: group ? true : undefined,
+      assignee_id: assignee === 0 ? 'None' : assignee, order_by: 'updated_at', sort: 'desc',
+      ...(iid ? { 'iids[]': iid } : { search: q, in: q ? 'title' : undefined }),
+    }, 1);
   }
 
   async groupOpenRefs(group: number, type: 'Issue' | 'MergeRequest') {

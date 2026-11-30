@@ -6,6 +6,8 @@ import { createPortal } from 'react-dom';
 type Value = string | number;
 type DropdownOption<T extends Value> = { value: T; label: string };
 type Menu = { container: HTMLElement; style: CSSProperties };
+const rowHeight = 36;
+const renderRows = 24;
 
 function positionMenu(trigger: HTMLElement, container: HTMLElement): Menu | null {
   const rect = trigger.getBoundingClientRect();
@@ -40,6 +42,10 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
   const typeahead = useRef({ text: '', at: 0 });
   const [menu, setMenu] = useState<Menu | null>(null);
   const [active, setActive] = useState(0);
+  const [scrollRow, setScrollRow] = useState(0);
+  const virtual = options.length > 100;
+  const first = virtual ? Math.min(Math.max(0, scrollRow - 6), options.length - renderRows) : 0;
+  const end = virtual ? Math.min(options.length, first + renderRows) : options.length;
   const selected = options.findIndex(option => option.value === value);
   const highlighted = Math.min(active, options.length - 1);
   const container = menu?.container;
@@ -48,6 +54,7 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
     if (!button || button.matches(':disabled')) return;
     button.focus({ preventScroll: true });
     setActive(index < 0 ? 0 : index);
+    setScrollRow(Math.max(0, index));
     setMenu(positionMenu(button, button.closest('dialog') ?? document.body));
   };
   const close = () => {
@@ -85,13 +92,15 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
 
   useLayoutEffect(() => {
     const list = popup.current;
-    const option = list?.children[highlighted] as HTMLElement | undefined;
-    if (!list || !option) return;
-    if (option.offsetTop < list.scrollTop) list.scrollTop = option.offsetTop;
-    else if (option.offsetTop + option.offsetHeight > list.scrollTop + list.clientHeight) {
-      list.scrollTop = option.offsetTop + option.offsetHeight - list.clientHeight;
-    }
-  }, [container, highlighted]);
+    if (!list || highlighted < 0) return;
+    const option = virtual ? undefined : list.children[highlighted] as HTMLElement | undefined;
+    const top = virtual ? highlighted * rowHeight : option?.offsetTop;
+    if (top === undefined) return;
+    const bottom = top + (option?.offsetHeight ?? rowHeight);
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+    if (virtual) setScrollRow(Math.floor(list.scrollTop / rowHeight));
+  }, [container, highlighted, virtual]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const { key } = event;
@@ -135,7 +144,7 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
   return <>
     <button ref={trigger} type="button" role="combobox" className={`dropdown-trigger${className ? ' ' + className : ''}`}
       aria-label={label} aria-haspopup="listbox" aria-expanded={Boolean(menu)} aria-controls={menu ? id : undefined}
-      aria-activedescendant={menu && highlighted >= 0 ? `${id}-${highlighted}` : undefined}
+      aria-activedescendant={menu && highlighted >= first && highlighted < end ? `${id}-${highlighted}` : undefined}
       disabled={disabled || !options.length} onClick={() => menu ? close() : open(selected)}
       onBlur={event => { if (event.relatedTarget) close(); }} onKeyDown={onKeyDown}>
       {icon}
@@ -145,13 +154,21 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
     </button>
     {name && <input type="hidden" name={name} value={value ?? ''} disabled={disabled || !options.length} />}
     {menu && createPortal(
-      <ul ref={popup} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={menu.style}>
-        {options.map((option, index) => <li id={`${id}-${index}`} key={option.value} role="option"
-          aria-selected={index === selected} data-active={index === highlighted}
-          onPointerMove={event => { if (event.pointerType !== 'touch') setActive(index); }}
-          onMouseDown={event => event.preventDefault()} onClick={() => choose(index)}>
-          <span>{option.label}</span>{index === selected && <Check size={15} aria-hidden="true" />}
-        </li>)}
+      <ul ref={popup} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={menu.style}
+        onScroll={virtual ? event => setScrollRow(Math.floor(event.currentTarget.scrollTop / rowHeight)) : undefined}>
+        {first > 0 && <li role="presentation" aria-hidden="true" style={{ height: first * rowHeight }} />}
+        {options.slice(first, end).map((option, relative) => {
+          const index = first + relative;
+          return <li id={`${id}-${index}`} key={option.value} role="option"
+            aria-selected={index === selected} aria-posinset={index + 1} aria-setsize={options.length}
+            className={virtual ? 'dropdown-virtual-row' : undefined} style={virtual ? { height: rowHeight } : undefined} title={virtual ? option.label : undefined}
+            data-active={index === highlighted}
+            onPointerMove={event => { if (event.pointerType !== 'touch') setActive(index); }}
+            onMouseDown={event => event.preventDefault()} onClick={() => choose(index)}>
+            <span>{option.label}</span>{index === selected && <Check size={15} aria-hidden="true" />}
+          </li>;
+        })}
+        {end < options.length && <li role="presentation" aria-hidden="true" style={{ height: (options.length - end) * rowHeight }} />}
       </ul>, menu.container)}
   </>;
 }

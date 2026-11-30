@@ -1,7 +1,7 @@
-import type { Issue, IssueRef, ManagementOverview, Milestone, Project } from './model.ts';
+import type { Issue, IssueRef, ManagementOverview, Milestone, Page, Project } from './model.ts';
 import { issueKey, matchesTabQuery } from './model.ts';
 
-export type WorkspaceData = { issues: Issue[]; projects: Project[]; sync: ManagementOverview['sync'] };
+export type WorkspaceData = { issues: Issue[]; projects: Project[]; sync: ManagementOverview['sync']; page?: Page<Issue> };
 export type WorkspacePage = Omit<WorkspaceData, 'issues'> & { issues: Issue[]; hasMore: boolean };
 export type IssueChange = IssueRef & {
   expectedUpdatedAt: string;
@@ -63,6 +63,31 @@ export function matchesWorkspace(issue: Issue, filters: WorkspaceFilters) {
     matchesTabQuery(filters.q, issue.title, issue.project, `#${issue.iid}`) &&
     (!filters.labels.length || (filters.anyLabel ? filters.labels.some(label => hasLabel(issue, label)) :
       filters.labels.every(label => hasLabel(issue, label))));
+}
+
+export type WorkspacePlanning = {
+  filters: WorkspaceFilters;
+  mode: 'all' | 'assign' | 'milestone' | 'time' | 'complete' | 'feedback';
+  completedSince?: string;
+  recent: string[];
+  lane?: 'open' | 'progress' | 'closed';
+};
+
+export function matchesPlanning(issue: Issue, plan: WorkspacePlanning) {
+  if (!matchesWorkspace(issue, plan.filters)) return false;
+  const open = issue.state === 'opened';
+  if (plan.lane === 'open' && (!open || hasLabel(issue, 'In progress'))) return false;
+  if (plan.lane === 'progress' && (!open || !hasLabel(issue, 'In progress'))) return false;
+  if (plan.lane === 'closed' && open) return false;
+  switch (plan.mode) {
+    case 'assign': return open && !issue.assignees.length;
+    case 'milestone': return open && !issue.milestone;
+    case 'time': return Boolean(issue.assignees.length) && (Boolean(plan.filters.state) || open) && !issue.time?.estimate;
+    case 'complete': return !open && (!hasLabel(issue, 'Completed') || plan.recent.includes(issueKey(issue)) ||
+      Boolean(plan.completedSince && issue.closedAt && issue.closedAt >= plan.completedSince));
+    case 'feedback': return hasLabel(issue, 'Feedback');
+    case 'all': return !issue.epic;
+  }
 }
 
 const units = { w: 144_000, d: 28_800, h: 3600, m: 60, s: 1 };

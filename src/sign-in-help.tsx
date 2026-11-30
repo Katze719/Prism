@@ -1,7 +1,7 @@
 import { BookOpen, Maximize2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Modal } from './dialogs.tsx';
+import { Modal } from './modal.tsx';
 import tokenGitLab from './assets/sign-in/token-gitlab.png?no-inline';
 import tokenPrism from './assets/sign-in/token-prism.png?no-inline';
 import oauthGitLab from './assets/sign-in/oauth-gitlab.png?no-inline';
