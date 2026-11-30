@@ -14,9 +14,10 @@ const sessionLifetime = '14 days';
 
 export type IndexPart = { viewer: number; projectIds: number[] };
 type TokenType = 'personal' | 'group';
-export type SyncStatus = { projects: number[]; elevated: number[]; updatedAt: string; reconciledAt: string | null; lastError: boolean };
+export const workspaceIndexVersion = 2;
+export type SyncStatus = { projects: number[]; elevated: number[]; updatedAt: string; reconciledAt: string | null; lastError: boolean; dataVersion: number };
 type CredentialRow = { data: string };
-type SyncRow = { project_ids: string[]; elevated_projects: string[]; updated_at: Date; reconciled_at: Date | null; last_error: boolean };
+type SyncRow = { project_ids: string[]; elevated_projects: string[]; updated_at: Date; reconciled_at: Date | null; last_error: boolean; data_version: number };
 type PairRow = { code: string; user_id: string | null };
 
 export class Store {
@@ -85,6 +86,7 @@ export class Store {
         PRIMARY KEY (group_id, viewer_id)
       );
       ALTER TABLE prism_issue_sync ADD COLUMN IF NOT EXISTS elevated_projects bigint[] NOT NULL DEFAULT '{}';
+      ALTER TABLE prism_issue_sync ADD COLUMN IF NOT EXISTS data_version smallint NOT NULL DEFAULT 1;
       CREATE TABLE IF NOT EXISTS prism_issues (
         group_id bigint NOT NULL, viewer_id bigint NOT NULL, project_id bigint NOT NULL,
         iid bigint NOT NULL, issue_id bigint NOT NULL, title text NOT NULL, opened boolean NOT NULL,
@@ -246,15 +248,16 @@ export class Store {
     const result = await client.query<SyncRow>('SELECT * FROM prism_issue_sync WHERE group_id=$1 AND viewer_id=$2', [group, viewer]);
     const row = result.rows[0];
     return row ? { projects: row.project_ids.map(Number), elevated: row.elevated_projects.map(Number),
-      updatedAt: row.updated_at.toISOString(), reconciledAt: row.reconciled_at?.toISOString() ?? null, lastError: row.last_error } : undefined;
+      updatedAt: row.updated_at.toISOString(), reconciledAt: row.reconciled_at?.toISOString() ?? null,
+      lastError: row.last_error, dataVersion: row.data_version } : undefined;
   }
 
   async syncFinished(client: PoolClient, group: number, viewer: number, ids: number[], elevated: number[], timestamp: string, reconciled: boolean) {
-    await client.query(`INSERT INTO prism_issue_sync (group_id,viewer_id,project_ids,updated_at,reconciled_at,last_error,elevated_projects)
-      VALUES ($1,$2,$3,$4,CASE WHEN $5 THEN $4::timestamptz END,false,$6)
+    await client.query(`INSERT INTO prism_issue_sync (group_id,viewer_id,project_ids,updated_at,reconciled_at,last_error,elevated_projects,data_version)
+      VALUES ($1,$2,$3,$4,CASE WHEN $5 THEN $4::timestamptz END,false,$6,$7)
       ON CONFLICT (group_id,viewer_id) DO UPDATE SET project_ids=EXCLUDED.project_ids,updated_at=EXCLUDED.updated_at,
-      reconciled_at=COALESCE(EXCLUDED.reconciled_at,prism_issue_sync.reconciled_at),last_error=false,elevated_projects=EXCLUDED.elevated_projects`,
-      [group, viewer, ids, timestamp, reconciled, elevated]);
+      reconciled_at=COALESCE(EXCLUDED.reconciled_at,prism_issue_sync.reconciled_at),last_error=false,elevated_projects=EXCLUDED.elevated_projects,
+      data_version=EXCLUDED.data_version`, [group, viewer, ids, timestamp, reconciled, elevated, workspaceIndexVersion]);
     await client.query('DELETE FROM prism_issues WHERE group_id=$1 AND viewer_id=$2 AND NOT (project_id=ANY($3::bigint[]))', [group, viewer, ids]);
   }
 
@@ -315,9 +318,10 @@ export class Store {
     } finally { client.release(); }
   }
 
-  private authorized(group: number, parts: IndexPart[], filters: Filters, state?: 'opened' | 'closed') {
+  private authorized(group: number, parts: IndexPart[], filters: Filters, state?: 'opened' | 'closed', includeEpics = false) {
     const args: unknown[] = [group];
-    const where = ['i.group_id=$1', "NOT (i.issue ? 'epic')"];
+    const where = ['i.group_id=$1'];
+    if (!includeEpics) where.push("NOT (i.issue ? 'epic')");
     const access = parts.map(({ viewer, projectIds }) => {
       args.push(viewer, projectIds);
       return `(i.viewer_id=$${args.length - 1} AND i.project_id=ANY($${args.length}::bigint[]))`;
@@ -349,6 +353,13 @@ export class Store {
       ORDER BY i.updated_at DESC,i.project_id,i.iid LIMIT 26 OFFSET $${args.length + 1}`, [...args, (page - 1) * 25]);
     const hasMore = rows.length > 25;
     return { items: rows.slice(0, 25).map(row => row.issue), total: page === 1 && !hasMore ? rows.length : null, hasMore };
+  }
+
+  async workspaceIssues(group: number, parts: IndexPart[], page: number) {
+    const { from, args } = this.authorized(group, parts, {}, undefined, true);
+    const { rows } = await this.pool.query<{ issue: Issue }>(`SELECT i.issue ${from}
+      ORDER BY i.project_id,i.iid LIMIT 501 OFFSET $${args.length + 1}`, [...args, (page - 1) * 500]);
+    return { issues: rows.slice(0, 500).map(row => row.issue), hasMore: rows.length > 500 };
   }
 
   async overview(group: number, parts: IndexPart[], filters: Filters): Promise<Omit<ManagementOverview, 'projects' | 'sync'>> {

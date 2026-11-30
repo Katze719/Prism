@@ -1,8 +1,11 @@
-import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
-import { issueKey, mergePage, pageOf } from './model.ts';
+import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Project, SearchKind, SearchPage, Todo, UserProfile, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
+import { issueKey, mergePage, pageOf, todoPage } from './model.ts';
 import type { Group, MergeRole } from './model.ts';
 import type { SearchUpdates } from './local-search.ts';
 import type { DirectReader } from './standalone.ts';
+import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData, WorkspacePage } from './workspace-tools.ts';
+import type { GanttSource, NotificationEdit, NotificationSnapshot, WorkspaceAIAction, WorkspaceAIInput } from './workspace-integrations.ts';
+import { workspaceAIPrompt } from './workspace-integrations.ts';
 
 export const desktop = '__TAURI_INTERNALS__' in window;
 export type DesktopMode = 'direct' | 'server';
@@ -71,7 +74,13 @@ export const api = {
   connectDirect: async (url: string, token: string) => (await local()).connect(url, token),
   connectDirectOauth: async (url: string, clientId: string) => (await local()).connectOauth(url, clientId),
   cancelDirectOauth: async () => (await local()).cancelOauth(),
-  viewer: async () => direct() ? (await local()).viewer() : isDemo ? (await sample()).viewer() : request<Viewer>('/api/viewer'),
+  viewer: async (): Promise<Viewer> => {
+    if (!direct()) return isDemo ? (await sample()).viewer() : request('/api/viewer');
+    const value = await (await local()).viewer();
+    if (!value.user) return value;
+    const { invoke } = await import('@tauri-apps/api/core');
+    return { ...value, workspaceAI: await invoke<boolean>('prism_workspace_ai_enabled').catch(() => false) };
+  },
   search: async (q: string, kind: SearchKind | undefined, page: number, updates?: SearchUpdates) =>
     direct() ? directRead(client => client.search(q, kind, page, updates)) :
       isDemo ? (await sample()).search(q, kind, page) : request<SearchPage>('/api/search' + params({ q, kind, page })),
@@ -120,17 +129,23 @@ export const api = {
   }),
   directMentions: () => directRead(client => client.myMentions('pending')),
   directReviews: () => directRead(async client => (await client.myMerges()).filter(item => item.roles.includes('Review requested'))),
-  directTimeline: (kind: 'all' | 'upcoming' | 'activity', page: number, size = 25) =>
-    directRead(client => client.personalTimeline(kind, page, size)),
+  directTimeline: (kind: 'all' | 'upcoming' | 'activity', page: number, size = 25, q = '') =>
+    directRead(client => client.personalTimeline(kind, page, size, q)),
   refreshPersonal: () => directRead(async client => { client.refreshPersonal(); }),
-  todos: async (view: 'mentions' | 'inbox', state: 'pending' | 'done', page: number) => {
-    if (direct()) return directRead(async client => view === 'mentions' ? pageOf(await client.myMentions(state), page) : client.inbox(state, page));
-    return isDemo ? (await sample()).mentions(view, state, page) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page }));
+  todos: async (view: 'mentions' | 'inbox', state: 'pending' | 'done', page: number, q = '') => {
+    if (direct()) return directRead(async client => view === 'mentions' ? todoPage(await client.myMentions(state), page, false, q) :
+      q ? todoPage(await client.myTodos(state), page, false, q) : client.inbox(state, page));
+    return isDemo ? (await sample()).mentions(view, state, page, q) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page, q }));
   },
-  merges: async (page: number, role?: MergeRole) => {
-    if (direct()) return directRead(async client => mergePage(await client.myMerges(), page, role));
-    return isDemo ? (await sample()).merges(page, role) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page, role }));
+  merges: async (page: number, role?: MergeRole, q = '') => {
+    if (direct()) return directRead(async client => mergePage(await client.myMerges(), page, role, q));
+    return isDemo ? (await sample()).merges(page, role, q) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page, role, q }));
   },
+  userProfile: async (username: string): Promise<UserProfile | null> =>
+    direct() ? directRead(client => client.userProfile(username)) : isDemo ? (await sample()).userProfile(username) :
+      request('/api/users/profile' + params({ username })),
+  desktopTodos: (since: number) => direct() ? directRead(client => client.desktopTodos(since)) :
+    request<Todo[]>('/api/personal/desktop-notifications' + params({ since })),
   management: async (group: number, filters: Filters, refresh = false, publish?: (value: ManagementOverview) => void): Promise<ManagementOverview> => {
     if (direct()) return directRead(client => client.management(group, filters, refresh, publish));
     if (!isDemo) {
@@ -158,6 +173,66 @@ export const api = {
     if (!isDemo) return request<Page<Issue>>(`/api/groups/${group}/issues` + params({ ...filters, page }));
     const { issues } = (await sample()).management(filters);
     return pageOf(issues.filter(issue => !filters.state || issue.state === filters.state), page);
+  },
+  workspace: async (group: number | undefined, publish?: (value: WorkspaceData) => void): Promise<WorkspaceData> => {
+    if (isDemo) return (await sample()).workspace(group);
+    if (group === undefined) {
+      const issues = direct() ? await directRead(client => client.personalBoardIssues()) : await request<Issue[]>('/api/personal/board');
+      return { issues, projects: [...new Map(issues.map(issue =>
+        [issue.projectId, { id: issue.projectId, name: issue.project, path: issue.project }])).values()],
+        sync: { updatedAt: new Date().toISOString(), state: 'ready', indexed: false } };
+    }
+    if (direct()) return directRead(client => client.workbench(group, publish));
+    const path = `/api/groups/${group}/workspace`;
+    const first = await request<WorkspacePage>(path);
+    const records = new Map(first.issues.map(issue => [issueKey(issue), issue]));
+    const { projects, sync } = first;
+    let more = first.hasMore;
+    for (let page = 2; more; page++) {
+      const next = await request<WorkspacePage>(path + params({ page }));
+      if (next.sync.updatedAt !== sync.updatedAt || next.projects.map(project => project.id).join() !== projects.map(project => project.id).join()) {
+        const partial = { issues: [], projects: next.projects, sync: { ...next.sync, state: 'loading' as const } };
+        return partial;
+      }
+      for (const issue of next.issues) records.set(issueKey(issue), issue);
+      more = next.hasMore;
+    }
+    return { issues: [...records.values()], projects, sync };
+  },
+  changeWorkspaceIssues: async (group: number, patches: IssueChange[]): Promise<IssueChangeResult[]> =>
+    direct() ? directRead(client => client.changeWorkspaceIssues(group, patches)) : isDemo ? (await sample()).changeWorkspaceIssues(patches) :
+      request(`/api/groups/${group}/workspace/changes`, 'POST', patches),
+  createWorkspaceIssue: async (group: number, draft: IssueDraft, recoverOnly: boolean): Promise<{ issue: Issue; warning?: string }> =>
+    direct() ? directRead(client => client.createWorkspaceIssue(group, draft, recoverOnly)) : isDemo ? (await sample()).createWorkspaceIssue(draft, recoverOnly) :
+      request(`/api/groups/${group}/workspace/issues`, 'POST', { draft, recoverOnly }),
+  projectWorkOptions: async (group: number, project: number): Promise<WorkOptions> =>
+    direct() ? directRead(client => client.projectWorkOptions(group, project)) : isDemo ? (await sample()).workEditOptions({ projectId: project, iid: 0, kind: 'issue' }) :
+      request(`/api/groups/${group}/workspace/projects/${project}`),
+  refreshWorkspace: async (group: number | undefined, full: boolean) => {
+    if (isDemo || group === undefined) return;
+    if (direct()) await directRead(client => client.refreshWorkbench(group, full));
+    else await request(`/api/groups/${group}/refresh`, 'POST', { full });
+  },
+  notificationProjects: async (q: string, page: number): Promise<Page<Project & { url: string }>> =>
+    direct() ? directRead(client => client.notificationProjects(q, page)) : isDemo ? (await sample()).notificationProjects(q, page) :
+      request('/api/personal/notification-projects' + params({ q, page })),
+  projectNotification: async (id: number): Promise<NotificationSnapshot> =>
+    direct() ? directRead(client => client.projectNotification(id)) : isDemo ? (await sample()).projectNotification(id) :
+      request(`/api/personal/notification-projects/${id}`),
+  editProjectNotification: async (id: number, edit: NotificationEdit): Promise<NotificationSnapshot> =>
+    direct() ? directRead(client => client.saveProjectNotification(id, edit)) : isDemo ? (await sample()).editProjectNotification(id, edit) :
+      request(`/api/personal/notification-projects/${id}`, 'PUT', edit),
+  workspaceGantt: async (source: GanttSource) =>
+    direct() ? directRead(client => client.workspaceGantt(source)) : isDemo ? (await sample()).workspaceGantt() :
+      request<{ archive: string }>('/api/workspace/gantt' + params(source)),
+  workspaceAI: async (action: WorkspaceAIAction, input: WorkspaceAIInput): Promise<string> => {
+    if (isDemo) return (await sample()).workspaceAI(action, input);
+    if (direct()) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return invoke('prism_workspace_ai', workspaceAIPrompt(action, input));
+    }
+    const response = await request<{ text: string }>('/api/workspace/ai', 'POST', { action, input });
+    return response.text;
   },
   detail: async (ref: IssueRef, group?: number) => {
     if (direct()) return directRead(client => client.detail(ref, group));

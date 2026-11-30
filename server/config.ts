@@ -23,6 +23,9 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
   const gitlabUrl = url(z.string().min(1).parse(env.GITLAB_URL), 'GITLAB_URL');
   const key = Buffer.from(z.string().min(1).parse(env.PRISM_ENCRYPTION_KEY), 'base64');
   if (key.length !== 32) throw new Error('PRISM_ENCRYPTION_KEY must be a base64-encoded 32-byte key.');
+  const workspaceAI = env.PRISM_AI_URL && env.PRISM_AI_API_KEY ? {
+    url: url(env.PRISM_AI_URL, 'PRISM_AI_URL'), key: env.PRISM_AI_API_KEY, model: env.PRISM_AI_MODEL || 'fast-text-model',
+  } : undefined;
   return {
     appUrl, gitlabUrl, key, secure: appUrl.startsWith('https:'),
     gitlabClientId: z.string().min(1).parse(env.GITLAB_CLIENT_ID),
@@ -33,6 +36,7 @@ export function configuration(env: NodeJS.ProcessEnv = process.env) {
     host: env.HOST ?? '127.0.0.1',
     glql: env.PRISM_GLQL_READS === 'true',
     syncConcurrency: z.coerce.number().int().min(1).max(16).parse(env.PRISM_SYNC_CONCURRENCY ?? 4),
+    workspaceAI,
   };
 }
 

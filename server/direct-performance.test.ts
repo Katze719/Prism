@@ -91,6 +91,8 @@ test('personal sections share the viewer, filter mentions, and page the inbox an
   await client.inbox('pending', 1);
   assert.deepEqual(calls.filter(request => request.pathname === '/api/v4/todos' && !request.searchParams.has('action'))
     .map(request => [request.searchParams.get('page'), request.searchParams.get('per_page')]), [['1', '25']]);
+  assert.deepEqual((await client.personalTimeline('activity', 1, 3, 'MENTION')).items.map(item => item.title), ['Mention']);
+  assert.deepEqual((await client.personalTimeline('upcoming', 1, 3, 'mention')).items, []);
   groupPage.resolve(response([]));
   await groups;
 });

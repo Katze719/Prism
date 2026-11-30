@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use reqwest::{Client, Method, Response, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +17,7 @@ pub mod cache;
 pub mod oauth;
 
 const SERVICE: &str = "org.prismworkspace.desktop.gitlab";
+const GANTT_LIMIT: usize = 12_000_000;
 
 #[derive(Default)]
 /// Owns the active GitLab connection and serializes credential changes.
@@ -316,6 +318,17 @@ fn target_url(base: &Url, requested: &str) -> Result<(Url, String), String> {
 
 fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
     let (target, path) = target_url(base, requested)?;
+    if path == "users" {
+        let exact = {
+            let mut query = target.query_pairs();
+            matches!((query.next(), query.next()), (Some((key, name)), None) if key == "username" && valid_username(&name))
+        };
+        return if exact {
+            Ok(target)
+        } else {
+            Err("Invalid GitLab username lookup.".into())
+        };
+    }
     let parts: Vec<_> = path.split('/').collect();
     let list = match parts.as_slice() {
         ["issues" | "todos" | "merge_requests" | "groups" | "projects"] => true,
@@ -326,6 +339,7 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
             "issues" | "merge_requests" | "milestones",
         ] if positive_id(id) => true,
         ["projects", id, "users" | "labels"] if positive_id(id) => true,
+        ["projects", id, "packages"] if positive_id(id) => true,
         [
             "projects",
             id,
@@ -333,7 +347,10 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
             iid,
             "discussions",
         ] if positive_id(id) && positive_id(iid) => true,
-        ["user"] => false,
+        ["user" | "notification_settings"] => false,
+        ["projects", id] if positive_id(id) => false,
+        ["projects" | "groups", id, "notification_settings"] if positive_id(id) => false,
+        parts if package_download(parts) => false,
         ["groups", id] if positive_id(id) => false,
         ["projects" | "groups", id, "members", "all", user]
             if positive_id(id) && positive_id(user) =>
@@ -342,7 +359,7 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
         }
         ["projects", id, "issues" | "merge_requests", iid]
         | ["projects" | "groups", id, "milestones", iid]
-        | ["projects", id, "issues", iid, "links"]
+        | ["projects", id, "issues", iid, "links" | "time_stats"]
             if positive_id(id) && positive_id(iid) =>
         {
             false
@@ -389,11 +406,40 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
                     | "include_ancestors"
                     | "include_ancestor_groups"
                     | "in"
+                    | "package_type"
+                    | "package_name"
             )
     }) {
         return Err("Invalid GitLab read query.".into());
     }
     Ok(target)
+}
+
+fn valid_username(name: &str) -> bool {
+    (1..=255).contains(&name.len())
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+fn package_part(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+fn package_download(parts: &[&str]) -> bool {
+    matches!(parts, ["projects", id, "packages", "generic", name, version, file]
+        if positive_id(id) && package_part(name) && package_part(version) && package_part(file))
 }
 
 fn discussion_id(value: &str) -> bool {
@@ -476,6 +522,9 @@ fn request_url(
 fn allowed_write(method: &Method, path: &str, body: Option<&Value>) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match (method.as_str(), parts.as_slice()) {
+        ("PUT", ["projects", id, "notification_settings"]) if positive_id(id) => {
+            notification_write(body)
+        }
         ("PUT", ["projects", id, "issues", iid]) if positive_id(id) && positive_id(iid) => {
             only_fields(
                 body,
@@ -520,9 +569,17 @@ fn allowed_write(method: &Method, path: &str, body: Option<&Value>) -> bool {
                 ],
             )
         }
-        ("POST", ["projects", id, "issues"]) if positive_id(id) => {
-            only_fields(body, &["title", "description", "due_date"])
-        }
+        ("POST", ["projects", id, "issues"]) if positive_id(id) => only_fields(
+            body,
+            &[
+                "title",
+                "description",
+                "due_date",
+                "assignee_ids",
+                "milestone_id",
+                "labels",
+            ],
+        ),
         ("POST", ["projects", id, "issues", iid, "links"])
             if positive_id(id) && positive_id(iid) =>
         {
@@ -539,8 +596,64 @@ fn allowed_write(method: &Method, path: &str, body: Option<&Value>) -> bool {
         {
             body.is_none()
         }
+        ("POST", ["projects", id, "issues", iid, action])
+            if positive_id(id) && positive_id(iid) =>
+        {
+            issue_action(action, body) || allowed_discussion_write("POST", parts.as_slice(), body)
+        }
         (verb, parts) => allowed_discussion_write(verb, parts, body),
     }
+}
+
+fn issue_action(action: &str, body: Option<&Value>) -> bool {
+    match action {
+        "subscribe" | "unsubscribe" | "reset_time_estimate" => body.is_none(),
+        "time_estimate" | "add_spent_time" => {
+            only_fields(body, &["duration"])
+                && body
+                    .and_then(|value| value.get("duration"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| {
+                        (2..=24).contains(&value.len())
+                            && value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || b"- ms".contains(&byte))
+                    })
+        }
+        _ => false,
+    }
+}
+
+fn notification_write(body: Option<&Value>) -> bool {
+    const EVENTS: &[&str] = &[
+        "approver",
+        "change_reviewer_merge_request",
+        "close_issue",
+        "close_merge_request",
+        "failed_pipeline",
+        "fixed_pipeline",
+        "issue_due",
+        "merge_merge_request",
+        "merge_when_pipeline_succeeds",
+        "moved_project",
+        "new_epic",
+        "new_issue",
+        "new_merge_request",
+        "new_note",
+        "new_release",
+        "push_to_merge_request",
+        "reassign_issue",
+        "reassign_merge_request",
+        "reopen_issue",
+        "reopen_merge_request",
+        "success_pipeline",
+    ];
+    body.and_then(Value::as_object).is_some_and(|fields| {
+        fields.get("level").and_then(Value::as_str) == Some("custom")
+            && fields.iter().all(|(key, value)| {
+                key == "level" || EVENTS.contains(&key.as_str()) && value.is_boolean()
+            })
+    })
 }
 
 fn allowed_discussion_write(verb: &str, path: &[&str], body: Option<&Value>) -> bool {
@@ -604,6 +717,40 @@ async fn authenticated_request(
     })
 }
 
+async fn limited_body(mut response: Response, limit: usize) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read the response.")?
+    {
+        if chunk.len() > limit.saturating_sub(data.len()) {
+            return Err("The response is too large.".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+fn archive_url(target: &Url, base: &Url) -> bool {
+    target_url(base, target.as_str())
+        .is_ok_and(|(_, path)| package_download(&path.split('/').collect::<Vec<_>>()))
+}
+
+async fn archive_body(response: Response) -> Result<Value, String> {
+    let bytes = limited_body(response, GANTT_LIMIT).await?;
+    Ok(serde_json::json!({ "archive": base64::engine::general_purpose::STANDARD.encode(bytes) }))
+}
+
+fn ai_target() -> Option<(Url, String, String)> {
+    let endpoint = instance(&std::env::var("PRISM_AI_URL").ok()?).ok()?;
+    let key = std::env::var("PRISM_AI_API_KEY")
+        .ok()
+        .filter(|value| !value.is_empty())?;
+    let model = std::env::var("PRISM_AI_MODEL").unwrap_or_else(|_| "fast-text-model".to_owned());
+    Some((endpoint.join("chat/completions").ok()?, key, model))
+}
+
 async fn verify(client: &Client, base: &Url, token: &str) -> Result<bool, String> {
     let scope_error = "Use an active personal access token with api or read_api access.";
     let token_url = base
@@ -656,13 +803,62 @@ async fn verify(client: &Client, base: &Url, token: &str) -> Result<bool, String
 pub mod commands {
     use super::{
         AppHandle, ConnectionState, Desktop, DirectInfo, DirectResponse, Method, State, Value,
-        authenticated_request, cache, instance, oauth, request_url, verify,
+        ai_target, archive_body, archive_url, authenticated_request, cache, instance, limited_body,
+        oauth, request_url, verify,
     };
 
     /// Reads the saved connection status. Fails if the active connection cannot be locked.
     #[tauri::command]
     pub async fn prism_direct_info(state: State<'_, Desktop>) -> Result<DirectInfo, String> {
         state.direct.info()
+    }
+
+    /// Reports whether the desktop runtime is configured with an optional workspace AI service.
+    #[tauri::command]
+    pub fn prism_workspace_ai_enabled() -> bool {
+        ai_target().is_some()
+    }
+
+    /// Submits the selected workspace text to the configured AI service.
+    ///
+    /// Fails if the connection is unverified, configuration is missing, or the response is invalid.
+    #[tauri::command]
+    pub async fn prism_workspace_ai(
+        state: State<'_, Desktop>,
+        system: String,
+        user: String,
+    ) -> Result<String, String> {
+        if state
+            .direct
+            .get()?
+            .is_none_or(|connection| connection.verified_user.is_none())
+        {
+            return Err("Connect a GitLab account to continue.".into());
+        }
+        if system.len() > 1024 || user.len() > 320_000 {
+            return Err("The selected workspace text is too large.".into());
+        }
+        let (target, key, model) = ai_target().ok_or("The optional AI service is disabled.")?;
+        let response = state
+            .client
+            .post(target)
+            .bearer_auth(key)
+            .json(&serde_json::json!({ "model": model, "messages": [
+                { "role": "system", "content": system }, { "role": "user", "content": user }
+            ] }))
+            .send()
+            .await
+            .map_err(|_| "The configured AI service did not return a response.")?
+            .error_for_status()
+            .map_err(|_| "The configured AI service did not return a response.")?;
+        let body: Value = serde_json::from_slice(&limited_body(response, 250_000).await?)
+            .map_err(|_| "The configured AI service returned an invalid response.")?;
+        body.pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.chars().take(25_000).collect())
+            .ok_or_else(|| "The configured AI service returned an empty response.".into())
     }
 
     /// Verifies a personal GitLab token and replaces the connection after successful verification.
@@ -727,6 +923,7 @@ pub mod commands {
         )?;
         let identity =
             method == Method::GET && connection.base.join("api/v4/user").as_ref() == Ok(&target);
+        let archive = method == Method::GET && archive_url(&target, &connection.base);
         let connection = match oauth::fresh(&state.direct, &state.client, connection).await {
             Ok(value) => value,
             Err(oauth::RefreshError::Expired) => {
@@ -760,7 +957,9 @@ pub mod commands {
                     .map(|value| (name.to_owned(), value.to_owned()))
             })
             .collect();
-        let body = if response.status().is_success() && status != 204 {
+        let body = if response.status().is_success() && archive {
+            archive_body(response).await?
+        } else if response.status().is_success() && status != 204 {
             response
                 .json()
                 .await
@@ -792,6 +991,36 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assertions report fixture mismatches while URL errors propagate separately"
+    )]
+    fn scopes_workspace_time_notifications_and_packages() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let base = instance("https://gitlab.example.test/company")?;
+        let time = base.join("api/v4/projects/32/issues/4/add_spent_time")?;
+        let duration = serde_json::json!({ "duration": "-60m" });
+        assert!(request_url(&base, time.as_str(), &Method::POST, Some(&duration), true).is_ok());
+        assert!(request_url(&base, time.as_str(), &Method::POST, Some(&duration), false).is_err());
+        let reset = base.join("api/v4/projects/32/issues/4/reset_spent_time")?;
+        assert!(request_url(&base, reset.as_str(), &Method::POST, None, true).is_err());
+
+        let project = base.join("api/v4/projects/32/notification_settings")?;
+        let group = base.join("api/v4/groups/32/notification_settings")?;
+        let change = serde_json::json!({ "level": "custom", "new_release": true });
+        assert!(request_url(&base, group.as_str(), &Method::GET, None, false).is_ok());
+        assert!(request_url(&base, project.as_str(), &Method::PUT, Some(&change), true).is_ok());
+        assert!(request_url(&base, group.as_str(), &Method::PUT, Some(&change), true).is_err());
+
+        let archive =
+            base.join("api/v4/projects/32/packages/generic/project-gantts/12/gantts.zip")?;
+        assert!(request_url(&base, archive.as_str(), &Method::GET, None, false).is_ok());
+        assert!(archive_url(&archive, &base));
+        assert!(request_url(&base, archive.as_str(), &Method::DELETE, None, true).is_err());
+        Ok(())
+    }
 
     #[test]
     #[expect(
@@ -878,6 +1107,7 @@ mod tests {
         assert_eq!(base.as_str(), "https://gitlab.example.test/company/");
         for path in [
             "user",
+            "users?username=17000358",
             "issues?scope=assigned_to_me&page=2",
             "merge_requests?scope=reviews_for_me",
             "todos?state=done",
@@ -903,6 +1133,10 @@ mod tests {
             "https://gitlab.example.test/company/api/v4/personal_access_tokens/self",
             "https://gitlab.example.test/company/api/v4/issues?access_token=example",
             "https://user@gitlab.example.test/company/api/v4/user",
+            "https://gitlab.example.test/company/api/v4/users",
+            "https://gitlab.example.test/company/api/v4/users?search=alice",
+            "https://gitlab.example.test/company/api/v4/users?username=alice&username=bob",
+            "https://gitlab.example.test/company/api/v4/users?username=group%2Falice",
         ] {
             assert!(read_url(&base, url).is_err(), "{url}");
         }

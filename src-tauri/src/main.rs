@@ -6,8 +6,11 @@ use serde_json::{Value, json};
 use std::{env, sync::Mutex, time::Duration};
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
+
+mod workspace_export;
 use url::Url;
 
+mod desktop_notifications;
 mod direct;
 
 struct Desktop {
@@ -368,12 +371,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
         .manage(Desktop::new()?)
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| desktop_notifications::setup(app))
         .invoke_handler(tauri::generate_handler![
             prism_desktop_info,
             direct::commands::prism_direct_info,
             direct::commands::prism_direct_connect,
             direct::commands::prism_direct_disconnect,
             direct::commands::prism_direct_request,
+            direct::commands::prism_workspace_ai_enabled,
+            direct::commands::prism_workspace_ai,
+            workspace_export::prism_save_workspace_export,
             direct::cache::prism_direct_cache,
             direct::oauth::commands::prism_direct_oauth,
             direct::oauth::commands::prism_direct_cancel_oauth,
@@ -381,6 +389,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             server_commands::prism_login,
             server_commands::prism_poll_login,
             prism_forget_session,
+            desktop_notifications::prism_send_notification,
             prism_open_link
         ])
         .run(tauri::generate_context!())?;

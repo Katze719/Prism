@@ -1,11 +1,11 @@
-import { Activity, AtSign, Bell, CalendarDays, ChevronDown, ChevronRight, CircleDot, CircleHelp, Code2, GitPullRequest, Inbox, Layers3, LayoutGrid, Link2, ListTodo, LoaderCircle, Menu, Plus, RefreshCw, Search, Settings, TriangleAlert, Users } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { Activity, AtSign, Bell, CalendarDays, ChevronDown, ChevronRight, CircleDot, CircleHelp, Code2, Columns3, GitPullRequest, Inbox, Layers3, LayoutGrid, Link2, ListTodo, LoaderCircle, Menu, Plus, RefreshCw, Search, Settings, TriangleAlert, Users } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, desktop, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
 import { DependencyPanel, ItemDialog, SettingsDialog } from './dialogs.tsx';
-import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, Todo, Viewer } from './model.ts';
-import { isOverdue, issueKey, mergeRoles } from './model.ts';
+import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, TimelineKind, Todo, Viewer } from './model.ts';
+import { isOverdue, issueKey, matchesTabQuery, mergeRoles, timelinePage } from './model.ts';
 import { MilestoneDialog, WorkDialog } from './details.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { MilestoneSchedule } from './milestone-schedule.tsx';
@@ -13,15 +13,29 @@ import { CreateEpicDialog, EpicMembers } from './roadmap.tsx';
 import { GlobalSearchDialog } from './search-dialog.tsx';
 import { useResource } from './resource.ts';
 import { SignInHelpLauncher } from './sign-in-help.tsx';
-import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
+import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TabSearch, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
+import { usePreference, useRefreshShortcut } from './workspace-state.ts';
+import { NotificationProvider } from './notification-state.tsx';
+import { DesktopNotificationProvider, DesktopNotificationSettings } from './desktop-notifications.tsx';
+import { MentionProvider } from './mentions.tsx';
+import { defaultShortcuts, preferenceKey, shortcutChord, tableScale } from './workspace-shortcuts.ts';
+
+const PersonalBoard = lazy(() => import('./workspace-views.tsx').then(module => ({ default: module.PersonalBoard })));
+const WorkPlanning = lazy(() => import('./workspace-views.tsx').then(module => ({ default: module.WorkPlanning })));
+const ProjectDrafts = lazy(() => import('./project-drafts.tsx').then(module => ({ default: module.ProjectDrafts })));
+const WorkspaceReports = lazy(() => import('./workspace-report-view.tsx').then(module => ({ default: module.WorkspaceReports })));
+const DependencyGantt = lazy(() => import('./workspace-integrations-view.tsx').then(module => ({ default: module.DependencyGantt })));
+const NotificationProjects = lazy(() => import('./workspace-integrations-view.tsx').then(module => ({ default: module.NotificationProjects })));
 
 const personalNav = [
   { id: 'overview', title: 'Overview', icon: LayoutGrid },
   { id: 'issues', title: 'My Issues', icon: CircleDot },
+  { id: 'board', title: 'Work Item Board', icon: Columns3 },
   { id: 'mentions', title: 'My Mentions', icon: AtSign },
   { id: 'merges', title: 'Merge Requests', icon: GitPullRequest },
   { id: 'timeline', title: 'My Timeline', icon: CalendarDays },
   { id: 'inbox', title: 'Activity Inbox', icon: Inbox },
+  { id: 'notifications', title: 'GitLab Notifications', icon: Bell },
 ] as const;
 
 const managementNav = [
@@ -36,14 +50,17 @@ const managementNav = [
 
 type Space = 'personal' | 'management';
 type View = typeof personalNav[number]['id'] | typeof managementNav[number]['id'];
-type Location = { space: Space; view: View };
+type Location = { space: Space; view: View; mergeRole?: MergeRole };
 const navigation = (space: Space) => space === 'personal' ? personalNav : managementNav;
 const spaceTitle = (space: Space) => space === 'personal' ? 'Personal' : 'Management';
 
 function readLocation(): Location {
-  const [spaceHash, viewHash] = location.hash.slice(1).split('/');
+  const [path, query] = location.hash.slice(1).split('?');
+  const [spaceHash, viewHash] = path.split('/');
   const space: Space = spaceHash === 'management' ? 'management' : 'personal';
-  return { space, view: navigation(space).find(item => item.id === viewHash)?.id ?? 'overview' };
+  const view = navigation(space).find(item => item.id === viewHash)?.id ?? 'overview';
+  const role = new URLSearchParams(query).get('role');
+  return { space, view, mergeRole: view === 'merges' ? mergeRoles.find(item => item === role) : undefined };
 }
 
 function Title({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) {
@@ -188,32 +205,36 @@ type ShowIssue = (issue: Issue, group?: Group) => void;
 type ShowItem = (item: Todo | MergeRequest) => void;
 type ShowRecord = (target: DetailRef, noteId?: number) => void;
 
-function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct }: {
+function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onRecord, revision, direct }: {
   view: View; user: Person; go: (view: View) => void; onIssue: ShowIssue; onItem: ShowItem; onRecord: ShowRecord; revision: number; direct: boolean;
+  mergeRole?: MergeRole; onMergeRole: (role?: MergeRole) => void;
 }) {
-  const [page, setPage] = useState(1);
+  const [paging, setPaging] = useState({ page: 1, role: mergeRole });
+  const page = paging.role === mergeRole ? paging.page : 1;
+  const setPage = (page: number) => setPaging({ page, role: mergeRole });
   const [draft, setDraft] = useState('');
   const [query, setQuery] = useState('');
   const [state, setState] = useState<'pending' | 'done'>('pending');
-  const [mergeRole, setMergeRole] = useState<MergeRole>();
-  const [timelineKind, setTimelineKind] = useState<'all' | 'upcoming' | 'activity'>('all');
+  const [timelineKind, setTimelineKind] = useState<TimelineKind>('all');
   const [refreshError, setRefreshError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   useEffect(() => {
-    const timer = setTimeout(() => { setPage(1); setQuery(draft.trim()); }, 200);
+    const next = draft.trim();
+    if (next === query) return;
+    const timer = setTimeout(() => { setPaging({ page: 1, role: mergeRole }); setQuery(next); }, 200);
     return () => clearTimeout(timer);
-  }, [draft]);
+  }, [draft, query, mergeRole]);
   const overview = view === 'overview';
   const personal = useResource(`personal:${revision}`, () => api.personal(), !direct && (overview || view === 'timeline'));
   const assigned = useResource<{ items: Issue[]; complete: boolean }>(`assigned:${revision}`, api.directAssigned, direct && overview);
   const mentions = useResource(`mentions:${revision}`, api.directMentions, direct && overview);
   const reviews = useResource(`reviews:${revision}`, api.directReviews, direct && overview);
-  const activity = useResource(`timeline:${overview}:${timelineKind}:${page}:${revision}`,
-    () => api.directTimeline(overview ? 'all' : timelineKind, overview ? 1 : page, overview ? 3 : 25), direct && (overview || view === 'timeline'));
+  const activity = useResource(`timeline:${overview}:${timelineKind}:${page}:${query}:${revision}`,
+    () => api.directTimeline(overview ? 'all' : timelineKind, overview ? 1 : page, overview ? 3 : 25, query), direct && (overview || view === 'timeline'));
   const issues = useResource(`personal-issues:${page}:${query}:${revision}`, () => api.personalIssues(page, query), view === 'issues');
-  const todos = useResource(`personal-${view}:${state}:${page}:${revision}`,
-    () => api.todos(view === 'mentions' ? 'mentions' : 'inbox', state, page), view === 'mentions' || view === 'inbox');
-  const merges = useResource(`personal-merges:${mergeRole ?? ''}:${page}:${revision}`, () => api.merges(page, mergeRole), view === 'merges');
+  const todos = useResource(`personal-${view}:${state}:${page}:${query}:${revision}`,
+    () => api.todos(view === 'mentions' ? 'mentions' : 'inbox', state, page, query), view === 'mentions' || view === 'inbox');
+  const merges = useResource(`personal-merges:${mergeRole ?? ''}:${page}:${query}:${revision}`, () => api.merges(page, mergeRole, query), view === 'merges');
   const data = personal.data;
   const overviewIssues = direct ? assigned.data?.items : data?.issues;
   const completeIssues = assigned.data?.complete ? assigned.data.items : undefined;
@@ -225,10 +246,12 @@ function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct 
     try {
       if (direct) { await api.refreshPersonal(); assigned.reload(); mentions.reload(); reviews.reload(); activity.reload(); }
       else { await api.personal(true); personal.reload(); }
+      issues.reload(); todos.reload(); merges.reload();
     }
     catch (error) { setRefreshError(errorMessage(error)); }
     finally { setRefreshing(false); }
   };
+  useRefreshShortcut(() => { if (!refreshing) void refresh(); });
   if (overview) return <>
     <Title title={`Welcome back, ${user.name.split(' ')[0]}`} detail="Here’s what needs your attention across GitLab.">
       <div className="date-chip"><CalendarDays size={16} />{fullDate.format(new Date())}</div>
@@ -240,7 +263,7 @@ function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct 
       <div className="stats">
         <Stat icon={CircleDot} tone="blue" label="Assigned to me" value={direct ? completeIssues?.length : data?.counts.issues} detail="Open issues" onClick={() => go('issues')} />
         <Stat icon={AtSign} tone="purple" label="New mentions" value={direct ? mentions.data?.length : data?.counts.mentions} detail="Pending GitLab To-dos" onClick={() => go('mentions')} />
-        <Stat icon={GitPullRequest} tone="green" label="Review requests" value={direct ? reviews.data?.length : data?.counts.reviews} detail="Open merge requests" onClick={() => go('merges')} />
+        <Stat icon={GitPullRequest} tone="green" label="Review requests" value={direct ? reviews.data?.length : data?.counts.reviews} detail="Open merge requests" onClick={() => onMergeRole('Review requested')} />
         <Stat icon={TriangleAlert} tone="orange" label="Overdue" value={direct ? completeIssues?.filter(issue => isOverdue(issue)).length : data?.counts.overdue} detail="Issues past their due date" onClick={() => go('timeline')} />
       </div>
       <div className="dashboard-grid">
@@ -258,7 +281,7 @@ function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct 
           <ErrorNotice error={activity.error} retry={activity.reload} />
           {overviewTimeline ? <Timeline items={overviewTimeline.slice(0, 3)} onNavigate={onRecord} /> : !activity.error && <Pending />}
         </Card>
-        <Card title="Review Queue" icon={GitPullRequest} action={<TextLink onClick={() => go('merges')}>View all</TextLink>}>
+        <Card title="Review Queue" icon={GitPullRequest} action={<TextLink onClick={() => onMergeRole('Review requested')}>View all review requests</TextLink>}>
           <ErrorNotice error={reviews.error} retry={reviews.reload} />
           {overviewReviews ? <MRList items={overviewReviews.slice(0, 2)} onMerge={onItem} /> : !reviews.error && <Pending />}
         </Card>
@@ -268,7 +291,7 @@ function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct 
 
   if (view === 'issues') return <><Title title="My Issues" detail="Open issues assigned to you across GitLab." />
     <ErrorNotice error={issues.error} retry={issues.reload} /><Card title="Assigned to me" icon={CircleDot}
-      action={<label className="search-input inline"><Search size={16} /><input placeholder="Find an issue" aria-label="Filter my issues" value={draft} onChange={event => setDraft(event.target.value)} /></label>}>
+      action={<TabSearch label="Search my issues" value={draft} onChange={setDraft} />}>
       {issues.data ? <><IssueTable issues={issues.data.items} onIssue={onIssue} /><Pager page={page} data={issues.data} onPage={setPage} /></> : !issues.error && <Pending />}
     </Card></>;
 
@@ -276,31 +299,43 @@ function Personal({ view, user, go, onIssue, onItem, onRecord, revision, direct 
     const mentions = view === 'mentions';
     return <><Title title={mentions ? 'My Mentions' : 'Activity Inbox'} detail={mentions ? 'Mentions available in your GitLab To-do history.' : 'GitLab To-dos that need your attention.'} />
       <ErrorNotice error={todos.error} retry={todos.reload} />
-      <Card title={mentions ? 'Mentions' : 'To-dos'} icon={mentions ? AtSign : Inbox} action={<div className="segments" aria-label="To-do status">
-        {(['pending', 'done'] as const).map(status => <button key={status} type="button" aria-pressed={state === status} onClick={() => { setState(status); setPage(1); }}>{status === 'pending' ? 'Pending' : 'Done'}</button>)}
+      <Card title={mentions ? 'Mentions' : 'To-dos'} icon={mentions ? AtSign : Inbox} action={<div className="table-actions">
+        <TabSearch label={mentions ? 'Search mentions' : 'Search to-dos'} value={draft} onChange={setDraft} />
+        <div className="segments" role="group" aria-label="To-do status">
+          {(['pending', 'done'] as const).map(status => <button key={status} type="button" aria-pressed={state === status} onClick={() => { setState(status); setPage(1); }}>{status === 'pending' ? 'Pending' : 'Done'}</button>)}
+        </div>
       </div>}>
-        {todos.data ? <><TodoList items={todos.data.items} onTodo={onItem} /><Pager page={page} data={todos.data} onPage={setPage} /></> : !todos.error && <Pending />}
+        {todos.data ? <><TodoList items={todos.data.items} onTodo={onItem} emptyTitle={query ? (mentions ? 'No matching mentions' : 'No matching to-dos') : undefined} />
+          <Pager page={page} data={todos.data} onPage={setPage} /></> : !todos.error && <Pending />}
       </Card></>;
   }
 
   if (view === 'merges') return <><Title title="Merge Requests" detail="Open merge requests you authored, own, or were asked to review." />
     <div className="filter-bar">
+      <TabSearch label="Search merge requests" value={draft} onChange={setDraft} />
       <div className="segments merge-filters" role="group" aria-label="Filter merge requests by role">
         {[undefined, ...mergeRoles].map(role => <button key={role ?? 'all'} type="button" aria-pressed={mergeRole === role}
-          onClick={() => { setMergeRole(role); setPage(1); }}>{role ?? 'All'}</button>)}
+          onClick={() => { setPage(1); onMergeRole(role); }}>{role ?? 'All'}</button>)}
       </div>
     </div>
     <ErrorNotice error={merges.error} retry={merges.reload} /><Card title="Open merge requests" icon={GitPullRequest}>
-      {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} emptyTitle={mergeRole ? 'No matching merge requests' : undefined} />
+      {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} emptyTitle={mergeRole || query ? 'No matching merge requests' : undefined} />
         <Pager page={page} data={merges.data} onPage={setPage} /></> : !merges.error && <Pending />}
     </Card></>;
 
+  const timelineError = direct ? activity.error : personal.error;
+  const results = direct ? activity.data : data && timelinePage(data.timeline, page, timelineKind, query);
   return <><Title title="My Timeline" detail="Due dates and recent activity from your personal workspace." />
-    <ErrorNotice error={direct ? activity.error : personal.error} retry={direct ? activity.reload : personal.reload} /><Card title="Timeline" icon={CalendarDays}
-      action={<div className="segments" aria-label="Timeline filter">{(['all', 'upcoming', 'activity'] as const).map(kind => <button type="button" key={kind} aria-pressed={timelineKind === kind} onClick={() => { setTimelineKind(kind); setPage(1); }}>{kind === 'all' ? 'All' : kind === 'upcoming' ? 'Due dates' : 'Activity'}</button>)}</div>}>
-      {direct ? activity.data ? <><Timeline items={activity.data.items} onNavigate={onRecord} />
-        <Pager page={page} data={activity.data} onPage={setPage} /></> : !activity.error && <Pending /> :
-        data ? <Timeline items={data.timeline.filter(item => timelineKind === 'all' || ((item.kind === 'issue' || item.kind === 'milestone') === (timelineKind === 'upcoming')))} onNavigate={onRecord} /> : !personal.error && <Pending />}
+    <ErrorNotice error={timelineError} retry={direct ? activity.reload : personal.reload} /><Card title="Timeline" icon={CalendarDays}
+      action={<div className="table-actions">
+        <TabSearch label="Search timeline" value={draft} onChange={setDraft} />
+        <div className="segments" role="group" aria-label="Timeline filter">{(['all', 'upcoming', 'activity'] as const).map(kind =>
+          <button type="button" key={kind} aria-pressed={timelineKind === kind} onClick={() => { setTimelineKind(kind); setPage(1); }}>
+            {kind === 'all' ? 'All' : kind === 'upcoming' ? 'Due dates' : 'Activity'}
+          </button>)}</div>
+      </div>}>
+      {results ? <><Timeline items={results.items} onNavigate={onRecord} emptyTitle={query ? 'No matching timeline entries' : undefined} />
+        <Pager page={page} data={results} onPage={setPage} /></> : !timelineError && <Pending />}
     </Card></>;
 }
 
@@ -314,10 +349,11 @@ const managementDetails: Record<string, string> = {
   dependencies: 'Explore issue relationships and manage blockers across projects.',
 };
 
-function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revision, selectedEpic, onEpic, direct }: {
+function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revision, selectedEpic, onEpic, direct, tabs }: {
   view: View; group: Group; groups: Group[]; onGroup: (id: number) => void; go: (view: View) => void; onIssue: ShowIssue; revision: number;
   selectedEpic?: IssueRef; onEpic: (epic: Epic) => void; onRecord: ShowRecord;
   direct?: Viewer['direct'];
+  tabs?: ReactNode;
 }) {
   const [filters, setFilters] = useState<Filters>({});
   const [pool, setPool] = useState<ManagementOverview>();
@@ -329,18 +365,23 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
   const [refreshing, setRefreshing] = useState(false);
   const [creatingEpic, setCreatingEpic] = useState(false);
   const [milestoneRefresh, setMilestoneRefresh] = useState(0);
+  const searchesIssues = view === 'workload' || view === 'dependencies' || view === 'analytics' || view === 'sprints';
   const filter = (update: Filters) => {
     setFilters(current => ({ ...current, ...update }));
     setPage(1);
     if (view === 'dependencies') setSelected(undefined);
   };
   useEffect(() => {
+    if (!searchesIssues) return;
+    const query = draft.trim() || undefined;
+    if (query === filters.q) return;
     const timer = setTimeout(() => {
-      setFilters(current => ({ ...current, q: draft.trim() || undefined }));
+      setFilters(current => ({ ...current, q: query }));
       setPage(1);
+      if (view === 'dependencies') setSelected(undefined);
     }, 200);
     return () => clearTimeout(timer);
-  }, [draft]);
+  }, [draft, filters.q, searchesIssues, view]);
 
   const key = `${group.id}:${JSON.stringify(filters)}:${revision}`;
   const needsOverview = view !== 'milestones' && !(direct && view === 'roadmap');
@@ -350,7 +391,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
   const catalog = useResource(`milestones:${milestoneVersion}`, () => api.milestones(group.id, milestoneRefresh > 0), view === 'milestones');
   const epics = useResource(`epics:${group.id}:${revision}`, () => api.epics(group.id), view === 'overview' || view === 'roadmap');
   const epic = useResource(`epic:${selectedEpic && issueKey(selectedEpic)}:${revision}`, () => api.epic(group.id, selectedEpic!), view === 'roadmap' && Boolean(selectedEpic));
-  const hasTable = view === 'sprints' || view === 'dependencies' || filters.assignee !== undefined && view === 'workload';
+  const hasTable = view === 'sprints' || view === 'dependencies' || view === 'workload' && (filters.assignee !== undefined || Boolean(filters.q));
   const issues = useResource<Page<Issue>>(`list:${key}:${page}:${showClosed}:${view}`, publish => api.managementIssues(group.id,
     { ...filters, state: hasTable && !showClosed && ['sprints', 'workload'].includes(view) ? 'opened' : undefined }, page, publish), hasTable);
   const requestData = data.reload;
@@ -385,6 +426,8 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
   const title = view === 'overview' ? 'Management overview' : definition?.title ?? 'Management';
   const issueAction = (item: Issue) => onIssue(item, group);
   const refreshEpic = () => { epics.reload(); epic.reload(); };
+  const matchingEpics = view === 'roadmap' ? epics.data?.filter(item => matchesTabQuery(draft, item.title, item.project, `#${item.iid}`)) : undefined;
+  useRefreshShortcut(() => { if (!refreshing) void refresh(); });
 
   return <>
     <Title title={title} detail={managementDetails[view] ?? ''}>
@@ -393,6 +436,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
       {view === 'roadmap' && (!direct || direct.writable) && <button className="button primary" type="button" disabled={!projects.length} onClick={() => setCreatingEpic(true)}><Plus size={16} /> New epic</button>}
       <button className="icon-button border" type="button" aria-label="Refresh management data" onClick={() => void refresh()} disabled={refreshing}><RefreshCw className={refreshing ? 'spin' : ''} size={16} /></button>
     </Title>
+    {tabs}
     {view !== 'roadmap' && view !== 'milestones' && <div className="filter-bar">
       <Dropdown label="Filter by project" caption="Project" value={filters.project ?? ''}
         options={[{ value: '', label: 'All projects' }, ...projects.map(project => ({ value: project.id, label: project.path }))]}
@@ -403,6 +447,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
       <Dropdown label="Filter by milestone" caption="Milestone" value={filters.milestone ?? ''}
         options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(item => ({ value: item.id, label: item.title }))]}
         onChange={milestone => filter({ milestone: milestone === '' ? undefined : milestone })} />
+      {searchesIssues && <TabSearch label="Search group issues" value={draft} onChange={setDraft} />}
       <span className="sync-time"><i className={`connection-dot ${overview?.sync.state === 'ready' ? '' : 'offline'}`} />{overview?.sync.updatedAt ? `Synced ${relative(overview.sync.updatedAt)}` : 'Waiting for sync'}</span>
     </div>}
     <ErrorNotice error={data.error ?? refreshError} retry={() => void refresh()} />
@@ -430,11 +475,13 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
       </Card>
     </>}
     {view === 'roadmap' && <>
-      <Card title="Roadmap" icon={Layers3}>
+      <Card title="Roadmap" icon={Layers3} action={<TabSearch label="Search epics" value={draft} onChange={setDraft} />}>
         <ErrorNotice error={epics.error || projectOptions.error} retry={() => { epics.reload(); projectOptions.reload(); }} />
-        {epics.data ? <EpicList epics={epics.data} onEpic={onEpic} selected={selectedEpic && issueKey(selectedEpic)} /> : !epics.error && <Pending />}
+        {matchingEpics ? matchingEpics.length || !draft.trim() ? <EpicList epics={matchingEpics} onEpic={onEpic} selected={selectedEpic && issueKey(selectedEpic)} /> :
+          <Empty icon={Layers3} title="No matching epics" /> : !epics.error && <Pending />}
       </Card>
-      {selectedEpic && <Card title={epic.data?.epic.title ?? 'Epic issues'} icon={ListTodo}>
+      {selectedEpic && (!draft.trim() || matchingEpics?.some(item => issueKey(item) === issueKey(selectedEpic))) &&
+        <Card title={epic.data?.epic.title ?? 'Epic issues'} icon={ListTodo}>
         <ErrorNotice error={epic.error} retry={epic.reload} />
         {epic.data ? <EpicMembers key={issueKey(selectedEpic)} group={group} detail={epic.data} onIssue={issueAction} onChange={refreshEpic}
           onDetails={() => onRecord({ kind: 'issue', projectId: selectedEpic.projectId, iid: selectedEpic.iid })} /> : !epic.error && <Pending />}
@@ -450,8 +497,8 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
     {view === 'milestones' && <MilestoneSchedule milestones={catalog.data} version={milestoneVersion} error={catalog.error} retry={catalog.reload} onOpen={onRecord} />}
     {hasTable && <div className={view === 'dependencies' ? 'dashboard-grid dependency-grid' : undefined}>
       <Card title={view === 'sprints' ? 'Sprint issues' : view === 'dependencies' ? 'Find an issue' : 'Matching issues'} icon={view === 'dependencies' ? Link2 : ListTodo}
-        action={<div className="table-actions">{['sprints', 'workload'].includes(view) && <label className="checkbox"><input type="checkbox" checked={showClosed} onChange={event => { setShowClosed(event.target.checked); setPage(1); }} /> Include closed</label>}
-          <label className="search-input inline"><Search size={16} /><input placeholder="Search issues" aria-label="Filter group issues" value={draft} onChange={event => setDraft(event.target.value)} /></label></div>}>
+        action={['sprints', 'workload'].includes(view) && <label className="checkbox"><input type="checkbox" checked={showClosed}
+          onChange={event => { setShowClosed(event.target.checked); setPage(1); }} /> Include closed</label>}>
         <ErrorNotice error={issues.error} retry={issues.reload} />
         {issues.data ? <><IssueTable compact={view === 'dependencies'} issues={issues.data.items} onIssue={view === 'dependencies' ? setSelected : issueAction} />
           <Pager page={page} data={issues.data} onPage={setPage} /></> : !issues.error && <Pending />}
@@ -459,6 +506,44 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
       {view === 'dependencies' && <Card title="Relationships" icon={Link2}>{selected ? <DependencyPanel key={issueKey(selected)} group={group} issue={selected} onIssue={setSelected} onDevice={Boolean(direct)} /> :
         <Empty icon={Link2} title="Choose an issue" detail="Select an issue to see what it blocks and what it depends on." />}</Card>}
     </div>}
+  </>;
+}
+
+const managementExtensions: Partial<Record<View, { basic: string; expanded: string }>> = {
+  roadmap: { basic: 'Roadmap', expanded: 'Project breakdown' },
+  workload: { basic: 'Workload', expanded: 'Capacity and progress' },
+  analytics: { basic: 'Overview', expanded: 'Detailed reports' },
+  milestones: { basic: 'Schedule', expanded: 'Progress and reports' },
+  dependencies: { basic: 'Issue relationships', expanded: 'Project Gantt' },
+};
+
+function ManagementWorkspace({ viewer, view, group, groups, onGroup, onIssue, revision, afterChange, ...props }:
+Parameters<typeof Management>[0] & { viewer: Viewer; afterChange: () => void }) {
+  const base = viewer.gitlabUrl ?? '';
+  const writable = viewer.direct?.writable ?? true;
+  const basePreference = preferenceKey(viewer, `group:${group.id}`);
+  const preference = basePreference + ':' + view;
+  const [expanded, setExpanded] = usePreference(preference + ':expanded', false);
+  const extended = managementExtensions[view];
+  const tabs = extended && <div className="segmented workspace-tabs" aria-label={`${extended.basic} views`}>
+    <button type="button" className={!expanded ? 'active' : ''} aria-pressed={!expanded} onClick={() => setExpanded(false)}>{extended.basic}</button>
+    <button type="button" className={expanded ? 'active' : ''} aria-pressed={expanded} onClick={() => setExpanded(true)}>{extended.expanded}</button>
+  </div>;
+  const extra = view === 'sprints' || Boolean(extended && expanded);
+  if (!extra) return <Management {...props} view={view} group={group} groups={groups} onGroup={onGroup} onIssue={onIssue} revision={revision} tabs={tabs} />;
+  const open = (issue: Issue) => onIssue(issue, group);
+  return <>
+    <Title title={view === 'sprints' ? 'Sprint Planning' : managementNav.find(item => item.id === view)?.title ?? 'Management'}
+      detail={view === 'sprints' ? 'Review and update issues across your GitLab projects.' : managementDetails[view] ?? ''}>
+      <Dropdown label="Management group" className="group-dropdown" icon={<Users size={16} />} value={group.id}
+        options={groups.map(item => ({ value: item.id, label: item.name }))} onChange={onGroup} />
+    </Title>
+    {tabs}
+    {view === 'sprints' && <WorkPlanning group={group.id} base={base} preference={preference} writable={writable} revision={revision} open={open} afterChange={afterChange} />}
+    {view === 'roadmap' && <ProjectDrafts group={group.id} base={base} preference={preference} writable={writable} ai={Boolean(viewer.workspaceAI)} revision={revision} open={open} afterChange={afterChange} />}
+    {view === 'dependencies' && <DependencyGantt base={base} preference={preference} writable={writable} demo={isDemo} />}
+    {(view === 'workload' || view === 'analytics' || view === 'milestones') && <WorkspaceReports group={group.id} preference={preference} revision={revision}
+      initial={view === 'workload' ? 'team' : view === 'milestones' ? 'milestones' : 'trends'} ai={Boolean(viewer.workspaceAI)} base={base} open={open} />}
   </>;
 }
 
@@ -474,6 +559,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const [history, setHistory] = useState<{ target: DetailRef; noteId?: number; group?: Group }[]>([]);
   const [item, setItem] = useState<Todo | MergeRequest>();
   const [revision, setRevision] = useState(0);
+  const [workspaceExport, setWorkspaceExport] = useState<{ message: string; error: boolean }>();
   const viewerRequest = useRef(0);
   const groupsResource = useResource<Group[]>(`groups:${viewer?.gitlabUrl}:${viewer?.user?.id}:${revision}`, api.directGroups, direct && Boolean(viewer?.user));
 
@@ -486,22 +572,51 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   };
   useEffect(() => { void reloadViewer(); }, []);
   useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const finished = (event: Event) => {
+      const result = (event as CustomEvent<{ message: string; error: boolean }>).detail;
+      clearTimeout(timer);
+      setWorkspaceExport(result);
+      timer = setTimeout(() => setWorkspaceExport(undefined), 10_000);
+    };
+    window.addEventListener('prism-workspace-export', finished);
+    return () => { clearTimeout(timer); window.removeEventListener('prism-workspace-export', finished); };
+  }, []);
+  useEffect(() => {
+    if (viewer?.user) tableScale(viewer);
     const handleHash = () => setCurrent(readLocation());
     const handleExpiry = () => { setHistory([]); setItem(undefined); setDialog(undefined); setEpicSelection(undefined); void reloadViewer(); };
     const handleKey = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      if (event.defaultPrevented || event.isComposing) return;
+      const editable = event.target instanceof HTMLElement && event.target.matches('input, textarea, select, [contenteditable="true"]');
+      let shortcuts = defaultShortcuts;
+      try { if (viewer?.user) shortcuts = { ...defaultShortcuts, ...JSON.parse(localStorage.getItem(preferenceKey(viewer, 'shortcuts')) ?? '{}') }; }
+      catch { /* Use the default shortcuts if settings could not be read. */ }
+      const chord = shortcutChord(event);
+      if (chord && chord === shortcuts.search) {
         event.preventDefault();
         setDialog(value => value === 'search' ? undefined : 'search');
+      }
+      if (chord && !editable && viewer?.user && chord === shortcuts.refresh) {
+        event.preventDefault();
+        const handled = !window.dispatchEvent(new CustomEvent('prism-workspace-refresh', { cancelable: true }));
+        if (!handled) setRevision(value => value + 1);
+      }
+      if (chord && !editable && chord === shortcuts.back) { event.preventDefault(); window.history.back(); }
+      if (chord && !editable && chord === shortcuts.forward) { event.preventDefault(); window.history.forward(); }
+      if (chord && !editable && viewer?.user && (chord === shortcuts.larger || chord === shortcuts.smaller)) {
+        event.preventDefault(); tableScale(viewer, chord === shortcuts.larger ? 5 : -5);
       }
     };
     window.addEventListener('hashchange', handleHash);
     window.addEventListener('keydown', handleKey);
     window.addEventListener('prism-session-expired', handleExpiry);
     return () => { window.removeEventListener('hashchange', handleHash); window.removeEventListener('keydown', handleKey); window.removeEventListener('prism-session-expired', handleExpiry); };
-  }, []);
-  const go = (view: View, space = current.space) => {
-    location.hash = `${space}/${view}`;
-    setCurrent({ space, view }); setMobile(false); setDialog(undefined);
+  }, [viewer]);
+  const go = (view: View, space = current.space, mergeRole?: MergeRole) => {
+    const query = mergeRole ? '?' + new URLSearchParams({ role: mergeRole }) : '';
+    location.hash = `${space}/${view}${query}`;
+    setCurrent({ space, view, mergeRole }); setMobile(false); setDialog(undefined);
     window.scrollTo(0, 0);
   };
   const logout = async () => {
@@ -540,14 +655,31 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   };
   const openSettings = () => { setMobile(false); setDialog('settings'); };
 
-  return <div className="app-shell">
+  const afterChange = () => setRevision(value => value + 1);
+  const personalPreference = preferenceKey(viewer, 'personal');
+
+  return <NotificationProvider key={personalPreference}><DesktopNotificationProvider account={personalPreference} viewerId={viewer.user.id}
+    onOpen={({ ref, noteId }) => {
+      go('inbox', 'personal');
+      if (ref) openRecord(ref, noteId);
+      else { setHistory([]); setItem(undefined); }
+    }}><MentionProvider viewer={viewer.user} gitlabUrl={viewer.gitlabUrl}><div className="app-shell">
     <Sidebar current={current} user={viewer.user} go={go} settings={openSettings} mobile={mobile} close={() => setMobile(false)} connected={!error} />
     <div className="workspace-shell">
       <Header current={current} user={viewer.user} go={go} search={() => setDialog('search')} settings={openSettings} menu={() => setMobile(true)} />
       <main className="workspace-content" id="workspace">
         {error && <ErrorNotice error={error} retry={() => void reloadViewer()} />}
-        {current.space === 'personal' ? <Personal key={`${viewer.gitlabUrl}:${viewer.user.id}:${current.view}`} view={current.view} user={viewer.user} go={go} onIssue={showIssue} onItem={showItem} onRecord={openRecord} revision={revision} direct={direct} /> :
-          group ? <Management key={`${viewer.gitlabUrl}:${viewer.user.id}:${group.id}:${current.view}`} view={current.view} group={group} groups={groups} onGroup={setGroupId} go={go} onIssue={showIssue} onRecord={openRecord} revision={revision} direct={viewer.direct}
+        <Suspense fallback={<Pending />}>
+        {current.space === 'personal' ? current.view === 'board' ? <>
+          <Title title="Work Item Board" detail="Browse and filter GitLab issues by status." />
+          <PersonalBoard key={personalPreference} groups={groups} preference={personalPreference + ':board'} revision={revision} open={showIssue} />
+        </> : current.view === 'notifications' ? <>
+          <Title title="GitLab Notifications" detail={desktop ? 'Manage desktop alerts and GitLab project email settings.' : 'Manage GitLab project email settings.'} />
+          <DesktopNotificationSettings account={personalPreference} />
+          <NotificationProjects writable={viewer.direct?.writable ?? true} />
+        </> : <Personal key={`${viewer.gitlabUrl}:${viewer.user.id}:${current.view}`} view={current.view} user={viewer.user} go={go}
+          mergeRole={current.mergeRole} onMergeRole={role => go('merges', 'personal', role)} onIssue={showIssue} onItem={showItem} onRecord={openRecord} revision={revision} direct={direct} /> :
+          group ? <ManagementWorkspace viewer={viewer} afterChange={afterChange} key={`${viewer.gitlabUrl}:${viewer.user.id}:${group.id}:${current.view}`} view={current.view} group={group} groups={groups} onGroup={setGroupId} go={go} onIssue={showIssue} onRecord={openRecord} revision={revision} direct={viewer.direct}
             selectedEpic={epicSelection?.group === group.id ? epicSelection.ref : undefined} onEpic={epic => {
               setEpicSelection({ group: group.id, ref: epic });
               if (current.view !== 'roadmap') go('roadmap');
@@ -556,6 +688,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
               {direct && !groupsResource.data ? groupsResource.error ? <ErrorNotice error={groupsResource.error} retry={groupsResource.reload} /> : <Pending /> :
                 <Empty icon={Users} title="No configured groups are visible" detail="Ask your Prism administrator to configure a GitLab group your account can access." />}
             </Card></>}
+        </Suspense>
       </main>
     </div>
     {record && (record.target.kind === 'milestone' ?
@@ -569,7 +702,8 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
       await reloadViewer(); setRevision(n => n + 1);
     }} onLogout={() => void logout()} switchMode={switchMode} />}
     {item && <ItemDialog item={item} close={() => setItem(undefined)} />}
-  </div>;
+    {workspaceExport && <div className="workspace-export-status"><Notice error={workspaceExport.error}>{workspaceExport.message}</Notice></div>}
+  </div></MentionProvider></DesktopNotificationProvider></NotificationProvider>;
 }
 
 function DesktopApp() {

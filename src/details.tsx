@@ -7,6 +7,7 @@ import { Dropdown } from './dropdown.tsx';
 import type { DetailRef, Discussion, DiscussionNote, Group, MilestoneRef, Person, ReviewChecklistEntry, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
 import { canEditMetadata, milestoneRef } from './model.ts';
 import { MarkdownEditor, RichText } from './markdown-editor.tsx';
+import { InlineMentions, PersonMention } from './mentions.tsx';
 import { useResource } from './resource.ts';
 import { EpicMembers } from './roadmap.tsx';
 import { Avatar, dateLabel, Empty, errorMessage, IssueTable, MRList, Notice, relative, Tags } from './ui.tsx';
@@ -194,7 +195,7 @@ function ReviewChecklistEditor({ entries, people, onChange }: {
           onChange={event => {
             const completed = event.target.checked;
             onChange(entries.map(item => item === entry ? { ...item, completed } : item));
-          }} /> @{entry.username}</label>
+          }} /> <PersonMention username={entry.username} link={false} /></label>
         <button className="icon-button" type="button" aria-label={`Remove @${entry.username} from Needs Review`}
           onClick={() => onChange(entries.filter(item => item !== entry))}><X size={14} aria-hidden="true" /></button>
       </li>)}
@@ -306,7 +307,7 @@ export function WorkDialog({ target, group, noteId, viewerId, ...nav }: Navigati
       <header className="record-heading">
         <div className="record-heading-main">
           <div className="record-context"><TypeIcon size={16} />{work.projectPath || work.project} <span>·</span> {type}</div>
-          <h3>{work.title} <span>{work.kind === 'issue' ? '#' : '!'}{work.iid}</span></h3>
+          <h3><InlineMentions text={work.title} link /> <span className="record-iid">{work.kind === 'issue' ? '#' : '!'}{work.iid}</span></h3>
           <div className="record-subtitle"><State state={work.state} draft={work.branches?.draft} />
             {work.author && <span><strong>{work.author.name}</strong> opened {relative(work.createdAt)}</span>}
             {work.editable && work.branches && work.state === 'opened' && editing === undefined && !metadata &&
@@ -397,7 +398,7 @@ export function MilestoneDialog({ target, ...nav }: Navigation & { target: Miles
       <header className="record-heading">
         <div className="record-heading-main">
           <div className="record-context"><CalendarDays size={17} />{target.namespace === 'group' ? 'Group milestone' : 'Project milestone'}</div>
-          <h3>{milestone.title}</h3><div className="record-subtitle"><State state={milestone.state ?? 'active'} /></div>
+          <h3><InlineMentions text={milestone.title} link /></h3><div className="record-subtitle"><State state={milestone.state ?? 'active'} /></div>
         </div>
         <RecordActions url={milestone.url} editable={detail.editable && editing === undefined} onEdit={() => setEditing(detail.updatedAt)}
           onRefresh={() => { resource.reload(); items.reload(); }} />

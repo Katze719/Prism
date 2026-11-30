@@ -5,9 +5,9 @@ import { api } from './api.ts';
 import { mapLimit } from './concurrency.ts';
 import { Dropdown } from './dropdown.tsx';
 import type { Milestone, MilestoneRef } from './model.ts';
-import { milestoneRef, pageOf } from './model.ts';
+import { matchesTabQuery, milestoneRef, pageOf } from './model.ts';
 import { useResource } from './resource.ts';
-import { Card, Empty, Notice, Pager } from './ui.tsx';
+import { Card, Empty, Notice, Pager, TabSearch } from './ui.tsx';
 
 const dayMs = 86_400_000;
 const pageSize = 12;
@@ -137,9 +137,12 @@ export function MilestoneSchedule({ milestones, version, error, retry, onOpen }:
 }) {
   const [view, setView] = useState<'gantt' | 'list'>('gantt');
   const [status, setStatus] = useState<'all' | 'active' | 'closed'>('all');
-  const visible = milestones?.filter(item => status === 'all' || (item.state ?? 'active') === status);
+  const [query, setQuery] = useState('');
+  const visible = milestones?.filter(item => (status === 'all' || (item.state ?? 'active') === status) &&
+    matchesTabQuery(query, item.title, scopeLabel(item), item.url));
   return <Card title="GitLab milestones" icon={CalendarDays} className="milestone-schedule" action={
     <div className="table-actions milestone-actions">
+      <TabSearch label="Search milestones" value={query} onChange={setQuery} />
       <Dropdown label="Milestone status" value={status} onChange={setStatus} options={[
         { value: 'all', label: 'All milestones' }, { value: 'active', label: 'Active' }, { value: 'closed', label: 'Closed' },
       ]} />
@@ -151,8 +154,8 @@ export function MilestoneSchedule({ milestones, version, error, retry, onOpen }:
   }>
     {error && <Notice error action={<button className="button small-button" type="button" onClick={retry}>Retry</button>}>{error}</Notice>}
     {!visible && !error && <p className="gantt-loading loading-inline" role="status"><LoaderCircle className="spin" size={16} /> Loading milestones…</p>}
-    {visible && !visible.length && <Empty icon={CalendarDays} title={status === 'all' ? 'No milestones yet' : `No ${status} milestones`} />}
-    {visible && visible.length > 0 && (view === 'gantt' ? <MilestoneGantt key={status} milestones={visible} version={version} onOpen={onOpen} /> :
+    {visible && !visible.length && <Empty icon={CalendarDays} title={query.trim() ? 'No matching milestones' : status === 'all' ? 'No milestones yet' : `No ${status} milestones`} />}
+    {visible && visible.length > 0 && (view === 'gantt' ? <MilestoneGantt key={status + ':' + query.trim()} milestones={visible} version={version} onOpen={onOpen} /> :
       <ul className="feed">{visible.map(item => {
         const ref = milestoneRef(item);
         return <li key={milestoneKey(item)}><button className="feed-row" type="button" disabled={!ref} onClick={() => ref && onOpen(ref)}>

@@ -1,9 +1,12 @@
 import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, MergeRole, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
-import { isMention, isOverdue, issueKey, mergePage, pageOf, timeline } from './model.ts';
+import { isMention, isOverdue, issueKey, mergePage, pageOf, timeline, todoPage } from './model.ts';
 import { summarizeEpic } from './epics.ts';
 import { mergeRequestTitle } from './gitlab.ts';
 import { readReviewChecklist, writeReviewChecklist } from './review-checklist.ts';
 import { isFuzzyMatch, searchReference, searchSnippet, searchTerms } from './search.ts';
+import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData } from './workspace-tools.ts';
+import type { NotificationEdit, NotificationSettings, NotificationSnapshot, WorkspaceAIAction, WorkspaceAIInput } from './workspace-integrations.ts';
+import { notificationFields, notificationVersion } from './workspace-integrations.ts';
 
 export const demoUser: Person = { id: 1, name: 'Alex Morgan', username: 'alex.morgan' };
 const sam: Person = { id: 2, name: 'Sam Rivera', username: 'sam.rivera' };
@@ -11,6 +14,7 @@ const nina: Person = { id: 3, name: 'Nina Patel', username: 'nina.patel' };
 const jordan: Person = { id: 4, name: 'Jordan Lee', username: 'jordan.lee' };
 const ellie: Person = { id: 5, name: 'Ellie Chen', username: 'ellie.chen' };
 const people = [demoUser, sam, nina, jordan, ellie];
+const demoReviewer: Person = { id: 6, name: 'Riley Brooks', username: '17000358' };
 const fromNow = (days: number, hours = 0) => new Date(Date.now() + (days * 24 + hours) * 3_600_000).toISOString();
 const day = (days: number) => fromNow(days).slice(0, 10);
 const projects = [
@@ -20,9 +24,9 @@ const projects = [
   { id: 13, name: 'design-system', path: 'engineering/design-system' },
 ];
 const milestones = [
-  { id: 101, title: 'Sprint 24', startDate: day(-7), dueDate: day(5) },
-  { id: 102, title: 'Sprint 25', startDate: day(7), dueDate: day(19) },
-  { id: 103, title: 'Platform v2', startDate: day(-15), dueDate: day(34) },
+  { id: 101, title: 'Platform | Sprint 24', startDate: day(-7), dueDate: day(5) },
+  { id: 102, title: 'Experience | Sprint 25', startDate: day(7), dueDate: day(19) },
+  { id: 103, title: 'Platform | v2', startDate: day(-15), dueDate: day(34) },
 ].map((item): Milestone => ({ ...item, scope: { namespace: 'group', ownerId: 1000 }, state: 'active' }));
 const group: Group = { id: 1000, name: 'Engineering', path: 'engineering', owner: true, indexed: false };
 let demoToken = false;
@@ -35,7 +39,7 @@ let issues: Issue[] = [
   makeIssue(11, 182, 'Add empty states to the activity feed', ['Enhancement'], demoUser, 1, 15, -11),
   makeIssue(10, 269, 'Replace legacy authentication middleware', ['In progress'], demoUser, 2, 22, -15),
   makeIssue(12, 43, 'Evaluate runner disk usage alerts', ['Infrastructure'], demoUser, null, null, -22),
-  makeIssue(11, 201, 'Rework navigation for smaller screens', ['In progress'], nina, 0, 5, -4),
+  makeIssue(11, 201, 'Rework navigation for smaller screens', ['In progress', 'Feedback'], nina, 0, 5, -4),
   makeIssue(13, 116, 'Publish form patterns in Storybook', [], ellie, 1, 16, -5),
   makeIssue(10, 310, 'Move audit logging to the event stream', ['High priority'], sam, 2, -2, -9),
   makeIssue(12, 67, 'Rotate staging deployment credentials', ['Infrastructure'], jordan, 0, 1, -6),
@@ -57,6 +61,7 @@ function makeIssue(projectId: number, iid: number, title: string, labels: string
     url: '', state: closed ? 'closed' : 'opened', milestone: milestone === null ? null : milestones[milestone],
     dueDate: due === null ? null : day(due), updatedAt: fromNow(updated), createdAt: fromNow(updated - 5),
     closedAt: closed ? fromNow(updated) : null, confidential: false,
+    author: people[iid % people.length], time: { estimate: iid % 4 ? iid % 8 * 3600 : 0, spent: (closed ? iid % 8 : iid % 4) * 3600 },
   };
 }
 
@@ -87,8 +92,10 @@ const epicMembers = new Map([
 ]);
 const membersOf = (ref: IssueRef) => issues.filter(issue => epicMembers.get(issueKey(ref))?.has(issueKey(issue)));
 const epicDescriptions = new Map<string, string>();
-const issueDescription = (issue: Issue) => issue.epic ? epicDescriptions.get(issueKey(issue)) ?? '' : issueKey(issue) === '10:284'
-  ? 'Enforce a per-tenant quota and return a retry header after the limit is reached.' : '';
+const createdDrafts = new Map<string, Issue>();
+const demoNotifications = new Map<number, NotificationSettings>();
+const issueDescription = (issue: Issue) => epicDescriptions.get(issueKey(issue)) ?? (issue.epic ? '' : issueKey(issue) === '10:284'
+  ? 'Enforce a per-tenant quota and return a retry header after the limit is reached.\n\nPlease review with @17000358 and @alex.morgan.' : '');
 const issueSearchHit = (issue: Issue): SearchHit => ({
   projectId: issue.projectId, iid: issue.iid, parent: 'issue', kind: issue.epic ? 'epic' : 'issue',
   noteId: null, title: issue.title, url: issue.url, project: issue.project, snippet: issueDescription(issue),
@@ -131,7 +138,88 @@ const conversations = new Map<string, Discussion[]>(commentSearchHits.map(item =
 ]));
 
 export const demo = {
-  viewer: (): Viewer => ({ user: demoUser, groups: [group], personalToken: demoToken, gitlabUrl: null }),
+  userProfile: (username: string) => {
+    const person = [...people, demoReviewer].find(person => person.username.toLowerCase() === username.toLowerCase());
+    return person ? { ...person, avatarUrl: person.avatarUrl ?? '', webUrl: '' } : null;
+  },
+  notificationProjects: (search: string, page: number) => pageOf(projects.filter(project =>
+    `${project.path} ${project.id}`.includes(search.toLowerCase())).map(project => ({ ...project, url: '' })), page),
+  projectNotification: (id: number): NotificationSnapshot => {
+    const own = demoNotifications.get(id) ?? { level: id === 13 ? 'watch' : 'global' };
+    const effective = own.level === 'global' ? { level: 'participating' as const } : own;
+    const source = own.level === 'global' ? 'Global' : 'Project';
+    return { own, effective, source, version: notificationVersion(own, effective, source) };
+  },
+  editProjectNotification: (id: number, edit: NotificationEdit): NotificationSnapshot => {
+    const current = demo.projectNotification(id);
+    if (current.version !== edit.expectedVersion) throw new Error('Sync this project before editing again.');
+    const { level, ...events } = notificationFields(current, edit);
+    demoNotifications.set(id, { level: 'custom', events: { ...current.own.events, ...events } as Record<string, boolean> });
+    return demo.projectNotification(id);
+  },
+  workspaceGantt: async () => {
+    const { zipSync, strToU8 } = await import('fflate');
+    const source = 'gantt\n  dateFormat YYYY-MM-DD\n  section Build\n  Platform API :api, ' + day(-8) +
+      ', 12d\n  Web app :web, after api, 10d\n  Integration tests :test, after web, 5d';
+    const entries = Object.fromEntries(['dependency', 'consumer'].flatMap(kind => {
+      const basename = `gantts/Engineering__platform-api__10__main__${kind}`;
+      return [[basename + '.html', strToU8(`<pre class="mermaid">${source}</pre>`)],
+        [basename + '.json', strToU8(JSON.stringify({ schema_version: 1, gitlab_url: '', generated_at_utc: new Date().toISOString(),
+          chart: { kind, branch: 'main', owner_project_id: 10, owner_project_path_with_namespace: 'engineering/platform-api' },
+          related_projects: projects.slice(1).map(project => ({ ...project, shown_in_related_projects: true, headline: project.path, links: [] })),
+        }))]];
+    }));
+    return { archive: btoa(String.fromCharCode(...zipSync(entries))) };
+  },
+  workspaceAI: (action: WorkspaceAIAction, input: WorkspaceAIInput) => action === 'title' ?
+    (input.title.trim() || input.description.trim().split(/\r?\n/)[0]).slice(0, 255) :
+    action === 'duplicates' ? 'Demo response · Review the selected project issues for overlapping scope.' :
+      'Demo summary · ' + input.description,
+  workspace: (scope?: number): WorkspaceData => ({
+    projects, issues: scope === undefined ? issues.filter(issue => issue.assignees.some(person => person.id === demoUser.id)) : [...issues, ...demoEpics],
+    sync: { updatedAt: new Date().toISOString(), state: 'ready', indexed: false },
+  }),
+  changeWorkspaceIssues: (patches: IssueChange[]): IssueChangeResult[] => patches.map(patch => {
+    const records = issues.some(item => issueKey(item) === issueKey(patch)) ? issues : demoEpics;
+    const index = records.findIndex(item => issueKey(item) === issueKey(patch));
+    const ref = { projectId: patch.projectId, iid: patch.iid };
+    const current = records[index];
+    const result: IssueChangeResult = { ref, applied: [], errors: [], issue: current };
+    if (!current || current.updatedAt !== patch.expectedUpdatedAt) {
+      result.errors.push({ message: 'Reload the latest issue before trying again.' });
+      return result;
+    }
+    const issue = { ...current, time: { estimate: current.time?.estimate ?? 0, spent: current.time?.spent ?? 0 } };
+    if (patch.assigneeId !== undefined) { issue.assignees = people.filter(person => person.id === patch.assigneeId); result.applied.push('assignee'); }
+    if (patch.milestoneId !== undefined) { issue.milestone = milestones.find(item => item.id === patch.milestoneId) ?? null; result.applied.push('milestone'); }
+    if (patch.estimate !== undefined) { issue.time.estimate = patch.estimate; result.applied.push('estimate'); }
+    if (patch.spent !== undefined && patch.expectedSpent === issue.time.spent) { issue.time.spent = patch.spent; result.applied.push('spent'); }
+    else if (patch.spent !== undefined) result.errors.push({ field: 'spent', message: 'Time was logged after this selection.' });
+    if (patch.completed && issue.state === 'closed') { issue.labels = [...new Set([...issue.labels, 'Completed'])]; result.applied.push('completed'); }
+    else if (patch.completed) result.errors.push({ field: 'completed', message: 'Close the issue before marking follow-up complete.' });
+    issue.updatedAt = new Date().toISOString();
+    records[index] = issue;
+    result.issue = issue;
+    return result;
+  }),
+  createWorkspaceIssue: (draft: IssueDraft, recoverOnly: boolean) => {
+    const known = createdDrafts.get(draft.id);
+    if (known) return { issue: known };
+    if (recoverOnly) throw new Error('This draft has not been created.');
+    const iid = Math.max(0, ...[...issues, ...demoEpics].filter(item => item.projectId === draft.projectId).map(item => item.iid)) + 1;
+    const issue = makeIssue(draft.projectId, iid, draft.title, [], null, null, null, 0);
+    issue.dueDate = draft.dueDate ?? null;
+    issue.milestone = milestones.find(milestone => milestone.id === draft.milestoneId) ?? null;
+    issue.assignees = people.filter(person => draft.assigneeIds?.includes(person.id));
+    issue.time = { estimate: 0, spent: 0 };
+    issue.labels = draft.labels ?? [];
+    if (draft.epic) { issue.epic = { startDate: draft.startDate ?? null }; demoEpics.push(issue); epicMembers.set(issueKey(issue), new Set()); }
+    else issues.push(issue);
+    epicDescriptions.set(issueKey(issue), draft.description);
+    createdDrafts.set(draft.id, issue);
+    return { issue };
+  },
+  viewer: (): Viewer => ({ user: demoUser, groups: [group], personalToken: demoToken, gitlabUrl: null, workspaceAI: true }),
   search: (q: string, kind: SearchKind | undefined, page: number): SearchPage => {
     const ref = searchReference(q);
     const documents = [...issues.map(issueSearchHit), ...demoEpics.map(issueSearchHit), ...mergeSearchHits.map(hit => ({
@@ -247,9 +335,9 @@ export const demo = {
       counts: { issues: assigned.length, mentions: pending.length, reviews: reviews.length, overdue: assigned.filter(issue => isOverdue(issue)).length },
     };
   },
-  mentions: (view: 'mentions' | 'inbox', state: string, page: number): Page<Todo> =>
-    pageOf(mentions.filter(todo => todo.state === state && (view === 'inbox' || isMention(todo))), page),
-  merges: (page: number, role?: MergeRole) => mergePage(personalMerges(), page, role),
+  mentions: (view: 'mentions' | 'inbox', state: string, page: number, query = ''): Page<Todo> =>
+    todoPage(mentions.filter(todo => todo.state === state), page, view === 'mentions', query),
+  merges: (page: number, role?: MergeRole, query = '') => mergePage(personalMerges(), page, role, query),
   management: (filters: Filters) => {
     const matches = issues.filter(issue =>
       (!filters.project || issue.projectId === filters.project) &&

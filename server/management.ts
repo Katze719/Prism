@@ -5,10 +5,12 @@ import { issueKey, pageOf } from '../src/model.ts';
 import { summarizeEpic } from '../src/epics.ts';
 import { Recent } from '../src/recent.ts';
 import { mapLimit } from '../src/concurrency.ts';
+import { changeIssue, createDraftIssue } from '../src/workspace-writes.ts';
+import type { IssueDraft, IssueChange, IssueChangeResult } from '../src/workspace-tools.ts';
 import { HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import { GitLab, GitLabError, glKey } from './gitlab.ts';
-import { random, Store } from './store.ts';
+import { random, Store, workspaceIndexVersion } from './store.ts';
 import type { IndexPart } from './store.ts';
 
 const minute = 60_000;
@@ -18,7 +20,7 @@ const accessLifetime = 30_000;
 const missing = (error: unknown) => error instanceof GitLabError && [403, 404].includes(error.status);
 
 type Scope = { group: Group; projects: Project[]; elevated: number[] };
-type Job = { group: number; viewer: number; projects?: Project[]; force?: boolean };
+type Job = { group: number; viewer: number; projects?: Project[]; force?: boolean; full?: boolean };
 type Index = { scope: Scope; parts: IndexPart[]; sync: ManagementOverview['sync'] };
 type Log = { warn: (details: object, message: string) => void; info: (details: object, message: string) => void };
 
@@ -89,7 +91,7 @@ export class Management {
   invalidateGroup(id: number) { this.access.clear(`${id}:`); this.groupList.clear(); this.invalidateIndex(id); this.epicLists.clear(`${id}:`); }
   invalidateViewer(id: number) { this.groupList.clear(`${id}:`); this.access.clear(); this.epicLists.clear(); }
 
-  private async index(id: number, user: Person, gitlab: GitLab, force = false): Promise<Index> {
+  private async index(id: number, user: Person, gitlab: GitLab, force = false, full = false): Promise<Index> {
     const scope = await this.scope(id, user, gitlab);
     const shared = scope.group.indexed ? await this.store.status(id, 0) : undefined;
     const elevated = new Set(scope.elevated);
@@ -99,14 +101,14 @@ export class Management {
       ? scope.projects.filter(project => !elevated.has(project.id) || (shared && !sharedProjects.has(project.id)))
       : scope.projects;
     const personal = personalProjects.length ? await this.store.status(id, user.id) : undefined;
-    if (scope.group.indexed && (!shared || force || Date.now() - Date.parse(shared.updatedAt) > syncInterval)) {
-      this.enqueue({ group: id, viewer: 0, force });
+    if (scope.group.indexed && (!shared || force || shared.dataVersion !== workspaceIndexVersion || Date.now() - Date.parse(shared.updatedAt) > syncInterval)) {
+      this.enqueue({ group: id, viewer: 0, force, full });
     }
     const personalSet = new Set(personal?.projects ?? []);
     const revoked = new Set(personal?.elevated.filter(project => !elevated.has(project)));
     if (personalProjects.length && (force || !personal || personalProjects.some(project => !personalSet.has(project.id) || revoked.has(project.id)) ||
-      Date.now() - Date.parse(personal.updatedAt) > syncInterval)) {
-      this.enqueue({ group: id, viewer: user.id, projects: personalProjects, force: force || revoked.size > 0 });
+      personal.dataVersion !== workspaceIndexVersion || Date.now() - Date.parse(personal.updatedAt) > syncInterval)) {
+      this.enqueue({ group: id, viewer: user.id, projects: personalProjects, force: force || revoked.size > 0, full });
     }
     const parts = [
       { viewer: 0, projectIds: sharedIds },
@@ -117,9 +119,11 @@ export class Management {
       .filter((value): value is string => Boolean(value)).sort();
     const updatedAt = dates[0] ?? null;
     const partial = parts.reduce((sum, part) => sum + part.projectIds.length, 0) < scope.projects.length;
+    const upgrading = Boolean((sharedIds.length && shared?.dataVersion !== workspaceIndexVersion) ||
+      (personalProjects.length && personal && personal.dataVersion !== workspaceIndexVersion));
     return { scope, parts, sync: {
       updatedAt, indexed: scope.group.indexed,
-      state: partial || !updatedAt && scope.projects.length ? 'loading'
+      state: partial || upgrading || !updatedAt && scope.projects.length ? 'loading'
         : updatedAt && (Date.now() - Date.parse(updatedAt) > freshFor || shared?.lastError || personal?.lastError) ? 'stale' : 'ready',
     } };
   }
@@ -149,9 +153,52 @@ export class Management {
     return JSON.stringify([parts.map(part => [part.viewer, [...part.projectIds].sort((a, b) => a - b)]), filters, sync.updatedAt]);
   }
 
-  async refresh(id: number, user: Person, gitlab: GitLab) {
+  async refresh(id: number, user: Person, gitlab: GitLab, full = false) {
     this.epicLists.clear(`${id}:${user.id}:`);
-    await this.index(id, user, gitlab, true);
+    await this.index(id, user, gitlab, true, full);
+  }
+
+  async workspace(id: number, user: Person, gitlab: GitLab, page: number) {
+    const { scope, parts, sync } = await this.index(id, user, gitlab);
+    const data = await this.store.workspaceIssues(id, parts, page);
+    return { ...data, projects: scope.projects, sync };
+  }
+
+  async changeWorkspaceIssues(id: number, user: Person, gitlab: GitLab, patches: IssueChange[]) {
+    const scope = await this.scope(id, user, gitlab);
+    const projects = new Set(scope.projects.map(project => project.id));
+    const results = await mapLimit(patches, 4, async (patch): Promise<IssueChangeResult> => {
+      const ref = { projectId: patch.projectId, iid: patch.iid };
+      if (!projects.has(ref.projectId)) return { ref, applied: [], errors: [{ message: 'This issue is unavailable in this group.' }] };
+      try {
+        const result = await this.store.lock(`plan:${issueKey(ref)}`, () => changeIssue(gitlab, ref, patch, user.id));
+        if (!result) throw new HttpError(409, 'This issue is being updated. Try again shortly.');
+        if (result.issue && result.applied.length) {
+          const shared = scope.group.indexed && scope.elevated.includes(ref.projectId);
+          await this.store.amendIssue(id, user.id, result.issue, shared)
+            .catch(() => this.log.warn({ group: id }, 'GitLab saved the issue. The group index will refresh.'));
+        }
+        return result;
+      } catch (error) {
+        return { ref, applied: [], errors: [{ message: error instanceof HttpError ? error.message : 'GitLab did not confirm this change.' }] };
+      }
+    });
+    this.invalidateIndex(id);
+    this.epicLists.clear(`${id}:`);
+    return results;
+  }
+
+  async createWorkspaceIssue(id: number, user: Person, gitlab: GitLab, draft: IssueDraft, recoverOnly: boolean) {
+    const scope = await this.scope(id, user, gitlab);
+    if (!scope.projects.some(project => project.id === draft.projectId)) throw new HttpError(404, 'This project is unavailable in this group.');
+    const result = await this.store.lock(`draft:${draft.projectId}:${draft.id}`, () => createDraftIssue(gitlab, draft, user.id, recoverOnly));
+    if (!result) throw new HttpError(409, 'This draft is being submitted. Try again shortly.');
+    const shared = scope.group.indexed && scope.elevated.includes(draft.projectId);
+    await this.store.amendIssue(id, user.id, result.issue, shared)
+      .catch(() => this.log.warn({ group: id }, 'GitLab saved the issue. The group index will refresh.'));
+    this.invalidateIndex(id);
+    this.epicLists.clear(`${id}:`);
+    return result;
   }
 
   async milestoneCatalog(id: number, user: Person, gitlab: GitLab) {
@@ -366,7 +413,7 @@ export class Management {
         const tokens = await this.store.tokens('group', this.cfg.groups.map(group => group.id));
         for (const group of tokens) {
           const status = await this.store.status(group, 0);
-          if (!status || Date.now() - Date.parse(status.updatedAt) > syncInterval) this.enqueue({ group, viewer: 0 });
+          if (!status || status.dataVersion !== workspaceIndexVersion || Date.now() - Date.parse(status.updatedAt) > syncInterval) this.enqueue({ group, viewer: 0 });
         }
       } catch { this.log.warn({}, 'Could not schedule group synchronization.'); }
     };
@@ -384,14 +431,15 @@ export class Management {
 
   private enqueue(job: Job) {
     const key = `${job.group}:${job.viewer}`;
-    if (this.stopped || this.running.has(key) || (this.retryAt.get(key) ?? 0) > Date.now()) return;
-    this.queue.set(key, { ...job, force: job.force || this.queue.get(key)?.force });
+    if (this.stopped || !job.full && (this.running.has(key) || (this.retryAt.get(key) ?? 0) > Date.now())) return;
+    this.queue.set(key, { ...job, force: job.force || this.queue.get(key)?.force, full: job.full || this.queue.get(key)?.full });
     this.drain();
   }
 
   private drain() {
     if (this.stopped) return;
     for (const [key, job] of this.queue) {
+      if (this.running.has(key)) continue;
       if (job.viewer === 0 ? this.activeShared >= 2 : this.activePersonal >= 3) continue;
       this.queue.delete(key);
       this.running.add(key);
@@ -416,7 +464,7 @@ export class Management {
     await this.store.lock(`sync:${id}:${viewer}`, async client => {
       const before = new Date().toISOString();
       const previous = await this.store.status(id, viewer, client);
-      if (!job.force && previous && Date.now() - Date.parse(previous.updatedAt) < syncInterval &&
+      if (!job.force && previous?.dataVersion === workspaceIndexVersion && Date.now() - Date.parse(previous.updatedAt) < syncInterval &&
         (!job.projects || job.projects.every(project => previous.projects.includes(project.id)))) return;
       const token = viewer === 0 ? await this.store.token('group', id) : undefined;
       if (viewer === 0 && !token) return;
@@ -426,7 +474,8 @@ export class Management {
       const requested = job.projects ? new Set(job.projects.map(project => project.id)) : null;
       const projects = visible.filter(project => !requested || requested.has(project.id));
       const indexed = new Set(previous?.projects ?? []);
-      const reconcile = !previous?.reconciledAt || Date.now() - Date.parse(previous.reconciledAt) > 6 * 60 * minute;
+      const reconcile = Boolean(job.full) || previous?.dataVersion !== workspaceIndexVersion || !previous.reconciledAt ||
+        Date.now() - Date.parse(previous.reconciledAt) > 6 * 60 * minute;
       try {
         const elevated = new Set(viewer === 0 ? projects.map(project => project.id) : await gitlab.fullAccessProjects(projects));
         const imports = projects.filter(project => reconcile || !indexed.has(project.id) || !elevated.has(project.id));

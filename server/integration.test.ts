@@ -7,13 +7,15 @@ import { createApp } from './index.ts';
 import { configuration } from './config.ts';
 import { epicDescription } from '../src/epics.ts';
 import type { SearchPage } from '../src/model.ts';
+import type { WorkspacePage } from '../src/workspace-tools.ts';
+import { parseDuration } from '../src/workspace-tools.ts';
 
 const group = 1906;
 const profiles = {
-  owner: { id: 1, name: 'Alex Morgan', username: 'alex' },
-  guest: { id: 2, name: 'Sam Rivera', username: 'sam' },
-  stranger: { id: 3, name: 'Riley Fox', username: 'riley' },
-  sync: { id: 4, name: 'Group bot', username: 'sync' },
+  owner: { id: 1, name: 'Alex Morgan', username: 'alex', avatar_url: '/uploads/-/system/user/avatar/1/photo.png' },
+  guest: { id: 2, name: 'Sam Rivera', username: 'sam', avatar_url: 'http://secure.gravatar.com/avatar/fixture' },
+  stranger: { id: 3, name: 'Riley Fox', username: 'riley', avatar_url: 'https://unrelated.example/avatar/photo.png' },
+  sync: { id: 4, name: 'Group bot', username: 'sync', avatar_url: '' },
 };
 type Profile = keyof typeof profiles;
 const projects = [
@@ -35,12 +37,14 @@ type FixtureIssue = {
   id: number; iid: number; project_id: number; title: string; web_url: string; state: string; labels: string[];
   description: string; assignees: { id: number; name: string; username: string }[]; milestone: typeof milestones[number] | null;
   due_date: string | null; created_at: string; updated_at: string; closed_at: string | null; confidential: boolean; user_notes_count: number;
+  author: typeof profiles.owner; time_stats: { time_estimate: number; total_time_spent: number };
 };
 
 function issue(project_id: number, iid: number, title: string, confidential = false, closed = false): FixtureIssue {
   return { id: project_id * 100 + iid, iid, project_id, title, web_url: '', state: closed ? 'closed' : 'opened',
     labels: ['Operations'], description: 'A detailed fixture.', assignees: iid === 1 ? [profiles.owner] : [],
-    milestone: milestones[0], due_date: yesterday, created_at: date, updated_at: date, closed_at: closed ? date : null, confidential, user_notes_count: 0 };
+    milestone: milestones[0], due_date: yesterday, created_at: date, updated_at: date, closed_at: closed ? date : null, confidential, user_notes_count: 0,
+    author: profiles.owner, time_stats: { time_estimate: 14_400, total_time_spent: 7200 } };
 }
 
 async function upstream() {
@@ -83,6 +87,13 @@ async function upstream() {
     try {
       const url = new URL(request.url!, gitlabUrl);
       const path = url.pathname;
+      if (path === '/ai/chat/completions') {
+        assert.equal(request.headers.authorization, 'Bearer fixture-ai-key');
+        const input = JSON.parse(await body(request));
+        assert.equal(input.model, 'fixture-model');
+        assert.deepEqual(JSON.parse(input.messages[1].content), { title: 'Draft title', description: 'Selected draft.' });
+        return reply(response, { choices: [{ message: { content: 'Clarify workspace access' } }] });
+      }
       if (path === '/oauth/token') {
         const form = new URLSearchParams(await body(request));
         assert.ok(form.has('client_secret'));
@@ -100,6 +111,15 @@ async function upstream() {
       const visible = (item: FixtureIssue) => member.has(profile) && (!hideProject || item.project_id !== 11 || profile === 'sync') &&
         (!item.confidential || profile === 'owner' || profile === 'sync' || item.assignees.some(person => person.id === user.id));
       if (path === '/api/v4/user') return reply(response, user);
+      if (path === '/api/v4/users') {
+        const username = url.searchParams.get('username')?.toLowerCase();
+        if (username !== '17000358') return reply(response, []);
+        return reply(response, [
+          { id: 100, username: '17000358-x', name: 'Another user' },
+          { id: 101, username: '17000358', name: 'Numeric reviewer', email: 'private@example.invalid',
+            avatar_url: gitlabUrl + '/uploads/user/avatar/101/photo.png', web_url: gitlabUrl + '/17000358' },
+        ]);
+      }
       if (path === '/api/v4/personal_access_tokens/self') return reply(response, { id: 88, user_id: user.id, scopes: ['read_api'], active: true, revoked: false });
       if (path === '/api/v4/glql') {
         if (header !== 'personal-fixture-token') return reply(response, {}, 403);
@@ -230,6 +250,23 @@ async function upstream() {
         }
         if (project === 10 && route === 'merge_requests/7/notes') return reply(response, [mergeNote]);
         if (project === 10 && route === 'merge_requests/7/notes/42') return reply(response, mergeNote);
+        const time = route.match(/^issues\/(\d+)\/(time_stats|time_estimate|reset_time_estimate|add_spent_time)$/);
+        if (time) {
+          const item = issues.find(item => item.project_id === project && item.iid === Number(time[1]));
+          if (!item || !visible(item)) return reply(response, {}, 404);
+          if (request.method === 'POST') {
+            if (profile !== 'owner') return reply(response, {}, 403);
+            if (time[2] === 'reset_time_estimate') item.time_stats.time_estimate = 0;
+            else {
+              const duration = String(JSON.parse(await body(request)).duration);
+              const signed = (duration.startsWith('-') ? -1 : 1) * parseDuration(duration.replace(/^-/, ''));
+              if (time[2] === 'time_estimate') item.time_stats.time_estimate = signed;
+              else item.time_stats.total_time_spent += signed;
+            }
+            item.updated_at = after(item.updated_at);
+          }
+          return reply(response, item.time_stats);
+        }
         if (route === 'issues') {
           if (request.method === 'POST') {
             if (profile !== 'owner') return reply(response, {}, 403);
@@ -308,6 +345,7 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     PRISM_APP_URL: 'http://localhost:5173', GITLAB_URL: source.gitlabUrl, PRISM_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     GITLAB_CLIENT_ID: 'prism-test', GITLAB_CLIENT_SECRET: 'prism-test-secret', DATABASE_URL: db,
     PRISM_GROUPS: JSON.stringify([{ id: group }]), PRISM_GLQL_READS: 'true',
+    PRISM_AI_URL: source.gitlabUrl + '/ai', PRISM_AI_API_KEY: 'fixture-ai-key', PRISM_AI_MODEL: 'fixture-model',
   });
   const { app, store, management } = createApp(config);
   const name = 'prism_test_' + randomBytes(6).toString('hex');
@@ -367,14 +405,40 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const token = await login('owner');
     const guest = await login('guest');
     const outsider = await login('stranger');
-    assert.equal((await run('/api/viewer', { token })).json().user.username, 'alex');
+    const viewer = (await run('/api/viewer', { token })).json();
+    const ownerAvatar = source.gitlabUrl + profiles.owner.avatar_url;
+    const guestAvatar = 'https://secure.gravatar.com/avatar/fixture';
+    assert.deepEqual(viewer.user, { id: 1, name: 'Alex Morgan', username: 'alex', avatarUrl: ownerAvatar });
+    assert.equal(viewer.workspaceAI, true);
+    assert.equal((await run('/api/viewer', { token: outsider })).json().user.avatarUrl, undefined);
+    const profileUrl = '/api/users/profile?username=17000358';
+    assert.equal((await run(profileUrl)).statusCode, 401);
+    assert.deepEqual((await run(profileUrl, { token })).json(), {
+      id: 101, username: '17000358', name: 'Numeric reviewer', avatarUrl: source.gitlabUrl + '/uploads/user/avatar/101/photo.png',
+      webUrl: source.gitlabUrl + '/17000358',
+    });
+    assert.equal((await run('/api/users/profile?username=unavailable', { token })).json(), null);
+    const aiPayload = { action: 'title', input: { title: 'Draft title', description: 'Selected draft.' } };
+    assert.equal((await run('/api/workspace/ai', { method: 'POST', payload: aiPayload })).statusCode, 401);
+    const suggested = await run('/api/workspace/ai', { method: 'POST', token, origin: config.appUrl, payload: aiPayload });
+    assert.equal(suggested.statusCode, 200, suggested.body);
+    assert.deepEqual(suggested.json(), { text: 'Clarify workspace access' });
     assert.equal((await run(scope + '/overview', { token: outsider })).statusCode, 404);
     const personal = await run('/api/personal', { token });
     assert.equal(personal.statusCode, 200, personal.body);
     assert.equal(personal.json().counts.issues, 2);
+    assert.equal(personal.json().issues[0].assignees[0].avatarUrl, ownerAvatar);
     assert.deepEqual(personal.json().reviews[0].roles, ['Assigned', 'Authored', 'Review requested']);
     assert.match((await run('/api/personal/mentions?state=done', { token })).json().items[0].url, /#note_41$/);
-    assert.equal((await run('/api/personal/inbox', { token })).json().items.length, 1);
+    assert.equal((await run('/api/personal/mentions?state=done&q=plan+the+api', { token })).json().total, 1);
+    assert.equal((await run('/api/personal/mentions?state=done&q=unrelated', { token })).json().total, 0);
+    const inbox = (await run('/api/personal/inbox', { token })).json();
+    assert.equal(inbox.items.length, 1);
+    assert.equal(inbox.items[0].author.avatarUrl, guestAvatar);
+    const desktopFeed = '/api/personal/desktop-notifications?since=';
+    assert.equal((await run(desktopFeed + Date.parse(date))).statusCode, 401);
+    assert.deepEqual((await run(desktopFeed + Date.parse(date), { token })).json().map((item: { id: number }) => item.id), [4, 5]);
+    assert.deepEqual((await run(desktopFeed + (Date.parse(date) + 1), { token })).json(), []);
 
     const settings = '/api/settings/personal-token';
     const tokenForm = { method: 'PUT' as const, payload: { token: 'personal-fixture-token' } };
@@ -394,6 +458,20 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal(managementData.medianDays, 0);
     assert.equal((await ready(guest)).counts.open, 2);
     assert.equal((await run(scope + '/issues?state=opened', { token: guest })).json().items.some((item: { confidential: boolean }) => item.confidential), false);
+    const workspace = (await run(scope + '/workspace', { token })).json<WorkspacePage>();
+    assert.equal(workspace.issues.find(item => item.iid === 3)?.author?.username, 'alex');
+    assert.equal((await run(scope + '/workspace', { token: guest })).json<WorkspacePage>().issues.some(item => item.confidential), false);
+    const changes = scope + '/workspace/changes';
+    const closeOut = { projectId: 10, iid: 3, expectedUpdatedAt: workspace.issues.find(item => item.iid === 3)!.updatedAt,
+      completed: true, spent: 3600, expectedSpent: 7200 };
+    const edited = await run(changes, { token, method: 'POST', origin: config.appUrl, payload: [closeOut, { ...closeOut, projectId: 999 }] });
+    assert.equal(edited.statusCode, 200, edited.body);
+    assert.deepEqual(edited.json()[0].applied, ['completed', 'spent']);
+    assert.equal(edited.json()[0].issue.time.spent, 3600);
+    assert.equal(edited.json()[1].errors.length, 1);
+    const stale = await run(changes, { token, method: 'POST', origin: config.appUrl, payload: [closeOut] });
+    assert.deepEqual(stale.json()[0].applied, []);
+    assert.equal(stale.json()[0].issue.time.spent, 3600);
 
     const epicPath = scope + '/epics';
     const epicInput = { projectId: 10, title: 'Platform modernization', description: 'Modernize shared services.', startDate: yesterday, dueDate: yesterday };
@@ -449,6 +527,7 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const issueWork = '/api/work/issue/10/1';
     const issueDetail = (await run(issueWork, { token })).json();
     const guestDetail = (await run(issueWork, { token: guest })).json();
+    assert.equal(issueDetail.author.avatarUrl, ownerAvatar);
     assert.equal(issueDetail.editable && issueDetail.canComment, true);
     assert.equal(guestDetail.editable, false);
     assert.equal(guestDetail.canComment, true);
@@ -509,6 +588,8 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const reviewPage = await reviewMerges();
     assert.equal(reviewPage.statusCode, 200, reviewPage.body);
     assert.deepEqual(reviewPage.json().items[0].roles, ['Authored', 'Review requested']);
+    assert.equal((await run('/api/personal/merges?role=Review+requested&q=%217', { token })).json().total, 1);
+    assert.equal((await run('/api/personal/merges?role=Assigned&q=%217', { token })).json().total, 0);
     const completed = await editMerge({ reviewChecklist: [{ username: 'alex', completed: true }, { username: '123456', completed: false }],
       expectedUpdatedAt: requested.json().updatedAt });
     assert.equal(completed.statusCode, 200, completed.body);
@@ -527,6 +608,7 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
       const discussion = (await run(conversation, { token })).json();
       assert.equal(discussion[0].notes.length, 2);
       assert.equal(discussion[0].notes[1].author.username, 'sam');
+      assert.equal(discussion[0].notes[1].author.avatarUrl, guestAvatar);
       assert.equal(discussion[1].notes[0].body, 'Second thread.');
       const edit = (session: string) => run(`${conversation}/${thread}/notes/${discussion[0].notes[1].id}`, {
         method: 'PUT', token: session, origin: config.appUrl, payload: { body: 'Propose a **graphite checklist**.' },

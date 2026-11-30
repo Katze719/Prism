@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode, RefObject } from 'react';
 import { api, isDemo, sameIssue } from './api.ts';
 import { Dropdown } from './dropdown.tsx';
+import { InlineMentions, PersonMention } from './mentions.tsx';
 import type { Dependency, Group, Issue, IssueRef, MergeRequest, Todo, Viewer } from './model.ts';
 import { issueKey } from './model.ts';
 import { setThemePreference, useThemeSettings } from './theme.ts';
@@ -10,6 +11,7 @@ import type { CustomTheme } from './theme.ts';
 import { ThemeEditor } from './theme-editor.tsx';
 import { themePresets } from './theme-presets.ts';
 import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
+import { ShortcutSettings } from './workspace-settings.tsx';
 
 export function Modal({ title, close, children, width = '', initialFocus }: {
   title: string; close: () => void; children: ReactNode; width?: string; initialFocus?: RefObject<HTMLElement | null>;
@@ -32,8 +34,9 @@ export function ItemDialog({ item, close }: { item: Todo | MergeRequest; close: 
   const isTodo = 'author' in item;
   const Icon = isTodo ? AtSign : GitPullRequest;
   return <Modal title={isTodo ? 'GitLab To-do' : 'Merge request'} close={close}><div className="modal-body">
-    <div className="detail-title"><Icon size={21} /><h3>{item.title}</h3></div>
-    <p className="muted">{isTodo ? `@${item.author.username} · ${item.project} · ${relative(item.createdAt)}` : `${item.project} · !${item.iid} · ${item.roles.join(', ')}`}</p>
+    <div className="detail-title"><Icon size={21} /><h3><InlineMentions text={item.title} link /></h3></div>
+    <p className="muted">{isTodo ? <><PersonMention username={item.author.username} /> · {item.project} · {relative(item.createdAt)}</> :
+      `${item.project} · !${item.iid} · ${item.roles.join(', ')}`}</p>
     {item.url && <button className="button primary" type="button" onClick={() => void api.open(item.url)}>Open in GitLab <ExternalLink size={15} /></button>}
   </div></Modal>;
 }
@@ -166,6 +169,7 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
     </section>}
     {error && <Notice error>{error}</Notice>}
     {message && <p className="success" role="status">{message}</p>}
+    <ShortcutSettings viewer={viewer} />
     {signInHelp}
     {!isDemo && <button className="button" type="button" onClick={onLogout}><LogOut size={16} /> {viewer.direct ? 'Disconnect GitLab' : 'Sign out'}</button>}
     {switchMode && <button className="text-link" type="button" onClick={switchMode}>{viewer.direct ? 'Connect through Prism server' : 'Connect directly to GitLab'}</button>}

@@ -27,7 +27,7 @@ export class DirectWorkspace {
     }
   }
 
-  async get(group: number, force = false, publish?: (value: WorkspaceSnapshot) => void, foreground?: GitLabReader) {
+  async get(group: number, force = false, publish?: (value: WorkspaceSnapshot) => void, foreground?: GitLabReader, full = false) {
     let projects: Project[];
     const entry = this.entry(group);
     try { [projects] = await Promise.all([this.scope(group), entry.loaded]); }
@@ -48,10 +48,11 @@ export class DirectWorkspace {
     }
 
     if (previous) publish?.(visible(previous, true, false));
+    if (full && entry.refresh) await entry.refresh.catch(() => undefined);
     if (!entry.refresh) {
       entry.dirty = false;
       const client = foreground && (force || !previous) ? foreground : this.client;
-      entry.refresh = this.refresh(client, group, projects, previous).then(async snapshot => {
+      entry.refresh = this.refresh(client, group, projects, full ? undefined : previous).then(async snapshot => {
         if (!this.stopped && this.entries.get(group) === entry) {
           entry.value = snapshot;
           entry.live = true;
@@ -93,7 +94,7 @@ export class DirectWorkspace {
     const before = new Date(now).toISOString();
     const allowed = new Set(projects.map(project => project.id));
     const existing = new Set(previous?.projectIds);
-    const full = !previous || now - Date.parse(previous.reconciledAt) >= reconcileAfter;
+    const full = !previous || previous.issues.some(issue => issue.author === undefined) || now - Date.parse(previous.reconciledAt) >= reconcileAfter;
     const after = previous && !full ? new Date(Date.parse(previous.updatedAt) - overlap).toISOString() : undefined;
     const issues = new Map<string, Issue>();
     if (!full && previous) for (const issue of previous.issues) {

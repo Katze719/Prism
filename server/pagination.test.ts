@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { GitLabReader } from '../src/gitlab.ts';
-import { mergePage } from '../src/model.ts';
-import type { MergeRequest } from '../src/model.ts';
+import { mergePage, timelinePage, todoPage } from '../src/model.ts';
+import type { MergeRequest, TimelineItem, Todo } from '../src/model.ts';
 
 const base = 'https://gitlab.example.test/gitlab';
 
@@ -81,4 +81,24 @@ test('merge requests are filtered by role before pagination', () => {
   assert.deepEqual(mergePage(items, 1, 'Review requested'), { items: [review], total: 1, hasMore: false });
   assert.deepEqual(mergePage(items, 1, 'Assigned').items, [review]);
   assert.deepEqual(mergePage(items, 1, 'Authored').items, authored);
+  assert.deepEqual(mergePage(items, 1, undefined, '!26'), { items: [review], total: 1, hasMore: false });
+  assert.deepEqual(mergePage(items, 1, 'Authored', '!26').items, []);
+  assert.deepEqual(mergePage(items, 1, 'Review requested', 'BACKEND').items, [review]);
+});
+
+test('tab search applies to mentions and timeline categories before pagination', () => {
+  const issue = { kind: 'issue' as const, projectId: 1, iid: 8 };
+  const mentions: Todo[] = Array.from({ length: 26 }, (_, i) => ({
+    id: i + 1, title: i === 25 ? 'Target issue' : 'Elsewhere', project: 'Core', url: base,
+    author: { id: 3, name: 'Alex', username: 'alex' }, state: 'pending', action: 'mentioned',
+    createdAt: '2026-11-30T12:00:00Z', ref: { ...issue, iid: i + 1 },
+  }));
+  const assigned = { ...mentions[25], id: 27, action: 'assigned' };
+  assert.deepEqual(todoPage([...mentions, assigned], 1, true, ' target ').items, [mentions[25]]);
+  assert.deepEqual(todoPage([...mentions, assigned], 1, false, '#26').items, [mentions[25], assigned]);
+  const entry: TimelineItem = { id: 'issue:8', title: 'Target issue', detail: 'Core · #8', date: '2026-11-30',
+    kind: 'issue', url: base, target: issue };
+  const activity: TimelineItem = { ...entry, id: 'note:3', kind: 'mention' };
+  assert.deepEqual(timelinePage([entry, activity], 1, 'activity', '#8', 1).items, [activity]);
+  assert.deepEqual(timelinePage([entry, activity], 1, 'upcoming', 'core', 1).items, [entry]);
 });

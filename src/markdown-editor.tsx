@@ -4,6 +4,8 @@ import type { KeyboardEvent, ReactNode } from 'react';
 import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api, desktop } from './api.ts';
+import { rehypeMentions } from './mention-markdown.ts';
+import { PersonMention } from './mentions.tsx';
 
 export function RichText({ text, base }: { text: string; base: string }) {
   const link = (value?: string) => {
@@ -16,9 +18,13 @@ export function RichText({ text, base }: { text: string; base: string }) {
   };
   const anchor = (url: string, label: ReactNode) => url ?
     <a href={url} target="_blank" rel="noopener noreferrer" onClick={desktop ? event => { event.preventDefault(); void api.open(url); } : undefined}>{label}</a> : label;
-  return <div className="markdown"><Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
+  return <div className="markdown"><Markdown skipHtml remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeMentions]} components={{
     a: ({ href, children }) => anchor(link(href), children),
     img: ({ src, alt }) => anchor(link(src), alt || 'Open attachment'),
+    span: ({ node, children, ...props }) => {
+      const username = node?.properties.dataGitlabMention;
+      return typeof username === 'string' ? <PersonMention username={username} /> : <span {...props}>{children}</span>;
+    },
   }}>{text}</Markdown></div>;
 }
 

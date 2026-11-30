@@ -1,11 +1,27 @@
 import { GitLabError, GitLabReader, HttpError } from '../src/gitlab.ts';
 import type { IssueRef } from '../src/model.ts';
 import type { Config } from './config.ts';
+import { ganttArchiveLimit } from '../src/workspace-integrations.ts';
 
 export type { SearchItem } from '../src/gitlab.ts';
 export { GitLabError } from '../src/gitlab.ts';
 
 export type Credential = { token: string; kind: 'oauth' | 'private' };
+
+export async function limitedBody(response: Response, limit: number) {
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel();
+    throw new HttpError(502, 'The response is too large.');
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (response.body) for await (const chunk of response.body) {
+    size += chunk.byteLength;
+    if (size > limit) throw new HttpError(502, 'The response is too large.');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
 type Bearer = Partial<{ access_token: string; refresh_token: string; expires_in: number; scope: string }>;
 export type Grant = { access: string; refresh: string; expiresAt: number };
 type TokenInfo = { id: number; user_id: number; scopes: string[]; active: boolean; revoked: boolean; access_level?: number };
@@ -62,6 +78,20 @@ export class GitLab extends GitLabReader {
     try {
       return { data: response.status === 204 ? undefined as T : await response.json() as T, response };
     } catch { throw new GitLabError(502); }
+  }
+
+  protected override async ganttArchive(target: URL) {
+    const headers: Record<string, string> = { Accept: 'application/octet-stream' };
+    if (this.credential?.kind === 'oauth') headers.Authorization = `Bearer ${this.credential.token}`;
+    else if (this.credential) headers['PRIVATE-TOKEN'] = this.credential.token;
+    let response: Response;
+    try { response = await fetch(target, { headers, redirect: 'error', signal: AbortSignal.timeout(25_000) }); }
+    catch { throw new GitLabError(503); }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new GitLabError(response.status, retrySeconds(response.headers.get('retry-after')));
+    }
+    return { archive: (await limitedBody(response, ganttArchiveLimit)).toString('base64') };
   }
 
   tokenInfo = () => this.rest<TokenInfo>('personal_access_tokens/self');

@@ -9,6 +9,9 @@ Prism is a desktop and web workspace for self-hosted GitLab CE. It puts your iss
 - **Catch up.** See what’s assigned to you, what needs a review, and where someone mentioned you. Edit labels, mark merge requests as drafts, and reply in Markdown.
 - **Plan the work.** Build epics and roadmaps, track milestones, and see what’s blocking what. Prism epics live in GitLab as issues with links.
 - **Find that one comment.** Press **Ctrl+K** (**⌘K** on macOS). Search covers issues, epics, merge requests, and their discussions. Typos are welcome.
+- **Update issues together.** Use the Work Item Board to browse assignments and Sprint Planning to review changes to assignees, milestones, estimates, time spent, and completion labels. A correction to the spent total preserves the GitLab time entries.
+- **Plan from drafts and reports.** Open Project Breakdown under Epics & Roadmaps to prepare changes or import project draft JSON and Codex audit JSON. Milestones, Team Workload, and Project Analytics include reports and drill-downs. Import capacity from the `Teams_Resources_Allocation` sheet in an Excel workbook.
+- **Follow projects.** Use GitLab Notifications to manage events for your account. Under Dependencies, Project Gantt reads dependency and consumer charts and related projects from a configured GitLab generic package.
 
 ![Prism Management Workspace showing the epic roadmap and progress](docs/screenshots/management-roadmap.png)
 
@@ -42,6 +45,12 @@ Run the server if your team wants browser access, shared blockers, and a persist
 3. Run `docker compose up -d --build` and point your HTTPS reverse proxy at `127.0.0.1:3000`.
 
 To offer this connection in the desktop app, set `PRISM_DESKTOP_URL` to the public Prism URL when building it.
+
+### Optional integrations
+
+To open a Gantt package, enter its GitLab project ID in **Dependencies → Project Gantt → Package source**. Prism defaults to the `project-gantts` package, the `gantts.zip` file, and the `gantts` folder within it. The signed-in account needs read access to the package.
+
+Set `PRISM_AI_URL`, `PRISM_AI_API_KEY`, and optionally `PRISM_AI_MODEL` on the team server or in the environment that launches the direct-mode desktop app. Use the base URL of a CodeBot-compatible chat completions service. The service receives selected draft or report text when you invoke an AI action.
 
 ## Hacking on Prism
 

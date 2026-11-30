@@ -1,7 +1,9 @@
-import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, ListTodo } from 'lucide-react';
+import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, ListTodo, Search } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from './api.ts';
+import { InlineMentions } from './mentions.tsx';
 import type { ActivityWeek, DetailRef, Epic, Issue, MergeRequest, Page, Person, TimelineItem, Todo, Workload } from './model.ts';
 import { isOverdue, issueKey } from './model.ts';
 
@@ -29,8 +31,12 @@ export function Brand() {
 }
 
 export function Avatar({ user, small }: { user: Person; small?: boolean }) {
+  const [failedUrl, setFailedUrl] = useState<string>();
+  const { avatarUrl } = user;
   return <span className={`avatar avatar-${user.id % 5}${small ? ' small' : ''}`} aria-hidden="true">
-    {user.name.trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()}
+    {avatarUrl && avatarUrl !== failedUrl ? <img src={avatarUrl} alt="" loading="lazy" decoding="async"
+      referrerPolicy="no-referrer" onError={() => setFailedUrl(avatarUrl)} /> :
+      user.name.trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()}
   </span>;
 }
 
@@ -42,6 +48,12 @@ export function Card({ title, icon: Icon, action, children, className = '' }: {
 
 export function TextLink({ children, onClick }: { children: ReactNode; onClick: () => void }) {
   return <button type="button" className="text-link" onClick={onClick}>{children}</button>;
+}
+
+export function TabSearch({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+  return <label className="search-input inline"><Search size={16} aria-hidden="true" />
+    <input type="search" aria-label={label} placeholder={label} maxLength={200} value={value} onChange={event => onChange(event.target.value)} />
+  </label>;
 }
 
 export function Stat({ icon: Icon, label, value, detail, tone, onClick }: {
@@ -82,7 +94,7 @@ export function IssueTable({ issues, onIssue, compact = false }: { issues: Issue
     <tbody>{issues.map(issue => <tr key={issueKey(issue)} onClick={() => onIssue(issue)}>
       <td><span className="issue-identity">
         {issue.state === 'closed' ? <Check size={16} className="issue-state closed" /> : <CircleDot size={16} className="issue-state" />}
-        <span><button className="row-title" type="button" onClick={event => { event.stopPropagation(); onIssue(issue); }}>{issue.title}</button>
+        <span><button className="row-title" type="button" onClick={event => { event.stopPropagation(); onIssue(issue); }}><InlineMentions text={issue.title} /></button>
           <small>{issue.project} <span className="tiny-dot">·</span> #{issue.iid}</small></span>
       </span></td>
       <td><Tags values={issue.labels.slice(0, compact ? 2 : 3)} /></td>
@@ -97,13 +109,15 @@ const actions: Record<string, string> = {
   mentioned: 'mentioned you', directly_addressed: 'addressed you', assigned: 'assigned you',
   review_requested: 'requested your review', build_failed: 'Build failed', marked: 'Added to your To-do list',
 };
-export function TodoList({ items, onTodo, compact }: { items: Todo[]; onTodo: (todo: Todo) => void; compact?: boolean }) {
-  if (!items.length) return <Empty icon={AtSign} title="You’re all caught up" detail="Items from GitLab will appear here." />;
+export function TodoList({ items, onTodo, compact, emptyTitle }: {
+  items: Todo[]; onTodo: (todo: Todo) => void; compact?: boolean; emptyTitle?: string;
+}) {
+  if (!items.length) return <Empty icon={AtSign} title={emptyTitle ?? 'You’re all caught up'} detail={emptyTitle ? undefined : 'Items from GitLab will appear here.'} />;
   return <ul className={`feed ${compact ? 'compact-feed' : ''}`}>{items.map(todo => <li key={todo.id}>
     <button className="feed-row" onClick={() => onTodo(todo)} type="button">
       <Avatar user={todo.author} />
       <span className="feed-text"><span className="feed-by"><b>{todo.author.name}</b> {actions[todo.action] ?? todo.action.replaceAll('_', ' ')}</span>
-        <strong>{todo.title}</strong><small>{todo.project}</small></span>
+        <strong><InlineMentions text={todo.title} /></strong><small>{todo.project}</small></span>
       <span className="feed-time">{relative(todo.createdAt)}{todo.state === 'pending' && <i className="unread" />}</span>
     </button>
   </li>)}</ul>;
@@ -115,7 +129,7 @@ export function MRList({ items, onMerge, emptyTitle = 'No open merge requests' }
   if (!items.length) return <Empty icon={GitPullRequest} title={emptyTitle} />;
   return <ul className="feed merge-list">{items.map(item => <li key={item.id}>
     <button className="feed-row" onClick={() => onMerge(item)} type="button"><span className="event-icon purple"><GitPullRequest size={16} /></span>
-      <span className="feed-text"><strong>{item.title}</strong><small>{item.project} · !{item.iid}</small></span>
+      <span className="feed-text"><strong><InlineMentions text={item.title} /></strong><small>{item.project} · !{item.iid}</small></span>
       <Tags values={item.draft ? [...item.roles, 'Draft'] : item.roles} /><span className="feed-time">{relative(item.updatedAt)}</span>
       <ChevronRight size={15} className="row-chevron" />
     </button>
@@ -123,12 +137,14 @@ export function MRList({ items, onMerge, emptyTitle = 'No open merge requests' }
 }
 
 const timelineIcon = { issue: CircleDot, milestone: CalendarDays, mention: AtSign, merge: GitMerge };
-export function Timeline({ items, onNavigate }: { items: TimelineItem[]; onNavigate?: (target: DetailRef, noteId?: number) => void }) {
-  if (!items.length) return <Empty icon={CalendarDays} title="Your timeline is clear" />;
+export function Timeline({ items, onNavigate, emptyTitle = 'Your timeline is clear' }: {
+  items: TimelineItem[]; onNavigate?: (target: DetailRef, noteId?: number) => void; emptyTitle?: string;
+}) {
+  if (!items.length) return <Empty icon={CalendarDays} title={emptyTitle} />;
   return <ul className="feed timeline">{items.map(item => {
     const Icon = timelineIcon[item.kind];
     const className = `event-icon ${item.kind === 'issue' ? 'blue' : item.kind === 'mention' ? 'orange' : 'purple'}`;
-    const content = <><span className={className}><Icon size={16} /></span><span className="feed-text"><strong>{item.title}</strong><small>{item.detail}</small></span>
+    const content = <><span className={className}><Icon size={16} /></span><span className="feed-text"><strong><InlineMentions text={item.title} /></strong><small><InlineMentions text={item.detail} /></small></span>
       <span className="feed-time">{dateLabel(item.date)}</span>{item.target && onNavigate ? <ChevronRight size={14} className="muted" /> :
         item.url && <ExternalLink size={14} className="muted" />}</>;
     const open = item.target && onNavigate ? () => onNavigate(item.target!, item.noteId) : item.url ? () => void api.open(item.url) : undefined;

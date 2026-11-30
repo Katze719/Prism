@@ -5,15 +5,18 @@ import fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Issue, MergeRequest, Person, Todo, Viewer } from '../src/model.ts';
-import { canEditMetadata, isMention, issueKey, mergePage, mergeRoles, pageOf, personalOverview } from '../src/model.ts';
+import { canEditMetadata, issueKey, mergePage, mergeRoles, pageOf, personalOverview, todoPage } from '../src/model.ts';
+import { avatarOrigins } from '../src/gitlab.ts';
 import { configuration, HttpError } from './config.ts';
 import type { Config } from './config.ts';
-import { GitLab, GitLabError } from './gitlab.ts';
+import { GitLab, GitLabError, limitedBody } from './gitlab.ts';
 import { Management } from './management.ts';
 import { Search } from './search.ts';
 import { Recent } from '../src/recent.ts';
 import { reviewUsername } from '../src/review-checklist.ts';
 import { digest, random, Store } from './store.ts';
+import { durationLimit } from '../src/workspace-tools.ts';
+import { packagePart, workspaceAIPrompt } from '../src/workspace-integrations.ts';
 
 const id = z.coerce.number().int().positive().safe();
 const optionalId = z.coerce.number().int().nonnegative().safe().optional();
@@ -24,6 +27,20 @@ const filters = z.object({
 });
 const scopeParams = z.object({ group: id });
 const issueParams = z.object({ projectId: id, iid: id });
+const issueChange = issueParams.extend({
+  expectedUpdatedAt: z.iso.datetime({ offset: true }),
+  assigneeId: id.nullable().optional(), milestoneId: id.nullable().optional(),
+  estimate: z.number().int().min(0).max(durationLimit).optional(),
+  spent: z.number().int().min(0).max(durationLimit).optional(),
+  expectedSpent: z.number().int().nonnegative().safe().optional(),
+  completed: z.literal(true).optional(),
+}).refine(value => value.spent === undefined || value.expectedSpent !== undefined);
+const issueDraft = z.object({
+  id: z.uuid(), projectId: id, title: z.string().trim().min(1).max(255), description: z.string().max(50_000),
+  epic: z.boolean(), dueDate: z.iso.date().nullable().optional(), startDate: z.iso.date().nullable().optional(),
+  assigneeIds: z.array(id).max(100).optional(), milestoneId: id.nullable().optional(),
+  labels: z.array(z.string().trim().min(1).max(255)).max(100).optional(),
+});
 const scopedRef = scopeParams.extend(issueParams.shape);
 const workParams = issueParams.extend({ kind: z.enum(['issue', 'merge_request']) });
 const discussionId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
@@ -160,7 +177,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
       const profile = await gitlab.user();
       if (profile.id !== user.id) throw new HttpError(401, 'GitLab authorization changed.');
       const [groups, tokens] = await Promise.all([management.groups(profile, gitlab), store.tokens('personal', [user.id])]);
-      return { user: profile, groups, personalToken: tokens.has(user.id), gitlabUrl: cfg.gitlabUrl };
+      return { user: profile, groups, personalToken: tokens.has(user.id), gitlabUrl: cfg.gitlabUrl, workspaceAI: Boolean(cfg.workspaceAI) };
     } catch (error) {
       if (error instanceof HttpError && error.status === 401) {
         const token = sessionToken(request);
@@ -294,16 +311,28 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
 
   app.get('/api/personal/merges', async request => {
     const { user, gitlab } = await authed(request);
-    const { page, role } = z.object({ page: pagination, role: z.enum(mergeRoles).optional() }).parse(request.query);
-    return mergePage(await myMerges(user, gitlab), page, role);
+    const { page, role, q } = z.object({ page: pagination, role: z.enum(mergeRoles).optional(), q: filters.shape.q }).parse(request.query);
+    return mergePage(await myMerges(user, gitlab), page, role, q);
+  });
+
+  app.get('/api/users/profile', async request => {
+    const { gitlab } = await authed(request);
+    const { username } = z.object({ username: z.string().regex(reviewUsername) }).parse(request.query);
+    return gitlab.userProfile(username);
+  });
+
+  app.get('/api/personal/desktop-notifications', async request => {
+    const { user, gitlab } = await authed(request);
+    attempt(`desktop-notifications:${user.id}`, 12, 60_000);
+    const { since } = z.object({ since: z.coerce.number().int().nonnegative().safe() }).parse(request.query);
+    return gitlab.desktopTodos(Math.max(since, Date.now() - 24 * 60 * 60_000));
   });
 
   for (const view of ['mentions', 'inbox'] as const) {
     app.get('/api/personal/' + view, async request => {
       const { user, gitlab } = await authed(request);
-      const { page, state } = z.object({ page: pagination, state: z.enum(['pending', 'done']).default('pending') }).parse(request.query);
-      const todos = await myTodos(user, gitlab, state);
-      return pageOf(view === 'mentions' ? todos.filter(isMention) : todos, page);
+      const { page, state, q } = z.object({ page: pagination, state: z.enum(['pending', 'done']).default('pending'), q: filters.shape.q }).parse(request.query);
+      return todoPage(await myTodos(user, gitlab, state), page, view === 'mentions', q ?? '');
     });
   }
 
@@ -332,6 +361,97 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     const { user, gitlab } = await authed(request);
     const { page, state, ...query } = filters.extend({ page: pagination, state: z.enum(['opened', 'closed']).optional() }).parse(request.query);
     return management.issues(group, user, gitlab, query, state, page);
+  });
+
+  app.get('/api/groups/:group/workspace', async request => {
+    const { group } = scopeParams.parse(request.params);
+    const { page } = z.object({ page: pagination }).parse(request.query);
+    const { user, gitlab } = await authed(request);
+    return management.workspace(group, user, gitlab, page);
+  });
+
+  app.get('/api/personal/notification-projects', async request => {
+    const { gitlab } = await authed(request);
+    const { q, page } = z.object({ q: z.string().trim().max(200).default(''), page: pagination }).parse(request.query);
+    return gitlab.notificationProjects(q, page);
+  });
+
+  app.get('/api/personal/board', async request => {
+    const { gitlab } = await authed(request);
+    return gitlab.personalBoardIssues();
+  });
+
+  app.get('/api/personal/notification-projects/:project', async request => {
+    const { gitlab } = await authed(request);
+    return gitlab.projectNotification(z.object({ project: id }).parse(request.params).project);
+  });
+
+  app.put('/api/personal/notification-projects/:project', async request => {
+    const { gitlab, user } = await authed(request);
+    const { project } = z.object({ project: id }).parse(request.params);
+    const edit = z.object({ expectedVersion: z.string().min(1).max(10_000),
+      event: z.enum(['merged', 'pipelines', 'releases']).optional(), enabled: z.boolean().optional(),
+    }).refine(value => Boolean(value.event) === (value.enabled !== undefined)).parse(request.body);
+    return store.lock(`notification:${user.id}:${project}`, () => gitlab.editProjectNotification(project, edit));
+  });
+
+  app.get('/api/workspace/gantt', async request => {
+    const { gitlab, user } = await authed(request);
+    attempt(`workspace-gantt:${user.id}`, 12, 60_000);
+    const source = z.object({ project: id, packageName: z.string().regex(packagePart), filename: z.string().regex(packagePart),
+      directory: z.string().max(256) }).parse(request.query);
+    return gitlab.workspaceGantt(source);
+  });
+
+  app.post('/api/workspace/ai', detailsLimit, async request => {
+    const { user } = await authed(request);
+    const config = cfg.workspaceAI;
+    if (!config) throw new HttpError(404, 'The optional AI service is disabled.');
+    attempt(`workspace-ai:${user.id}`, 12, 60_000);
+    const { action, input } = z.object({ action: z.enum(['title', 'duplicates', 'report']), input: z.object({
+      title: z.string().max(255), description: z.string().max(50_000), kind: z.string().max(30).optional(),
+      candidates: z.array(z.object({ title: z.string().max(255), iid: id })).max(60).optional(),
+    }) }).parse(request.body);
+    const prompt = workspaceAIPrompt(action, input);
+    try {
+      const response = await fetch(`${config.url}/chat/completions`, { method: 'POST', signal: AbortSignal.timeout(25_000), redirect: 'error',
+        headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: config.model, messages: [{ role: 'system', content: prompt.system }, { role: 'user', content: prompt.user }] }),
+      });
+      if (!response.ok) { await response.body?.cancel(); throw new Error(); }
+      const result = JSON.parse((await limitedBody(response, 250_000)).toString('utf8'));
+      const text = result.choices?.[0]?.message?.content;
+      if (typeof text !== 'string' || !text.trim()) throw new Error();
+      return { text: text.trim().slice(0, 25_000) };
+    } catch { throw new HttpError(502, 'The configured AI service did not return a response.'); }
+  });
+
+  app.get('/api/groups/:group/workspace/projects/:projectId', async request => {
+    const { group, projectId } = scopeParams.extend({ projectId: id }).parse(request.params);
+    const { user, gitlab } = await authed(request);
+    await management.project(group, { projectId, iid: 0 }, user, gitlab);
+    return gitlab.workOptions(projectId);
+  });
+
+  app.post('/api/groups/:group/workspace/changes', async request => {
+    const { group } = scopeParams.parse(request.params);
+    const { user, gitlab } = await authed(request);
+    attempt(`workspace-edit:${user.id}`, 30, 60_000);
+    const patches = z.array(issueChange).min(1).max(50)
+      .refine(items => new Set(items.map(issueKey)).size === items.length).parse(request.body);
+    const result = await management.changeWorkspaceIssues(group, user, gitlab, patches);
+    assigned.clear();
+    return result;
+  });
+
+  app.post('/api/groups/:group/workspace/issues', detailsLimit, async request => {
+    const { group } = scopeParams.parse(request.params);
+    const { user, gitlab } = await authed(request);
+    attempt(`workspace-create:${user.id}`, 60, 60_000);
+    const { draft, recoverOnly } = z.object({ draft: issueDraft, recoverOnly: z.boolean() }).parse(request.body);
+    const result = await management.createWorkspaceIssue(group, user, gitlab, draft, recoverOnly);
+    assigned.clear();
+    return result;
   });
 
   app.get('/api/work/:kind/:projectId/:iid', async request => {
@@ -489,7 +609,8 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     const { user, gitlab } = await authed(request);
     const { group } = scopeParams.parse(request.params);
     attempt(`refresh:${group}:${user.id}`, 12, 60_000);
-    await management.refresh(group, user, gitlab);
+    const { full } = z.object({ full: z.boolean().optional() }).parse(request.body ?? {});
+    await management.refresh(group, user, gitlab, full);
     return reply.code(202).send({ status: 'queued' });
   });
 
@@ -565,7 +686,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     try {
       const html = await readFile(new URL('index.html', distUrl), 'utf8');
       return reply.type('text/html; charset=utf-8').header('Cache-Control', 'no-cache')
-        .header('Content-Security-Policy', "default-src 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").send(html);
+        .header('Content-Security-Policy', `default-src 'self'; img-src 'self' data: ${new URL(cfg.gitlabUrl).origin} ${avatarOrigins.join(' ')}; object-src 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`).send(html);
     } catch { throw new HttpError(503, 'Build the Prism frontend or start the Vite development server.'); }
   });
 

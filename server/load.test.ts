@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { createApp } from './index.ts';
 import { configuration } from './config.ts';
+import { workspaceIndexVersion } from './store.ts';
 
 const db = process.env.PRISM_TEST_DATABASE_URL;
 test('indexed management overview and first issue page with 200 viewers', { skip: !db || process.env.PRISM_TEST_LOAD !== '1', timeout: 90_000 }, async () => {
@@ -78,8 +79,8 @@ test('indexed management overview and first issue page with 200 viewers', { skip
           'confidential',false)
       FROM (SELECT idx,(idx-1)%$2+1 AS project,(idx-1)/$2+1 AS iid,(idx-1)%$3+1 AS assignee FROM generate_series(1,$4) AS idx) AS fixture`,
       [groupId, projectCount, userCount, issueCount]);
-    await store.pool.query(`INSERT INTO prism_issue_sync (group_id,viewer_id,project_ids,updated_at,reconciled_at,last_error)
-      VALUES ($1,0,ARRAY(SELECT generate_series(1,$2)),now(),now(),false)`, [groupId, projectCount]);
+    await store.pool.query(`INSERT INTO prism_issue_sync (group_id,viewer_id,project_ids,updated_at,reconciled_at,last_error,data_version)
+      VALUES ($1,0,ARRAY(SELECT generate_series(1,$2)),now(),now(),false,$3)`, [groupId, projectCount, workspaceIndexVersion]);
     await store.pool.query('ANALYZE prism_issues');
 
     const readers = tokens.map(token => ({ authorization: 'Bearer ' + token }));

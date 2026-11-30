@@ -1,5 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { mapLimit } from './concurrency.ts';
+import { changeIssue, createDraftIssue } from './workspace-writes.ts';
+import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData } from './workspace-tools.ts';
+import type { NotificationEdit } from './workspace-integrations.ts';
 import { directCache, type DirectCache } from './direct-cache.ts';
 import { DirectRequests } from './direct-requests.ts';
 import { DirectWorkspace, type WorkspaceSnapshot } from './direct-workspace.ts';
@@ -7,8 +10,8 @@ import { summarizeEpic } from './epics.ts';
 import { GitLabError, GitLabReader, HttpError } from './gitlab.ts';
 import { LocalSearch, type SearchProjects, type SearchUpdates } from './local-search.ts';
 import { summarize } from './metrics.ts';
-import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, Project, SearchKind, TimelineItem, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
-import { canEditMetadata, isMention, issueKey, pageOf, personalOverview, timeline } from './model.ts';
+import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, Project, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
+import { canEditMetadata, isMention, issueKey, pageOf, personalOverview, timeline, timelinePage } from './model.ts';
 import { Recent } from './recent.ts';
 
 type DirectInfo = { gitlabUrl: string | null; persisted: boolean; writable: boolean; generation: number; oauth?: boolean };
@@ -130,7 +133,15 @@ export class DirectReader extends GitLabReader {
       return [...new Map(results.map(todo => [todo.id, todo])).values()].sort((a, b) => b.id - a.id);
     });
   }
-  async personalTimeline(kind: 'all' | 'upcoming' | 'activity', page: number, size = 25): Promise<Page<TimelineItem>> {
+  async personalTimeline(kind: TimelineKind, page: number, size = 25, query = ''): Promise<Page<TimelineItem>> {
+    if (query) {
+      const [issues, merges, todos] = await Promise.all([
+        kind === 'activity' ? [] : this.assigned(),
+        kind === 'upcoming' ? [] : this.myMerges(),
+        kind === 'upcoming' ? [] : this.myTodos('pending'),
+      ]);
+      return timelinePage(timeline(issues, merges, todos), page, kind, query, size);
+    }
     const [issues, merges] = await Promise.all([kind === 'activity' ? [] : this.assigned(), kind === 'upcoming' ? [] : this.myMerges()]);
     const upcoming = timeline(issues, [], []);
     if (kind === 'upcoming') return pageOf(upcoming, page, size);
@@ -235,6 +246,52 @@ export class DirectReader extends GitLabReader {
     const list = ({ issues }: WorkspaceSnapshot) => pageOf(issues.filter(issue => !issue.epic &&
       (!filters.state || issue.state === filters.state) && matches(issue, filters)), page);
     return list(await this.workspace.get(group, false, publish && (value => publish(list(value))), this));
+  }
+
+  async workbench(group: number, publish?: (value: WorkspaceData) => void) {
+    const data = ({ issues, projects, updatedAt, stale }: WorkspaceSnapshot): WorkspaceData => ({
+      issues, projects, sync: { updatedAt, state: stale ? 'stale' : 'ready', indexed: false },
+    });
+    return data(await this.workspace.get(group, false, publish && (value => publish(data(value))), this));
+  }
+
+  refreshWorkbench(group: number, full: boolean) { return this.workspace.get(group, true, undefined, this, full); }
+
+  async projectWorkOptions(group: number, project: number) {
+    await this.requireProject(group, project);
+    return this.workOptions(project);
+  }
+
+  saveProjectNotification(project: number, edit: NotificationEdit) {
+    return this.serialize(`notification:${project}`, () => this.editProjectNotification(project, edit));
+  }
+
+  async changeWorkspaceIssues(group: number, patches: IssueChange[]) {
+    this.writeAccess();
+    const projects = new Set((await this.scope(group)).map(project => project.id));
+    const viewer = await this.identity();
+    return mapLimit(patches, 4, async (patch): Promise<IssueChangeResult> => {
+      const ref = { projectId: patch.projectId, iid: patch.iid };
+      if (!projects.has(ref.projectId)) return { ref, applied: [], errors: [{ message: 'This issue is unavailable in this workspace.' }] };
+      try {
+        return await this.serialize('issue' + issueKey(ref), async () => {
+          try { return await changeIssue(this, ref, patch, viewer.id); }
+          finally { this.recache(ref.projectId); this.searchIndex.invalidate({ ...ref, kind: 'issue' }); }
+        });
+      } catch (error) {
+        return { ref, applied: [], errors: [{ message: error instanceof HttpError ? error.message : 'GitLab did not confirm this change.' }] };
+      }
+    });
+  }
+
+  async createWorkspaceIssue(group: number, draft: IssueDraft, recoverOnly: boolean) {
+    await this.requireProject(group, draft.projectId);
+    return this.serialize(`draft:${draft.projectId}:${draft.id}`, async () => {
+      const result = await createDraftIssue(this, draft, (await this.identity()).id, recoverOnly);
+      this.recache(draft.projectId);
+      this.searchIndex.invalidate({ ...result.issue, kind: 'issue' });
+      return result;
+    });
   }
 
   async work(ref: WorkRef) {

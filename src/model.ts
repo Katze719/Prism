@@ -1,4 +1,5 @@
-export type Person = { id: number; name: string; username: string };
+export type Person = { id: number; name: string; username: string; avatarUrl?: string };
+export type UserProfile = Person & { webUrl: string; avatarUrl: string };
 export type Project = { id: number; name: string; path: string };
 export type Milestone = {
   id: number;
@@ -26,6 +27,8 @@ export type Issue = IssueRef & {
   updatedAt: string;
   closedAt: string | null;
   confidential: boolean;
+  author?: Person | null;
+  time?: { estimate: number; spent: number };
   epic?: EpicMetadata;
 };
 export type MergeRequest = {
@@ -63,6 +66,7 @@ export type TimelineItem = {
   target?: WorkRef | MilestoneRef;
   noteId?: number;
 };
+export type TimelineKind = 'all' | 'upcoming' | 'activity';
 export type Group = {
   id: number;
   name: string;
@@ -75,6 +79,7 @@ export type Viewer = {
   groups: Group[];
   personalToken: boolean;
   gitlabUrl: string | null;
+  workspaceAI?: boolean;
   direct?: { persisted: boolean; writable: boolean; oauth?: boolean };
 };
 export type Page<T> = { items: T[]; total: number | null; hasMore: boolean };
@@ -206,6 +211,28 @@ export function pageOf<T>(items: T[], page = 1, size = 25): Page<T> {
   return { items: items.slice((page - 1) * size, page * size), total: items.length, hasMore: items.length > page * size };
 }
 
-export function mergePage(items: MergeRequest[], page: number, role?: MergeRole): Page<MergeRequest> {
-  return pageOf(role ? items.filter(item => item.roles.includes(role)) : items, page);
+export function matchesTabQuery(query: string, ...fields: (string | undefined)[]) {
+  const text = query.trim().toLowerCase();
+  if (!text) return true;
+  if (/^[#!]\d+$/.test(text)) return fields.includes(text);
+  return fields.some(field => field?.toLowerCase().includes(text));
+}
+
+export function mergePage(items: MergeRequest[], page: number, role?: MergeRole, query = ''): Page<MergeRequest> {
+  return pageOf(items.filter(item => (!role || item.roles.includes(role)) &&
+    matchesTabQuery(query, item.title, item.project, `!${item.iid}`)), page);
+}
+
+export function todoPage(items: Todo[], page: number, mentionsOnly: boolean, query: string): Page<Todo> {
+  return pageOf(items.filter(item => (!mentionsOnly || isMention(item)) && matchesTabQuery(query, item.title, item.project,
+    item.author.name, '@' + item.author.username, item.ref && `${item.ref.kind === 'issue' ? '#' : '!'}${item.ref.iid}`)), page);
+}
+
+export function timelinePage(items: TimelineItem[], page: number, kind: TimelineKind, query: string, size = 25): Page<TimelineItem> {
+  return pageOf(items.filter(item => {
+    const upcoming = item.kind === 'issue' || item.kind === 'milestone';
+    const ref = item.target;
+    return (kind === 'all' || (kind === 'upcoming') === upcoming) && matchesTabQuery(query, item.title, item.detail,
+      ref && ref.kind !== 'milestone' ? `${ref.kind === 'issue' ? '#' : '!'}${ref.iid}` : undefined);
+  }), page, size);
 }

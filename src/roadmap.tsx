@@ -6,8 +6,8 @@ import { Modal, SearchDialog } from './dialogs.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { EpicGraph } from './epic-graph.tsx';
 import type { Epic, EpicDetail, Group, Issue, Project } from './model.ts';
-import { issueKey } from './model.ts';
-import { Empty, errorMessage, issueTerm, Notice } from './ui.tsx';
+import { issueKey, matchesTabQuery } from './model.ts';
+import { Empty, errorMessage, issueTerm, Notice, TabSearch } from './ui.tsx';
 
 export function CreateEpicDialog({ group, projects, close, onCreate }: {
   group: Group; projects: Project[]; close: () => void; onCreate: (epic: Epic) => void;
@@ -49,6 +49,8 @@ export function EpicMembers({ group, detail, onIssue, onChange, onDetails }: {
 }) {
   const [choosing, setChoosing] = useState(false);
   const [view, setView] = useState<'graph' | 'list'>('graph');
+  const [query, setQuery] = useState('');
+  const members = detail.issues.filter(issue => matchesTabQuery(query, issue.title, issue.project, `#${issue.iid}`));
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const change = async (issue: Issue, remove: boolean) => {
@@ -63,15 +65,16 @@ export function EpicMembers({ group, detail, onIssue, onChange, onDetails }: {
         <button type="button" aria-pressed={view === 'graph'} onClick={() => setView('graph')}><Network size={14} /> Graph</button>
         <button type="button" aria-pressed={view === 'list'} onClick={() => setView('list')}><List size={14} /> Issues</button>
       </div>
+      {view === 'list' && <TabSearch label="Search linked issues" value={query} onChange={setQuery} />}
       {detail.editable && <button className="button small-button" type="button" disabled={pending} onClick={() => setChoosing(true)}><Plus size={15} /> Add issue</button>}
       {onDetails && <button className="button small-button" type="button" onClick={onDetails}>Open epic details</button>}
       {detail.epic.url && <button className="button small-button" type="button" onClick={() => void api.open(detail.epic.url)}>Open in GitLab <ExternalLink size={14} /></button>}
     </div>
     {error && <Notice error>{error}</Notice>}
-    {view === 'graph' ? <EpicGraph detail={detail} groupId={group.id} onIssue={onIssue} /> : detail.issues.length ? <ul className="epic-member-list">{detail.issues.map(issue => <li key={issueKey(issue)}>
+    {view === 'graph' ? <EpicGraph detail={detail} groupId={group.id} onIssue={onIssue} /> : members.length ? <ul className="epic-member-list">{members.map(issue => <li key={issueKey(issue)}>
       <button className="row-title" type="button" onClick={() => onIssue(issue)}><strong>{issue.title}</strong><small>{issueTerm(issue)} · {issue.state === 'closed' ? 'Closed' : 'Open'}</small></button>
       {detail.editable && <button className="icon-button" type="button" aria-label={`Remove ${issue.title} from epic`} disabled={pending} onClick={() => void change(issue, true)}><Trash2 size={16} /></button>}
-    </li>)}</ul> : <Empty icon={Layers3} title="No issues linked" />}
+    </li>)}</ul> : <Empty icon={Layers3} title={query.trim() ? 'No matching linked issues' : 'No issues linked'} />}
     {choosing && <SearchDialog title="Add issue to epic" group={group} excluded={detail.issues} close={() => setChoosing(false)} onIssue={issue => void change(issue, false)} />}
   </div>;
 }
