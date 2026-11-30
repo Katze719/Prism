@@ -171,7 +171,7 @@ export function DependencyGantt({ preference, base, writable, demo }: { preferen
             <button type="button" className={mode === 'dependency' ? 'active' : ''} aria-pressed={mode === 'dependency'} onClick={() => setMode('dependency')}>Dependencies</button>
             <button type="button" className={mode === 'consumer' ? 'active' : ''} aria-pressed={mode === 'consumer'} onClick={() => setMode('consumer')}>Consumers</button>
           </div>
-          {teams.length > 1 && <Dropdown label="Diagram team" value={team} options={[{ value: '', label: 'All teams' }, ...teams.map(team => ({ value: team, label: team }))]} onChange={setTeam} />}
+          {teams.length > 1 && <Dropdown searchable label="Diagram team" value={team} options={[{ value: '', label: 'All teams' }, ...teams.map(team => ({ value: team, label: team }))]} onChange={setTeam} />}
           <TabSearch label="Search diagrams" value={query} onChange={setQuery} />
           {chart && <Dropdown label="Diagram" value={chart.id} options={charts.map(item => ({ value: item.id, label: `${item.team} · ${item.project}/${item.branch}` }))} onChange={select} />}
           {chart?.generated && <span className="muted" title={chart.generated}>Generated {new Date(chart.generated).toLocaleString()}</span>}

@@ -126,6 +126,12 @@ export type WorkRef = IssueRef & { kind: SearchParent };
 export type MilestoneRef = MilestoneScope & { kind: 'milestone'; id: number };
 export type DetailRef = WorkRef | MilestoneRef;
 export type WorkState = 'opened' | 'closed' | 'merged' | 'locked';
+export type PipelineSummary = { id: number; projectId: number; status: string; sha: string; url: string };
+export type PipelineJob = { id: number; name: string; stage: string; status: string; url: string; artifacts: boolean };
+export type JobTrace = { text: string; truncated: boolean };
+export type DiffVersion = { id: number; base: string; start: string; head: string };
+export type MergeDiff = { oldPath: string; newPath: string; diff: string; limited: boolean; removed: boolean; added: boolean; renamed: boolean };
+export type DiffPosition = DiffVersion & { oldPath: string; newPath: string; oldLine?: number; newLine?: number };
 export type ReviewChecklistEntry = { username: string; completed: boolean };
 export type WorkDetail = WorkRef & {
   title: string; description: string; project: string; projectPath: string; url: string; state: WorkState;
@@ -145,7 +151,7 @@ export type WorkOptions = { labels: { name: string; color: string }[]; people: P
 export const canEditMetadata = (work: WorkDetail) => work.editable && (work.kind === 'merge_request' || work.canPlan);
 export type DiscussionNote = {
   id: number; body: string; author: Person | null; createdAt: string; updatedAt: string; system: boolean;
-  internal: boolean; resolved: boolean; resolvable: boolean; position?: { path: string; line: number | null };
+  internal: boolean; resolved: boolean; resolvable: boolean; position?: { path: string; line: number | null; oldLine?: number; newLine?: number; head?: string };
 };
 export type Discussion = { id: string; notes: DiscussionNote[] };
 export type MilestoneDetail = { milestone: Milestone; description: string; updatedAt: string; editable: boolean };
@@ -153,6 +159,11 @@ export type MilestoneItems = { issues: Issue[]; merges: MergeRequest[] };
 export type MilestoneEdit = { title: string; description: string; startDate: string | null; dueDate: string | null;
   state: 'active' | 'closed'; expectedUpdatedAt: string };
 export type SearchKind = SearchParent | 'comment' | 'epic';
+export type SearchFilters = {
+  group?: number; project?: number; state?: WorkState; author?: number; assignee?: number;
+  label?: string; updatedFrom?: string; updatedTo?: string;
+};
+export type SavedSearch = { id: string; name: string; q: string; kind?: SearchKind; filters: SearchFilters };
 export type SearchHit = IssueRef & { kind: SearchKind; parent: SearchParent; noteId: number | null; title: string; project: string; url: string; snippet: string };
 export type SearchPage = Page<SearchHit> & {
   indexedProjects: number; totalProjects: number; state: 'ready' | 'indexing' | 'partial'; indexStage?: 'metadata' | 'comments';

@@ -1,4 +1,5 @@
-import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueRef, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchParent, Todo, UserProfile, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
+import type { DiffPosition, DiffVersion, JobTrace, MergeDiff, PipelineJob, PipelineSummary } from './model.ts';
+import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueRef, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchFilters, SearchParent, Todo, UserProfile, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
 import { canEditMetadata } from './model.ts';
 import { epicDescription, epicMarker, epicMetadata, visibleEpicDescription } from './epics.ts';
 import { readReviewChecklist, reviewUsername, writeReviewChecklist } from './review-checklist.ts';
@@ -32,7 +33,8 @@ export type RawMerge = {
   id: number; iid: number; title: string; web_url: string; draft?: boolean; work_in_progress?: boolean;
   updated_at: string; references?: { full: string }; author?: RawPerson; assignees?: RawPerson[]; reviewers?: RawPerson[];
   project_id?: number; target_project_id?: number; created_at?: string; state?: WorkState; description?: string | null;
-  source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[]; user_notes_count?: number;
+  head_pipeline?: { id: number; project_id: number; status: string; sha: string; web_url: string };
+  sha?: string; diff_refs?: { head_sha?: string }; source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[]; user_notes_count?: number;
 };
 const mergeScopes = { created_by_me: 'Authored', assigned_to_me: 'Assigned', reviews_for_me: 'Review requested' } as const;
 type MergeScope = keyof typeof mergeScopes;
@@ -44,7 +46,7 @@ type RawTodo = {
 };
 type RawDiscussionNote = { id: number; body: string; author?: RawPerson; created_at: string; updated_at: string; system?: boolean;
   internal?: boolean; confidential?: boolean; resolved?: boolean; resolvable?: boolean;
-  position?: { new_path?: string; old_path?: string; new_line?: number; old_line?: number } | null };
+  position?: { new_path?: string; old_path?: string; new_line?: number; old_line?: number; head_sha?: string } | null };
 type RawDiscussion = { id: string; notes: RawDiscussionNote[] };
 
 type RawProject = { id: number; name: string; path_with_namespace: string; archived?: boolean; issues_enabled?: boolean; issues_access_level?: string;
@@ -53,6 +55,8 @@ type RawLink = RawIssue & { link_type: string; issue_link_id: number };
 export type SearchItem = {
   iid: number; title: string; description: string | null; web_url: string; updated_at: string;
   user_notes_count: number; moved_to_id?: number | null;
+  state?: WorkState; author?: Pick<RawPerson, 'id'> | null; assignees?: Pick<RawPerson, 'id'>[];
+  assignee?: Pick<RawPerson, 'id'> | null; labels?: string[];
 };
 export type SearchNote = { id: number; body: string; system: boolean; updated_at: string };
 export type CommentTarget = { ref: WorkRef; url: string; title: string; project: string; updatedAt: string; participant: boolean };
@@ -259,6 +263,8 @@ export abstract class GitLabReader {
     return { ...person, avatarUrl: person.avatarUrl ?? '', webUrl: this.link(user.web_url ?? '') };
   }
 
+  async project(id: number) { return asProject(await this.rest<RawProject>(`projects/${id}`)); }
+
   async issue(ref: IssueRef) {
     return this.normalizeIssue(await this.rest<RawIssue>(`projects/${ref.projectId}/issues/${ref.iid}`));
   }
@@ -325,7 +331,8 @@ export abstract class GitLabReader {
         id: note.id, body: note.body, author: note.author ? this.person(note.author) : null,
         createdAt: note.created_at, updatedAt: note.updated_at, system: Boolean(note.system),
         internal: Boolean(note.internal || note.confidential), resolved: Boolean(note.resolved), resolvable: Boolean(note.resolvable),
-        ...(path ? { position: { path, line: note.position?.new_line ?? note.position?.old_line ?? null } } : {}),
+        ...(path ? { position: { path, line: note.position?.new_line ?? note.position?.old_line ?? null,
+          newLine: note.position?.new_line, oldLine: note.position?.old_line, head: note.position?.head_sha } } : {}),
       };
     }) };
   }
@@ -642,7 +649,8 @@ export abstract class GitLabReader {
   }
 
   async indexMergeCursor(project: Project, after: string | undefined, before: string, cursor?: string) {
-    type Node = { iid: string; title: string; description: string | null; webUrl: string; updatedAt: string; userNotesCount: number };
+    type Node = { iid: string; title: string; description: string | null; webUrl: string; updatedAt: string; userNotesCount: number; state: WorkState;
+      author?: { id: string }; assignees?: { nodes: { id: string }[] }; labels?: { nodes: { title: string }[] } };
     const result = await this.desktopQuery<{ project: { mergeRequests: {
       nodes: Node[]; pageInfo: { hasNextPage: boolean; endCursor: string | null };
     } } | null }>('index_merges', { path: project.path, cursor, after, before });
@@ -652,7 +660,10 @@ export abstract class GitLabReader {
       throw new HttpError(502, 'GitLab returned an invalid merge request cursor.');
     }
     return { items: nodes.map(node => ({ iid: Number(node.iid), title: node.title, description: node.description,
-      web_url: node.webUrl, updated_at: node.updatedAt, user_notes_count: node.userNotesCount })),
+      web_url: node.webUrl, updated_at: node.updatedAt, user_notes_count: node.userNotesCount, state: node.state,
+      author: node.author && { id: Number(node.author.id.split('/').at(-1)) },
+      assignees: node.assignees?.nodes.map(user => ({ id: Number(user.id.split('/').at(-1)) })),
+      labels: node.labels?.nodes.map(label => label.title) })),
     next: pageInfo.hasNextPage ? pageInfo.endCursor ?? undefined : undefined };
   }
 
@@ -662,6 +673,16 @@ export abstract class GitLabReader {
       'iids[]': iid,
       issue_type: parent === 'issue' ? 'issue' : undefined,
       non_archived: false,
+    }, 1, 20);
+  }
+
+  projectSearchPreview(project: number, parent: SearchParent, query: string, filters: SearchFilters) {
+    return this.page<SearchItem & { project_id: number }>(itemPath(project, parent), {
+      scope: 'all', order_by: 'updated_at', sort: 'desc', search: query || undefined,
+      state: filters.state, author_id: filters.author, assignee_id: filters.assignee,
+      labels: filters.label?.includes(',') ? undefined : filters.label,
+      updated_after: filters.updatedFrom, updated_before: filters.updatedTo,
+      issue_type: parent === 'issue' ? 'issue' : undefined,
     }, 1, 20);
   }
 
@@ -772,6 +793,73 @@ export abstract class GitLabReader {
     const raw = await this.rest<RawIssue | RawMerge>(workPath(work), {}, 'PUT', fields);
     const { editable, canComment, canPlan } = work;
     return { ...this.normalizeWork(work, raw), editable, canComment, canPlan };
+  }
+
+  async mergeActivity(ref: WorkRef) {
+    const raw = await this.rest<RawMerge>(workPath(ref));
+    const pipeline = raw.head_pipeline;
+    return {
+      head: raw.sha ?? raw.diff_refs?.head_sha ?? null,
+      pipeline: pipeline ? { id: pipeline.id, projectId: pipeline.project_id, status: pipeline.status,
+        sha: pipeline.sha, url: this.link(pipeline.web_url) } satisfies PipelineSummary : null,
+    };
+  }
+
+  async mergePipeline(ref: WorkRef) { return (await this.mergeActivity(ref)).pipeline; }
+
+  async mergeReplyBaseline(ref: WorkRef) {
+    const { items } = await this.page<RawDiscussionNote>(workPath(ref) + '/notes', { order_by: 'created_at', sort: 'desc' }, 1, 1);
+    const latest = items[0];
+    return latest ? { id: latest.id, createdAt: latest.created_at } : null;
+  }
+
+  async hasMergeReply(ref: WorkRef, viewer: number, since: { id: number; createdAt: string } | null) {
+    for await (const notes of this.batches<RawDiscussionNote>(workPath(ref) + '/notes', { order_by: 'created_at', sort: 'desc' }, false, 25)) {
+      for (const note of notes) {
+        if (since && Date.parse(note.created_at) < Date.parse(since.createdAt)) return false;
+        if (!note.system && note.author && note.author.id !== viewer && (!since || note.id > since.id)) return true;
+      }
+    }
+    return false;
+  }
+
+  async pipelineJobs(project: number, pipeline: number, page: number, failed: boolean): Promise<Page<PipelineJob>> {
+    type Job = { id: number; name: string; stage: string; status: string; web_url: string; artifacts_file?: { filename?: string }; artifacts?: { file_type?: string }[] };
+    const result = await this.page<Job>(`projects/${project}/pipelines/${pipeline}/jobs`, { scope: failed ? "failed" : undefined }, page);
+    return { ...result, items: result.items.map(job => ({ id: job.id, name: job.name, stage: job.stage, status: job.status,
+      url: this.link(job.web_url), artifacts: Boolean(job.artifacts_file?.filename || job.artifacts?.some(artifact => artifact.file_type === 'archive')) })) };
+  }
+
+  jobTrace(project: number, job: number) { return this.rest<JobTrace>(`projects/${project}/jobs/${job}/trace`); }
+
+  async mergeVersions(ref: WorkRef): Promise<DiffVersion[]> {
+    const { items } = await this.page<{ id: number; base_commit_sha: string; start_commit_sha: string; head_commit_sha: string }>(
+      workPath(ref) + '/versions', {}, 1, 25);
+    return items.map(version => ({ id: version.id, base: version.base_commit_sha, start: version.start_commit_sha, head: version.head_commit_sha }));
+  }
+
+  async mergeDiffs(ref: WorkRef, page: number): Promise<Page<MergeDiff>> {
+    type Diff = { old_path: string; new_path: string; diff: string; collapsed?: boolean; too_large?: boolean;
+      deleted_file: boolean; new_file: boolean; renamed_file: boolean };
+    const result = await this.page<Diff>(workPath(ref) + '/diffs', {}, page, 10);
+    return { ...result, items: result.items.map(file => ({ oldPath: file.old_path, newPath: file.new_path,
+      diff: file.diff, limited: Boolean(file.collapsed || file.too_large || !file.diff), removed: file.deleted_file, added: file.new_file, renamed: file.renamed_file })) };
+  }
+
+  async mergeVersionFiles(ref: WorkRef, version: number) {
+    const result = await this.rest<{ diffs: { old_path: string; new_path: string; diff: string }[] }>(workPath(ref) + '/versions/' + version);
+    return result.diffs.map(file => ({ path: file.new_path, previousPath: file.old_path, diff: file.diff }));
+  }
+
+  async postDiffComment(ref: WorkRef, body: string, position: DiffPosition) {
+    const [current] = await this.mergeVersions(ref);
+    if (!current || current.id !== position.id || current.head !== position.head) {
+      throw new HttpError(409, 'The merge request changed. Reload the diff and choose a line again.');
+    }
+    await this.rest(workPath(ref) + '/discussions', {}, 'POST', { body, position: {
+      position_type: 'text', base_sha: position.base, start_sha: position.start, head_sha: position.head,
+      old_path: position.oldPath, new_path: position.newPath, old_line: position.oldLine, new_line: position.newLine,
+    } });
   }
 
   async postComment(ref: WorkRef, body: string, thread?: string) {

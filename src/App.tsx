@@ -1,9 +1,10 @@
+import { InboxSnoozeProvider } from './inbox-snooze.tsx';
 import { Activity, AtSign, Bell, CalendarDays, ChevronDown, ChevronRight, CircleDot, CircleHelp, Code2, Columns3, GitPullRequest, Inbox, Layers3, LayoutGrid, Link2, ListTodo, LoaderCircle, Menu, Plus, RefreshCw, Search, Settings, TriangleAlert, Users } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, ApiError, desktop, isDemo } from './api.ts';
+import { api, ApiError, desktop, desktopIndexEnabled, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
-import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, Project, TimelineKind, Todo, Viewer } from './model.ts';
+import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, Project, SavedSearch, TimelineKind, Todo, Viewer } from './model.ts';
 import { isOverdue, issueKey, matchesTabQuery, mergeRoles, timelinePage } from './model.ts';
 import { Dropdown } from './dropdown.tsx';
 import { Modal } from './modal.tsx';
@@ -21,6 +22,7 @@ const ProjectDrafts = lazy(() => import('./project-drafts.tsx').then(module => (
 const WorkspaceReports = lazy(() => import('./workspace-report-view.tsx').then(module => ({ default: module.WorkspaceReports })));
 const DependencyGantt = lazy(() => import('./workspace-integrations-view.tsx').then(module => ({ default: module.DependencyGantt })));
 const NotificationProjects = lazy(() => import('./workspace-integrations-view.tsx').then(module => ({ default: module.NotificationProjects })));
+const PipelineBadge = lazy(() => import('./merge-pipeline.tsx').then(module => ({ default: module.PipelineBadge })));
 const ActivityInbox = lazy(() => import('./activity-inbox.tsx').then(module => ({ default: module.ActivityInbox })));
 const DependencyPanel = lazy(() => import('./dialogs.tsx').then(module => ({ default: module.DependencyPanel })));
 const ItemDialog = lazy(() => import('./dialogs.tsx').then(module => ({ default: module.ItemDialog })));
@@ -30,6 +32,7 @@ const WorkDialog = lazy(() => import('./details.tsx').then(module => ({ default:
 const MilestoneSchedule = lazy(() => import('./milestone-schedule.tsx').then(module => ({ default: module.MilestoneSchedule })));
 const CreateEpicDialog = lazy(() => import('./roadmap.tsx').then(module => ({ default: module.CreateEpicDialog })));
 const EpicMembers = lazy(() => import('./roadmap.tsx').then(module => ({ default: module.EpicMembers })));
+const SearchView = lazy(() => import('./search-dialog.tsx').then(module => ({ default: module.SearchView })));
 const GlobalSearchDialog = lazy(() => import('./search-dialog.tsx').then(module => ({ default: module.GlobalSearchDialog })));
 const SignInHelp = lazy(() => import('./sign-in-help.tsx').then(module => ({ default: module.SignInHelpLauncher })));
 
@@ -45,6 +48,7 @@ const personalNav = [
   { id: 'merges', title: 'Merge Requests', icon: GitPullRequest },
   { id: 'timeline', title: 'My Timeline', icon: CalendarDays },
   { id: 'inbox', title: 'Activity Inbox', icon: Inbox },
+  { id: 'search', title: 'Search', icon: Search },
   { id: 'notifications', title: 'GitLab Notifications', icon: Bell },
 ] as const;
 
@@ -60,8 +64,8 @@ const managementNav = [
 
 type Space = 'personal' | 'management';
 type View = typeof personalNav[number]['id'] | typeof managementNav[number]['id'];
-type Location = { space: Space; view: View; mergeRole?: MergeRole };
-const navigation = (space: Space) => space === 'personal' ? personalNav : managementNav;
+type Location = { space: Space; view: View; mergeRole?: MergeRole; failedCi?: boolean };
+const navigation = (space: Space) => space === 'personal' ? personalNav.filter(item => item.id !== 'search' || desktopIndexEnabled()) : managementNav;
 const spaceTitle = (space: Space) => space === 'personal' ? 'Personal' : 'Management';
 
 function readLocation(): Location {
@@ -70,7 +74,7 @@ function readLocation(): Location {
   const space: Space = spaceHash === 'management' ? 'management' : 'personal';
   const view = navigation(space).find(item => item.id === viewHash)?.id ?? 'overview';
   const role = new URLSearchParams(query).get('role');
-  return { space, view, mergeRole: view === 'merges' ? mergeRoles.find(item => item === role) : undefined };
+  return { space, view, failedCi: view === 'merges' && new URLSearchParams(query).get('ci') === 'failed', mergeRole: view === 'merges' ? mergeRoles.find(item => item === role) : undefined };
 }
 
 function Title({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) {
@@ -219,9 +223,13 @@ type ShowIssue = (issue: Issue, group?: Group) => void;
 type ShowItem = (item: Todo | MergeRequest) => void;
 type ShowRecord = (target: DetailRef, noteId?: number) => void;
 
-function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onRecord, revision, direct }: {
+function mergeStatus(item: MergeRequest) {
+  return item.projectId ? <Suspense fallback={null}><PipelineBadge target={{ projectId: item.projectId, iid: item.iid, kind: 'merge_request' }} /></Suspense> : null;
+}
+
+function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter, onIssue, onItem, onRecord, revision, direct }: {
   view: View; user: Person; go: (view: View) => void; onIssue: ShowIssue; onItem: ShowItem; onRecord: ShowRecord; revision: number; direct: boolean;
-  mergeRole?: MergeRole; onMergeRole: (role?: MergeRole) => void;
+  mergeRole?: MergeRole; failedCi?: boolean; onCiFilter: (failed: boolean) => void; onMergeRole: (role?: MergeRole) => void;
 }) {
   const { isUnread, readTodo } = useInboxActivity();
   const openActivity = (todo: Todo) => { readTodo(todo); onItem(todo); };
@@ -251,7 +259,7 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
   const issues = useResource<Page<Issue>>(`personal-issues:${page}:${query}:${revision}`, (_, signal) => api.personalIssues(page, query, signal), view === 'issues');
   const todos = useResource(`personal-${view}:${state}:${page}:${query}:${revision}`,
     () => api.todos('mentions', state, page, query), view === 'mentions');
-  const merges = useResource<Page<MergeRequest>>(`personal-merges:${mergeRole ?? ''}:${page}:${query}:${revision}`, publish => api.merges(page, mergeRole, query, publish), view === 'merges');
+  const merges = useResource<Page<MergeRequest>>(`personal-merges:${mergeRole ?? ''}:${page}:${query}:${revision}:${failedCi}`, (publish, signal) => api.merges(page, mergeRole, query, publish, failedCi, signal), view === 'merges');
   const data = personal.data;
   const overviewIssues = direct ? assigned.data?.items : data?.issues;
   const completeIssues = assigned.data?.complete ? assigned.data.items : undefined;
@@ -301,7 +309,7 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
           </Card>
           <Card title="Review Queue" icon={GitPullRequest} action={<TextLink onClick={() => onMergeRole('Review requested')}>View all review requests</TextLink>}>
             <ErrorNotice error={reviews.error} retry={reviews.reload} />
-            {overviewReviews ? <MRList items={overviewReviews.slice(0, 2)} onMerge={onItem} /> : !reviews.error && <Pending />}
+            {overviewReviews ? <MRList items={overviewReviews.slice(0, 2)} onMerge={onItem} renderStatus={direct ? mergeStatus : undefined} /> : !reviews.error && <Pending />}
           </Card>
         </div>
       </div>
@@ -331,13 +339,16 @@ function Personal({ view, user, go, mergeRole, onMergeRole, onIssue, onItem, onR
   if (view === 'merges') return <><Title title="Merge Requests" detail="Open merge requests you authored, own, or were asked to review." />
     <div className="filter-bar">
       <TabSearch label="Search merge requests" value={draft} onChange={setDraft} />
+      {direct && <label className="checkbox"><input type="checkbox" checked={Boolean(failedCi)} onChange={event => {
+        setPage(1); onCiFilter(event.target.checked);
+      }} /> Failed CI only</label>}
       <div className="segments merge-filters" role="group" aria-label="Filter merge requests by role">
         {[undefined, ...mergeRoles].map(role => <button key={role ?? 'all'} type="button" aria-pressed={mergeRole === role}
           onClick={() => { setPage(1); onMergeRole(role); }}>{role ?? 'All'}</button>)}
       </div>
     </div>
     <ErrorNotice error={merges.error} retry={merges.reload} /><Card title="Open merge requests" icon={GitPullRequest}>
-      {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} emptyTitle={mergeRole || query ? 'No matching merge requests' : undefined} />
+      {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} renderStatus={direct ? mergeStatus : undefined} emptyTitle={mergeRole || query ? 'No matching merge requests' : undefined} />
         {merges.data.partial ? <p className="loading-inline" role="status">Checking for more merge requests…</p> :
           <Pager page={page} data={merges.data} onPage={setPage} />}</> : !merges.error && <Pending />}
     </Card></>;
@@ -583,13 +594,14 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const [epicSelection, setEpicSelection] = useState<{ group: number; ref: IssueRef }>();
   const [mobile, setMobile] = useState(false);
   const [dialog, setDialog] = useState<'search' | 'settings'>();
+  const [search, setSearch] = useState<{ seed: Pick<SavedSearch, 'q' | 'kind' | 'filters'>; revision: number }>({ seed: { q: '', filters: {} }, revision: 0 });
   const [history, setHistory] = useState<{ target: DetailRef; noteId?: number; group?: Group }[]>([]);
   const [item, setItem] = useState<Todo | MergeRequest>();
   const [revision, setRevision] = useState(0);
   const [workspaceExport, setWorkspaceExport] = useState<{ message: string; error: boolean }>();
   const viewerRequest = useRef(0);
   const groupsResource = useResource<Group[]>(`groups:${viewer?.gitlabUrl}:${viewer?.user?.id}:${revision}`, api.directGroups,
-    direct && Boolean(viewer?.user) && (current.space === 'management' || current.view === 'board' || dialog === 'settings' || history.length > 0));
+    direct && Boolean(viewer?.user) && (current.space === 'management' || current.view === 'board' || current.view === 'search' || dialog === 'settings' || history.length > 0));
 
   const reloadViewer = async () => {
     const request = ++viewerRequest.current;
@@ -641,12 +653,20 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     window.addEventListener('prism-session-expired', handleExpiry);
     return () => { window.removeEventListener('hashchange', handleHash); window.removeEventListener('keydown', handleKey); window.removeEventListener('prism-session-expired', handleExpiry); };
   }, [viewer]);
-  const go = (view: View, space = current.space, mergeRole?: MergeRole) => {
-    const query = mergeRole ? '?' + new URLSearchParams({ role: mergeRole }) : '';
+  const go = (view: View, space = current.space, mergeRole?: MergeRole, failedCi?: boolean) => {
+    const params = new URLSearchParams();
+    if (mergeRole) params.set('role', mergeRole);
+    if (failedCi) params.set('ci', 'failed');
+    const query = params.size ? '?' + params : '';
     location.hash = `${space}/${view}${query}`;
-    setCurrent({ space, view, mergeRole }); setMobile(false); setDialog(undefined);
+    setCurrent({ space, view, mergeRole, failedCi }); setMobile(false); setDialog(undefined);
     window.scrollTo(0, 0);
   };
+  const showAdvanced = (seed: Pick<SavedSearch, 'q' | 'kind' | 'filters'>) => {
+    setSearch(previous => ({ seed, revision: previous.revision + 1 }));
+    go('search', 'personal');
+  };
+  const failedReviews = () => go('merges', 'personal', 'Review requested', true);
   const logout = async () => {
     try { await api.logout(); setViewer(undefined); setDialog(undefined); setHistory([]); setItem(undefined); void reloadViewer(); }
     catch (value) { setError(errorMessage(value)); }
@@ -686,7 +706,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const afterChange = () => setRevision(value => value + 1);
   const personalPreference = preferenceKey(viewer, 'personal');
 
-  return <NotificationProvider key={personalPreference}><DesktopNotificationProvider account={personalPreference} viewerId={viewer.user.id}
+  const shell = <NotificationProvider key={personalPreference}><DesktopNotificationProvider account={personalPreference} viewerId={viewer.user.id}
     inboxOpen={current.space === 'personal' && current.view === 'inbox'}
     onOpen={({ ref, noteId }) => {
       go('inbox', 'personal');
@@ -699,7 +719,11 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
       <main className="workspace-content" id="workspace">
         {error && <ErrorNotice error={error} retry={() => void reloadViewer()} />}
         <Suspense fallback={<Pending />}>
-        {current.space === 'personal' ? current.view === 'board' ? <>
+        {current.space === 'personal' ? current.view === 'search' && desktopIndexEnabled() ? <>
+          <Title title="Search GitLab" detail="Find work and discussions across your projects." />
+          <SearchView key={personalPreference + ':' + search.revision} seed={search.seed} groups={groups} preference={personalPreference}
+            onFailedReviews={failedReviews} onSelect={hit => openRecord({ kind: hit.parent, projectId: hit.projectId, iid: hit.iid }, hit.noteId ?? undefined)} />
+        </> : current.view === 'board' ? <>
           <Title title="Work Item Board" detail="Browse and filter GitLab issues by status." />
           <PersonalBoard key={personalPreference} groups={groups} preference={personalPreference + ':board'} revision={revision} open={showIssue} />
         </> : current.view === 'inbox' ? <>
@@ -710,7 +734,8 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
           <DesktopNotificationSettings account={personalPreference} />
           <NotificationProjects writable={viewer.direct?.writable ?? true} />
         </> : <Personal key={`${viewer.gitlabUrl}:${viewer.user.id}:${current.view}`} view={current.view} user={viewer.user} go={go}
-          mergeRole={current.mergeRole} onMergeRole={role => go('merges', 'personal', role)} onIssue={showIssue} onItem={showItem} onRecord={openRecord} revision={revision} direct={direct} /> :
+          mergeRole={current.mergeRole} failedCi={current.failedCi} onMergeRole={role => go('merges', 'personal', role, current.failedCi)}
+          onCiFilter={failed => go('merges', 'personal', current.mergeRole, failed)} onIssue={showIssue} onItem={showItem} onRecord={openRecord} revision={revision} direct={direct} /> :
           group ? <ManagementWorkspace viewer={viewer} afterChange={afterChange} key={`${viewer.gitlabUrl}:${viewer.user.id}:${group.id}:${current.view}`} view={current.view} group={group} groups={groups} onGroup={setGroupId} go={go} onIssue={showIssue} onRecord={openRecord} revision={revision} direct={viewer.direct}
             selectedEpic={epicSelection?.group === group.id ? epicSelection.ref : undefined} onEpic={epic => {
               setEpicSelection({ group: group.id, ref: epic });
@@ -727,9 +752,9 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     {record && (record.target.kind === 'milestone' ?
       <MilestoneDialog key={JSON.stringify(record.target)} target={record.target} {...detailNavigation} /> :
       <WorkDialog key={JSON.stringify([record.target, record.noteId])} target={record.target} noteId={record.noteId} group={record.group ?? recordGroup}
-        viewerId={viewer.user.id} {...detailNavigation} />)}
-    {dialog === 'search' && <GlobalSearchDialog direct={direct} close={() => setDialog(undefined)} onSelect={hit => openRecord({ kind: hit.parent, projectId: hit.projectId, iid: hit.iid }, hit.noteId ?? undefined)} />}
-    {dialog === 'settings' && <SettingsDialog viewer={{ ...viewer, groups }} activeGroup={group} close={() => setDialog(undefined)}
+        viewerId={viewer.user.id} direct={direct} preference={personalPreference} {...detailNavigation} />)}
+    {dialog === 'search' && <GlobalSearchDialog direct={direct} preference={personalPreference} onAdvanced={showAdvanced} onFailedReviews={failedReviews} close={() => setDialog(undefined)} onSelect={hit => openRecord({ kind: hit.parent, projectId: hit.projectId, iid: hit.iid }, hit.noteId ?? undefined)} />}
+    {dialog === 'settings' && <SettingsDialog viewer={{ ...viewer, groups }} activeGroup={group} preference={personalPreference} close={() => setDialog(undefined)}
       signInHelp={<SignInHelpLauncher initial={direct ? viewer.direct?.oauth ? 'oauth' : 'token' : desktop ? 'pair' : 'web'} />} onChange={async () => {
       if (direct) { setHistory([]); setItem(undefined); setEpicSelection(undefined); }
       await reloadViewer(); setRevision(n => n + 1);
@@ -738,6 +763,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     </Suspense>
     {workspaceExport && <div className="workspace-export-status"><Notice error={workspaceExport.error}>{workspaceExport.message}</Notice></div>}
   </div></MentionProvider></DesktopNotificationProvider></NotificationProvider>;
+  return direct ? <InboxSnoozeProvider key={personalPreference} account={personalPreference} viewer={viewer.user.id}>{shell}</InboxSnoozeProvider> : shell;
 }
 
 function DesktopApp() {

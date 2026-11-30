@@ -195,7 +195,7 @@ export function WorkspaceReports({ group, revision, preference, initial, ai, bas
     {error && <Notice error>{error}</Notice>}
     {data && <WorkspaceFilterBar data={data} value={filters} onChange={next => { setFilters(next); setClosedPage(1); }} />}
     <div className="workspace-inline">
-      {Object.keys(teamGroups).length > 0 && <Dropdown label="Team group" value={teamGroup} options={[{ value: '', label: 'All team groups' },
+      {Object.keys(teamGroups).length > 0 && <Dropdown searchable label="Team group" value={teamGroup} options={[{ value: '', label: 'All team groups' },
         ...Object.keys(teamGroups).sort().map(name => ({ value: name, label: name }))]} onChange={setTeamGroup} />}
       <label className="checkbox"><input type="checkbox" checked={scheduled} onChange={event => { setScheduled(event.target.checked); setClosedPage(1); }} /> Scheduled milestones only</label>
       {mode !== 'closed' && <label className="checkbox"><input type="checkbox" checked={showClosed} onChange={event => setShowClosed(event.target.checked)} /> Show closed</label>}
@@ -295,8 +295,9 @@ export function WorkspaceReports({ group, revision, preference, initial, ai, bas
       </div>}
       <div className="workspace-fields">
         <label>Team group name<input value={groupName} maxLength={80} onChange={event => setGroupName(event.target.value)} /></label>
-        <label>Teams<select multiple value={groupTeams} onChange={event => setGroupTeams([...event.currentTarget.selectedOptions].map(option => option.value))}>
-          {teams.map(team => <option key={team} value={team}>{team}</option>)}</select></label>
+        <label>Teams<Dropdown searchable label="Teams" value={undefined} selectedValues={groupTeams}
+          options={teams.map(team => ({ value: team, label: team }))}
+          onChange={team => setGroupTeams(current => current.includes(team) ? current.filter(item => item !== team) : [...current, team])} /></label>
       </div>
       <div className="workspace-inline"><button className="button" type="button" disabled={!groupName.trim() || !groupTeams.length} onClick={() => {
         const name = groupName.trim();

@@ -1,14 +1,16 @@
-import { Bookmark, CheckCheck, Flag, Inbox, LoaderCircle } from 'lucide-react';
+import { Bookmark, CheckCheck, Clock, Flag, Inbox, LoaderCircle } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from './api.ts';
 import { useInboxActivity } from './desktop-notifications.tsx';
-import { todoPage } from './model.ts';
+import { issueKey, todoPage } from './model.ts';
+import { snoozeReasons, useInboxSnooze } from './inbox-snooze.tsx';
+import type { SnoozeReason } from './inbox-snooze.tsx';
 import type { Todo } from './model.ts';
 import { useResource } from './resource.ts';
 import { Card, errorMessage, Notice, Pager, TabSearch, TodoList } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 
-const filters = { pending: 'Pending', done: 'Done', saved: 'Saved', flagged: 'Flagged' } as const;
+const filters = { pending: 'Pending', done: 'Done', saved: 'Saved', flagged: 'Flagged', snoozed: 'Snoozed' } as const;
 type Filter = keyof typeof filters;
 type Mark = 'saved' | 'flagged';
 type MarkedTodo = { todo: Todo } & Partial<Record<Mark, number>>;
@@ -21,6 +23,10 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
   preference: string; revision: number; direct: boolean; onTodo: (todo: Todo) => void;
 }) {
   const { isUnread, readTodo, readAllTodos } = useInboxActivity();
+  const { entries, snooze, restore, dismiss } = useInboxSnooze();
+  const [snoozeTodo, setSnoozeTodo] = useState<Todo>();
+  const [snoozing, setSnoozing] = useState(false);
+  const [snoozeError, setSnoozeError] = useState('');
   const [marked, saveMarked] = usePreference<Record<number, MarkedTodo>>(preference + ':inbox-marks', {});
   const [filter, setFilter] = useState<Filter>('pending');
   const [page, setPage] = useState(1);
@@ -38,14 +44,28 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
   const localFilter = filter === 'saved' || filter === 'flagged' ? filter : undefined;
   const state = filter === 'done' ? 'done' : 'pending';
   const feed = useResource(`personal-inbox:${state}:${page}:${query}:${revision}`,
-    () => api.todos('inbox', state, page, query), !localFilter, 30_000);
-  const data = localFilter ? todoPage(Object.values(marked)
+    () => api.todos('inbox', state, page, query), !localFilter && filter !== 'snoozed', 30_000);
+  const persisted = Object.values(entries).sort((a, b) => b.at - a.at);
+  const snoozed = filter === 'snoozed';
+  const restored = filter === 'pending' && page === 1 ? todoPage(persisted.filter(entry => entry.returned)
+    .map(entry => entry.todo), 1, false, query).items : [];
+  const restoredKeys = new Set(restored.flatMap(todo => todo.ref ? [issueKey(todo.ref)] : []));
+  const pendingVisible = (todo: Todo) => {
+    if (todo.ref?.kind !== 'merge_request') return true;
+    const key = issueKey(todo.ref);
+    const entry = entries[key];
+    return !entry || Boolean(entry.returned && !restoredKeys.has(key));
+  };
+  const data = snoozed ? todoPage(persisted.filter(entry => !entry.returned).map(entry => entry.todo), page, false, query) :
+    localFilter ? todoPage(Object.values(marked)
     .filter(entry => entry[localFilter] !== undefined)
     .sort((a, b) => (b[localFilter] ?? 0) - (a[localFilter] ?? 0) || b.todo.id - a.todo.id)
-    .map(entry => entry.todo), page, false, query) : feed.data;
+    .map(entry => entry.todo), page, false, query) : feed.data && {
+    ...feed.data, items: filter === 'pending' ? feed.data.items.filter(pendingVisible) : feed.data.items,
+  };
 
   const refresh = async () => {
-    if (refreshing || localFilter) return;
+    if (refreshing || localFilter || snoozed) return;
     setRefreshing(true); setRefreshError('');
     try {
       if (direct) await api.refreshPersonal();
@@ -69,24 +89,59 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
     if (removing && localFilter === mark && page > 1 && data?.items.length === 1) setPage(page - 1);
   };
 
+  const applySnooze = async (reason: SnoozeReason) => {
+    if (!snoozeTodo || snoozing) return;
+    setSnoozeError(''); setSnoozing(true);
+    try { await snooze(snoozeTodo, reason); setSnoozeTodo(undefined); }
+    catch (error) { setSnoozeError(errorMessage(error)); }
+    finally { setSnoozing(false); }
+  };
+  const entryFor = (todo: Todo) => todo.ref && entries[issueKey(todo.ref)];
+  const open = (todo: Todo) => { readTodo(todo); onTodo(todo); };
   const emptyTitle = query ? 'No matching to-dos' :
-    localFilter === 'saved' ? 'Nothing saved for later' : localFilter === 'flagged' ? 'Nothing flagged for follow-up' : undefined;
-  const error = localFilter ? undefined : refreshError || feed.error;
-  return <Card title={localFilter ? filters[localFilter] : 'To-dos'} icon={Inbox}
+    snoozed ? 'No snoozed merge requests' : localFilter === 'saved' ? 'Nothing saved for later' : localFilter === 'flagged' ? 'Nothing flagged for follow-up' : undefined;
+  const error = localFilter || snoozed ? undefined : refreshError || feed.error;
+  return <Card title={snoozed ? filters.snoozed : localFilter ? filters[localFilter] : 'To-dos'} icon={Inbox}
     action={<TabSearch label="Search to-dos" value={draft} onChange={setDraft} />}>
     <div className="activity-inbox-filters"><div className="segments" role="group" aria-label="To-do status">
-      {(Object.keys(filters) as Filter[]).map(value => <button key={value} type="button" aria-pressed={filter === value}
-        onClick={() => { setFilter(value); setPage(1); setRefreshError(''); }}>{filters[value]}</button>)}
+      {(Object.keys(filters) as Filter[]).filter(value => direct || value !== 'snoozed').map(value => <button key={value} type="button" aria-pressed={filter === value}
+        onClick={() => { setFilter(value); setPage(1); setRefreshError(''); setSnoozeTodo(undefined); setSnoozeError(''); }}>{filters[value]}</button>)}
     </div><button className="button" type="button" onClick={readAllTodos}><CheckCheck size={15} aria-hidden="true" /> Mark all as read</button></div>
+    {snoozeTodo && <section className="record-card snooze-panel" aria-label="Snooze merge request">
+      <h4>Snooze {snoozeTodo.title} until</h4>
+      {snoozeError && <Notice error>{snoozeError}</Notice>}
+      <div className="repo-actions">{(Object.keys(snoozeReasons) as SnoozeReason[]).map(reason =>
+        <button key={reason} className="button" type="button" disabled={snoozing} onClick={() => void applySnooze(reason)}>{snoozeReasons[reason]}</button>)}
+        <button className="button" type="button" disabled={snoozing} onClick={() => setSnoozeTodo(undefined)}>Cancel</button>
+      </div>
+    </section>}
+    {restored.length > 0 && <section className="record-card" aria-label="Back in your inbox">
+      <h4>Back in your inbox</h4>
+      <TodoList items={restored} onTodo={open} renderActions={todo => <div className="activity-inbox-actions">
+        <small>{entryFor(todo)?.returned === 'manual' ? 'Restored' : snoozeReasons[entryFor(todo)!.baseline.kind]}</small>
+        <button className="button small-button" type="button" onClick={() => dismiss(issueKey(todo.ref!))}>Dismiss</button>
+      </div>} />
+    </section>}
     {error && <Notice error action={<button className="text-link" type="button" onClick={() => void refresh()}>Try again</button>}>{error}</Notice>}
-    {data ? <><TodoList items={data.items} onTodo={todo => { readTodo(todo); onTodo(todo); }} emptyTitle={emptyTitle} isUnread={isUnread}
+    {data ? <>{(data.items.length > 0 || !restored.length) && <TodoList items={data.items} onTodo={open} emptyTitle={emptyTitle} isUnread={isUnread}
       renderActions={todo => <div className="activity-inbox-actions">
-        {marks.map(({ key, icon: Icon, label, remove }) => {
+        {snoozed && todo.ref && entryFor(todo) && <>
+          <small>{snoozeReasons[entryFor(todo)!.baseline.kind]}</small>
+          <button className="button small-button" type="button" onClick={() => {
+            restore(issueKey(todo.ref!));
+            setFilter('pending'); setPage(1);
+          }}>Bring back</button>
+        </>}
+        {direct && filter === 'pending' && todo.ref?.kind === 'merge_request' &&
+          <button className="icon-button" type="button" aria-label="Snooze merge request" title="Snooze merge request"
+            aria-expanded={snoozeTodo?.id === todo.id} disabled={snoozing}
+            onClick={() => { setSnoozeError(''); setSnoozeTodo(snoozeTodo?.id === todo.id ? undefined : todo); }}><Clock size={16} aria-hidden="true" /></button>}
+        {!snoozed && marks.map(({ key, icon: Icon, label, remove }) => {
           const pressed = marked[todo.id]?.[key] !== undefined;
           return <button key={key} type="button" className={`icon-button inbox-${key}`} aria-label={label} aria-pressed={pressed}
             title={pressed ? remove : label} onClick={() => toggle(todo, key)}><Icon size={16} aria-hidden="true" /></button>;
         })}
-      </div>} />
+      </div>} />}
       <Pager page={page} data={data} onPage={setPage} /></> : !error &&
       <div className="loading-inline pending-panel" role="status"><LoaderCircle size={17} className="spin" /> Loading…</div>}
   </Card>;

@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, CalendarDays, CircleDot, ExternalLink, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from './api.ts';
 import { Modal } from './modal.tsx';
@@ -12,6 +12,9 @@ import { MetadataDialog } from './metadata-dialog.tsx';
 import { useResource } from './resource.ts';
 import { EpicMembers } from './roadmap.tsx';
 import { Avatar, dateLabel, Empty, errorMessage, IssueTable, MRList, Notice, relative, Tags } from './ui.tsx';
+
+const MergePipeline = lazy(() => import('./merge-pipeline.tsx').then(module => ({ default: module.MergePipeline })));
+const MergeChanges = lazy(() => import('./merge-changes.tsx').then(module => ({ default: module.MergeChanges })));
 
 type Navigation = { close: () => void; back?: () => void; onNavigate: (ref: DetailRef) => void; onChange: () => void };
 
@@ -167,13 +170,15 @@ function Back({ onBack }: { onBack?: () => void }) {
   return onBack && <button className="text-link record-back" type="button" onClick={onBack}><ArrowLeft size={15} /> Back</button>;
 }
 
-export function WorkDialog({ target, group, noteId, viewerId, ...nav }: Navigation & { target: WorkRef; group?: Group; noteId?: number; viewerId: number }) {
+export function WorkDialog({ target, group, noteId, viewerId, direct, preference, ...nav }: Navigation & { target: WorkRef; group?: Group; noteId?: number; viewerId: number; direct: boolean; preference: string }) {
   const resource = useResource('work', () => api.work(target));
   const [editing, setEditing] = useState<string>();
   const [metadata, setMetadata] = useState(false);
   const [draftPending, setDraftPending] = useState(false);
   const [draftError, setDraftError] = useState('');
   const [threadRefresh, setThreadRefresh] = useState(0);
+  const [tab, setTab] = useState<'Overview' | 'Pipeline' | 'Changes'>('Overview');
+  const [reviewOpened, setReviewOpened] = useState(false);
   const work = resource.data;
   const scope = work && group && (group.id === 0 || work.projectPath.startsWith(group.path + '/')) ? group : undefined;
   const epic = useResource(`epic-members:${work?.updatedAt}`, () => api.epic(scope!.id, target), Boolean(work?.epic && scope));
@@ -211,9 +216,18 @@ export function WorkDialog({ target, group, noteId, viewerId, ...nav }: Navigati
           {work.branches?.source && <div className="record-branches"><code>{work.branches.source}</code><ArrowRight size={14} /><code>{work.branches.target}</code></div>}
         </div>
         <RecordActions url={work.url} editable={work.editable && editing === undefined && !metadata && !draftPending}
-          onEdit={() => setEditing(work.updatedAt)} onRefresh={refreshed} />
+          onEdit={() => { setTab('Overview'); setEditing(work.updatedAt); }} onRefresh={refreshed} />
       </header>
-      <div className="record-layout">
+      {direct && work.kind === 'merge_request' && <div className="segments" role="group" aria-label="Merge request view">
+        {(['Overview', 'Pipeline', 'Changes'] as const).map(value => <button key={value} type="button" aria-pressed={tab === value}
+          onClick={() => { setTab(value); if (value === 'Changes') setReviewOpened(true); }}>{value}</button>)}
+      </div>}
+      <Suspense fallback={<Loading>Loading merge request view…</Loading>}>
+        {tab === 'Pipeline' && <MergePipeline target={work} revision={threadRefresh} />}
+        {reviewOpened && <div hidden={tab !== 'Changes'}><MergeChanges work={work} preference={preference} active={tab === 'Changes'}
+          revision={threadRefresh} onComment={() => setThreadRefresh(value => value + 1)} /></div>}
+      </Suspense>
+      <div className="record-layout" hidden={tab !== 'Overview'}>
         <div className="record-main">
           <section className="record-card" aria-label="Description">
             <h4>Description</h4>

@@ -129,7 +129,7 @@ export function WorkspaceFilterBar({ data, facets, value, onChange, extra }: {
       <TabSearch label="Search issues" value={value.q} onChange={q => set({ q })} />
       <Dropdown label="Project" value={value.project ?? ''} options={[{ value: '', label: 'All projects' }, ...data.projects.map(project => ({ value: project.id, label: project.path }))]} onChange={project => set({ project: project || undefined })} />
       <Dropdown label="Assignee" value={value.assignee ?? ''} options={[{ value: '', label: 'Everyone' }, { value: 0, label: 'Unassigned' }, ...people.map(person => ({ value: person.id, label: person.name }))]} onChange={assignee => set({ assignee: assignee === '' ? undefined : assignee })} />
-      {teams.length > 0 && <Dropdown label="Team" value={value.team ?? ''} options={[{ value: '', label: 'All teams' }, ...teams.map(team => ({ value: team, label: team }))]} onChange={team => set({ team: team || undefined })} />}
+      {teams.length > 0 && <Dropdown searchable label="Team" value={value.team ?? ''} options={[{ value: '', label: 'All teams' }, ...teams.map(team => ({ value: team, label: team }))]} onChange={team => set({ team: team || undefined })} />}
       <Dropdown label="Milestone" value={value.milestone ?? ''} options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(([id, label]) => ({ value: id, label }))]} onChange={milestone => set({ milestone: milestone === '' ? undefined : milestone })} />
       <Dropdown label="Issue status" value={value.state ?? ''} options={[{ value: '', label: 'Any status' }, { value: 'opened', label: 'Open' }, { value: 'closed', label: 'Closed' }]} onChange={state => set({ state: state ? state as Issue['state'] : undefined })} />
       {labels.length > 0 && <details className="workspace-label-filter">
@@ -424,12 +424,12 @@ export function WorkPlanning({ group, revision, preference, base, writable, open
       <Card title={planningModes.find(item => item.value === mode)!.label} icon={ListTodo} action={writable && selection.size > 0 &&
         <button className="button primary" type="button" onClick={() => setBatch([...selection.values()])}>Edit {selection.size} selected</button>}>
         {tablePage.items.length > 0 ? <div className="table-scroll"><table className="issue-table">
-          <thead><tr>{writable && <th scope="col"><input type="checkbox" aria-label="Select this page" disabled={!selectable.length}
-            checked={Boolean(selectable.length) && selectable.every(issue => selection.has(issueKey(issue)))} onChange={event => check(selectable, event.target.checked)} /></th>}
+          <thead><tr>{writable && <th scope="col"><label className="checkbox-target"><input type="checkbox" aria-label="Select this page" disabled={!selectable.length}
+            checked={Boolean(selectable.length) && selectable.every(issue => selection.has(issueKey(issue)))} onChange={event => check(selectable, event.target.checked)} /></label></th>}
             <th scope="col">Issue</th><th scope="col">Assignee</th><th scope="col">Milestone</th><th scope="col">Estimate / Spent</th></tr></thead>
           <tbody>{tablePage.items.map(issue => <tr key={issueKey(issue)} className={recent.has(issueKey(issue)) ? 'workspace-completed' : undefined}>
-            {writable && <td><input type="checkbox" aria-label={`Select ${issue.title}`} disabled={recent.has(issueKey(issue)) || selection.size >= 50 && !selection.has(issueKey(issue))}
-              checked={selection.has(issueKey(issue))} onChange={event => check([issue], event.target.checked)} /></td>}
+            {writable && <td><label className="checkbox-target"><input type="checkbox" aria-label={`Select ${issue.title}`} disabled={recent.has(issueKey(issue)) || selection.size >= 50 && !selection.has(issueKey(issue))}
+              checked={selection.has(issueKey(issue))} onChange={event => check([issue], event.target.checked)} /></label></td>}
             <td><button className="row-title" type="button" onClick={() => open(issue)}>{issue.title}</button><small className="workspace-caption">{issue.project} · #{issue.iid}</small>
               {issue.labels.length > 0 && <Tags values={issue.labels.slice(0, 3)} />}</td>
             <td>{issue.assignees.map(person => person.name).join(', ') || 'Unassigned'}</td>

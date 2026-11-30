@@ -5,7 +5,7 @@ import type { GitLabReader, RawIssue, SearchItem } from './gitlab.ts';
 import { HttpError } from './gitlab.ts';
 import type { Candidates } from './local-search-index.ts';
 import { recentWeeks } from './metrics.ts';
-import type { Filters, Issue, ManagementOverview, Page, Project, SearchKind, SearchParent, WorkRef } from './model.ts';
+import type { Filters, Issue, ManagementOverview, Page, Project, SearchFilters, SearchKind, SearchParent, WorkRef } from './model.ts';
 import { normalizeSearchText, searchReference, searchTerms } from './search.ts';
 import type { WorkspacePlanning } from './workspace-tools.ts';
 
@@ -27,6 +27,8 @@ type Scan = {
   next?: string;
   graph?: boolean;
   windows?: Window[];
+  metadataVersion?: 1;
+  backfill?: boolean;
 };
 type Checkpoint = { projectId: number; parent: SearchParent; scan: Scan };
 type Job = { project: Project; parent: SearchParent; full: boolean };
@@ -44,6 +46,7 @@ export class DesktopIndex {
   private readonly projectsForNotes = new Set<number>();
   private readonly failed = new Map<string, number>();
   private priorities = new Set<number>();
+  private searchPriorities = new Set<number>();
   private controller = new AbortController();
   private retryAt = 0;
   private wake?: ReturnType<typeof setTimeout>;
@@ -65,6 +68,7 @@ export class DesktopIndex {
   }
 
   prioritize(projects: Project[]) { this.priorities = new Set(ids(projects)); }
+  prioritizeSearch(projects: Project[]) { this.searchPriorities = new Set(ids(projects)); }
 
   private query<T>(query: object) {
     this.controller.signal.throwIfAborted();
@@ -95,7 +99,7 @@ export class DesktopIndex {
         if (this.activeJobs.has(id) && !full) continue;
         const scan = this.checkpoints.get(id);
         const interval = this.priorities.has(project.id) ? changeInterval : idleInterval;
-        if (!force && !scan?.before && scan?.updatedAt && now - Date.parse(scan.updatedAt) < interval) continue;
+        if (!force && !scan?.before && scan?.metadataVersion && scan.updatedAt && now - Date.parse(scan.updatedAt) < interval) continue;
         const queued = this.queued.get(id);
         this.queued.set(id, { project, parent, full: full || Boolean(queued?.full) });
       }
@@ -103,17 +107,20 @@ export class DesktopIndex {
     this.drain();
   }
 
-  async search(projects: Project[], query: string, kind: SearchKind | undefined, offset: number, size: number) {
+  async search(projects: Project[], query: string, kind: SearchKind | undefined, offset: number, size: number, filters?: SearchFilters) {
     await this.restore(projects);
     const reference = searchReference(query);
     const scoped = ids(projects);
     const [result, notes] = await Promise.all([
       this.query<Candidates>({ action: 'search', projects: scoped, kind,
         reference: reference && [reference.parent, reference.iid], terms: searchTerms(query).slice(0, 32),
-        phrase: normalizeSearchText(query), offset, size }),
+        phrase: normalizeSearchText(query), offset, size, filters }),
       this.query<PendingNote[]>({ action: 'pending_notes', projects: scoped }),
     ]);
-    const indexed = projects.filter(project => parents.every(parent => Boolean(this.checkpoints.get(key(project.id, parent))?.updatedAt))).length;
+    const indexed = projects.filter(project => parents.every(parent => {
+      const scan = this.checkpoints.get(key(project.id, parent));
+      return scan?.updatedAt && (!filters || scan.metadataVersion === 1 && !scan.backfill);
+    })).length;
     const failed = projects.some(project => parents.some(parent => this.failed.has(key(project.id, parent))));
     return { ...result, indexed, syncing: notes.length > 0 || indexed < projects.length, commentsPending: notes.length > 0, failed };
   }
@@ -188,8 +195,8 @@ export class DesktopIndex {
       for (const candidate of this.queued) {
         const [id, job] = candidate;
         if (this.activeJobs.has(id) || (this.failed.get(id) ?? 0) > now) continue;
-        if (this.priorities.has(job.project.id)) { entry = candidate; break; }
-        entry ??= candidate;
+        if (this.searchPriorities.has(job.project.id)) { entry = candidate; break; }
+        if (!entry || !this.priorities.has(entry[1].project.id) && this.priorities.has(job.project.id)) entry = candidate;
       }
       if (!entry) break;
       const [id, job] = entry;
@@ -236,9 +243,10 @@ export class DesktopIndex {
     const id = key(project.id, parent);
     const previous = this.checkpoints.get(id);
     const now = Date.now();
-    const reconcile = full || !previous?.reconciledAt || now - Date.parse(previous.reconciledAt) > reconcileInterval;
-    const scan: Scan = previous?.before && !full ? previous : {
-      ...previous, before: new Date(now).toISOString(), full: reconcile, next: undefined, graph: undefined, windows: undefined,
+    const backfill = previous?.metadataVersion !== 1 || previous.backfill;
+    const reconcile = full || backfill || !previous?.reconciledAt || now - Date.parse(previous.reconciledAt) > reconcileInterval;
+    const scan: Scan = previous?.metadataVersion && previous.before && !full ? previous : {
+      ...previous, metadataVersion: 1, backfill, before: new Date(now).toISOString(), full: reconcile, next: undefined, graph: undefined, windows: undefined,
       after: !reconcile && previous?.updatedAt ? new Date(Date.parse(previous.updatedAt) - 60_000).toISOString() : undefined,
     };
     const before = scan.before!;
@@ -252,7 +260,7 @@ export class DesktopIndex {
       if (next && next === scan.next) throw new HttpError(502, 'GitLab repeated an index cursor.');
       const done = !next && !remaining.length;
       const nextScan: Scan = done ?
-        { updatedAt: before, reconciledAt: scan.full ? before : scan.reconciledAt } :
+        { updatedAt: before, reconciledAt: scan.full ? before : scan.reconciledAt, metadataVersion: 1 } :
         { ...scan, next, windows: scan.windows && (next ? scan.windows : remaining) };
       const docs = items.map(raw => this.document(project, parent, raw));
       await this.query({ action: 'batch', project: project.id, parent, docs, scan: nextScan,
@@ -264,7 +272,7 @@ export class DesktopIndex {
       if (scopeError(error)) {
         this.verified.delete(project.id);
         await this.query({ action: 'remove_scope', project: project.id, parent });
-        const denied = { updatedAt: before, reconciledAt: before };
+        const denied = { updatedAt: before, reconciledAt: before, metadataVersion: 1 } as const;
         await this.query({ action: 'batch', project: project.id, parent, docs: [], scan: denied });
         this.checkpoints.set(id, denied);
         return true;
@@ -291,7 +299,9 @@ export class DesktopIndex {
     const title = normalizeSearchText(raw.title);
     const content = normalizeSearchText(raw.title + ' ' + (raw.description ?? ''));
     return { iid: raw.iid, kind: parent === 'issue' && epicMetadata(raw.description) ? 'epic' : parent, removed: Boolean(raw.moved_to_id),
-      title, content, issue, updated: raw.updated_at, noteCount: raw.user_notes_count ?? null };
+      title, content, issue, metadata: { state: raw.state, author: raw.author?.id,
+        assignees: (raw.assignees ?? (raw.assignee ? [raw.assignee] : [])).map(person => person.id), labels: raw.labels ?? [] },
+      updated: raw.updated_at, noteCount: raw.user_notes_count ?? null };
   }
 
   private async verifyPrivate(project: Project) {
@@ -321,7 +331,7 @@ export class DesktopIndex {
       await mapLimit(pending, 2, async ref => {
         const discussions = await this.reader.discussions(ref).catch(error => { if (scopeError(error)) return []; throw error; });
         const notes = discussions.flatMap(thread => thread.notes.filter(note => !note.system).map(note => ({
-          noteId: note.id, thread: thread.id, content: normalizeSearchText(note.body), updated: note.updatedAt,
+          noteId: note.id, thread: thread.id, author: note.author?.id, content: normalizeSearchText(note.body), updated: note.updatedAt,
         })));
         await this.query({ action: 'notes', project: ref.projectId, parent: ref.kind, iid: ref.iid, stamp: ref.stamp, notes });
       });

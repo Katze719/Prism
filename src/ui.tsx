@@ -129,14 +129,14 @@ export function TodoList({ items, onTodo, compact, emptyTitle, isUnread, renderA
   </li>)}</ul>;
 }
 
-export function MRList({ items, onMerge, emptyTitle = 'No open merge requests' }: {
-  items: MergeRequest[]; onMerge: (item: MergeRequest) => void; emptyTitle?: string;
+export function MRList({ items, onMerge, renderStatus, emptyTitle = 'No open merge requests' }: {
+  items: MergeRequest[]; onMerge: (item: MergeRequest) => void; emptyTitle?: string; renderStatus?: (item: MergeRequest) => ReactNode;
 }) {
   if (!items.length) return <Empty icon={GitPullRequest} title={emptyTitle} />;
   return <ul className="feed merge-list">{items.map(item => <li key={item.id}>
     <button className="feed-row" onClick={() => onMerge(item)} type="button"><span className="event-icon purple"><GitPullRequest size={16} /></span>
       <span className="feed-text"><strong><InlineMentions text={item.title} /></strong><small>{item.project} · !{item.iid}</small></span>
-      <Tags values={item.draft ? [...item.roles, 'Draft'] : item.roles} /><span className="feed-time">{relative(item.updatedAt)}</span>
+      <Tags values={item.draft ? [...item.roles, 'Draft'] : item.roles} />{renderStatus?.(item)}<span className="feed-time">{relative(item.updatedAt)}</span>
       <ChevronRight size={15} className="row-chevron" />
     </button>
   </li>)}</ul>;

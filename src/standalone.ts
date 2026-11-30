@@ -12,8 +12,8 @@ import { summarizeEpic } from './epics.ts';
 import { GitLabError, GitLabReader, HttpError } from './gitlab.ts';
 import { LocalSearch, type SearchProjects, type SearchUpdates } from './local-search.ts';
 import { summarize } from './metrics.ts';
-import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneEdit, MilestoneRef, Page, Person, Project, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
-import { canEditMetadata, isMention, issueKey, pageOf, personalOverview, timeline, timelinePage, todoPage } from './model.ts';
+import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, MergeRole, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PipelineSummary, Project, SearchFilters, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
+import { canEditMetadata, isMention, issueKey, matchesTabQuery, pageOf, personalOverview, timeline, timelinePage, todoPage } from './model.ts';
 import { Recent } from './recent.ts';
 
 type DirectInfo = { gitlabUrl: string | null; persisted: boolean; writable: boolean; generation: number; oauth?: boolean; workspaceAi?: boolean };
@@ -39,6 +39,7 @@ export class DirectReader extends GitLabReader {
   private readonly identityCache = new Recent<Person>(60_000);
   private readonly issues = new Recent<Issue[]>(60_000);
   private readonly issuePreview = new Recent<Page<Issue>>(60_000);
+  private readonly pipelines = new Recent<PipelineSummary | null>(30_000, 256);
   private readonly mergeList = new Recent<MergeRequest[]>(60_000);
   private readonly mergeListeners = new Set<(items: MergeRequest[]) => void>();
   // An open Activity Inbox refreshes every 30 seconds, including when a search is active.
@@ -82,11 +83,11 @@ export class DirectReader extends GitLabReader {
 
   protected http<T>(url: URL, method?: string, body?: unknown) { return this.request<T>(url, method, body, false); }
 
-  scopedReader(signal?: AbortSignal): GitLabReader {
-    if (!signal) return this;
+  scopedReader(signal?: AbortSignal, background = false): GitLabReader {
+    if (!signal) return background ? this.background : this;
     const reader = this;
     return new class extends GitLabReader {
-      protected http<T>(url: URL, method?: string, body?: unknown) { return reader.request<T>(url, method, body, false, signal); }
+      protected http<T>(url: URL, method?: string, body?: unknown) { return reader.request<T>(url, method, body, background, signal); }
     }(this.base.href);
   }
 
@@ -483,6 +484,39 @@ export class DirectReader extends GitLabReader {
     });
   }
 
+  pipeline(ref: WorkRef, signal?: AbortSignal, background = false) {
+    const result = this.pipelines.get(issueKey(ref), () => this.scopedReader(signal, background).mergePipeline(ref), !signal);
+    return result.then(value => { signal?.throwIfAborted(); return value; });
+  }
+
+  async failedMerges(page: number, role: MergeRole | undefined, query: string, signal?: AbortSignal, publish?: (page: Page<MergeRequest>) => void) {
+    const candidates = (await this.myMerges()).filter(item => item.projectId && (!role || item.roles.includes(role)) &&
+      matchesTabQuery(query, item.title, item.project, '!' + item.iid));
+    const matches: MergeRequest[] = [];
+    let completed = 0;
+    let partial = false;
+    while (completed < candidates.length && matches.length <= page * 25) {
+      signal?.throwIfAborted();
+      const batch = candidates.slice(completed, completed + 12);
+      const statuses = await mapLimit(batch, 3, async item => {
+        signal?.throwIfAborted();
+        try { return (await this.pipeline({ kind: 'merge_request', projectId: item.projectId!, iid: item.iid }, signal))?.status; }
+        catch (error) {
+          if (error instanceof HttpError && [403, 404].includes(error.status)) return undefined;
+          throw error;
+        }
+      });
+      signal?.throwIfAborted();
+      matches.push(...batch.filter((_, index) => statuses[index] === 'failed'));
+      completed += batch.length;
+      partial = completed < candidates.length;
+      const preview = pageOf(matches, page);
+      if (partial && preview.items.length) publish?.({ ...preview, total: null, partial: true });
+    }
+    const result = pageOf(matches, page);
+    return { ...result, total: partial ? null : result.total, hasMore: result.hasMore || partial };
+  }
+
   async work(ref: WorkRef) {
     const work = await this.workDetail(ref);
     return this.info.writable ? { ...work, ...await this.workPermissions(work) } : work;
@@ -714,7 +748,10 @@ export class DirectReader extends GitLabReader {
     }
   }
 
-  search(q: string, kind: SearchKind | undefined, page: number, updates?: SearchUpdates) { return this.searchIndex.find(q, kind, page, updates); }
+  async search(q: string, kind: SearchKind | undefined, page: number, updates?: SearchUpdates, filters?: SearchFilters) {
+    const projects = filters?.group ? await this.scope(filters.group) : undefined;
+    return this.searchIndex.find(q, kind, page, updates, filters, projects);
+  }
   refreshSearch() { return this.searchIndex.refresh(); }
 }
 

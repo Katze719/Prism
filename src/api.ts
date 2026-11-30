@@ -1,4 +1,5 @@
-import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Project, SearchKind, SearchPage, Todo, UserProfile, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
+import type { DiffPosition } from './model.ts';
+import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Project, SearchFilters, SearchKind, SearchPage, Todo, UserProfile, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
 import { issueKey, mergePage, pageOf, todoPage } from './model.ts';
 import type { Group, MergeRole } from './model.ts';
 import type { SearchUpdates } from './local-search.ts';
@@ -85,10 +86,23 @@ export const api = {
     if (!direct()) return isDemo ? (await sample()).viewer() : request('/api/viewer');
     return (await local()).viewer();
   },
-  search: async (q: string, kind: SearchKind | undefined, page: number, updates?: SearchUpdates) =>
-    direct() ? directRead(client => client.search(q, kind, page, updates)) :
+  search: async (q: string, kind: SearchKind | undefined, page: number, updates?: SearchUpdates, filters?: SearchFilters) =>
+    direct() ? directRead(client => client.search(q, kind, page, updates, filters)) :
       isDemo ? (await sample()).search(q, kind, page) : request<SearchPage>('/api/search' + params({ q, kind, page })),
   refreshSearch: () => direct() ? directRead(client => client.refreshSearch()) : request('/api/search/refresh', 'POST', {}),
+  mergeActivity: (ref: WorkRef, signal?: AbortSignal, background = false) => directRead(client => client.scopedReader(signal, background).mergeActivity(ref)),
+  mergeReplyBaseline: (ref: WorkRef) => directRead(client => client.mergeReplyBaseline(ref)),
+  hasMergeReply: (ref: WorkRef, viewer: number, since: { id: number; createdAt: string } | null, signal?: AbortSignal) =>
+    directRead(client => client.scopedReader(signal, true).hasMergeReply(ref, viewer, since)),
+  pipeline: (ref: WorkRef, signal?: AbortSignal, background = false) => directRead(client => client.pipeline(ref, signal, background)),
+  pipelineJobs: (project: number, pipeline: number, page: number, failed: boolean, signal?: AbortSignal) =>
+    directRead(client => client.scopedReader(signal).pipelineJobs(project, pipeline, page, failed)),
+  jobTrace: (project: number, job: number, signal?: AbortSignal) => directRead(client => client.scopedReader(signal).jobTrace(project, job)),
+  mergeVersions: (ref: WorkRef, signal?: AbortSignal) => directRead(client => client.scopedReader(signal).mergeVersions(ref)),
+  mergeDiffs: (ref: WorkRef, page: number, signal?: AbortSignal) => directRead(client => client.scopedReader(signal).mergeDiffs(ref, page)),
+  mergeVersionFiles: (ref: WorkRef, version: number, signal?: AbortSignal) =>
+    directRead(client => client.scopedReader(signal).mergeVersionFiles(ref, version)),
+  postDiffComment: (ref: WorkRef, body: string, position: DiffPosition) => directRead(client => client.postDiffComment(ref, body, position)),
   work: async (ref: WorkRef) => direct() ? directRead(client => client.work(ref)) :
     isDemo ? (await sample()).work(ref) : request<WorkDetail>(workPath(ref)),
   workEditOptions: async (ref: WorkRef) => direct() ? directRead(client => client.workEditOptions(ref)) :
@@ -124,6 +138,7 @@ export const api = {
     if (!isDemo) return request<Page<Issue>>('/api/personal/issues' + params({ page, q }));
     return pageOf((await sample()).personal().issues.filter(issue => `${issue.title} ${issue.project} #${issue.iid}`.toLowerCase().includes(q.toLowerCase())), page);
   },
+  directProject: (id: number, signal?: AbortSignal) => directRead(client => client.scopedReader(signal).project(id)),
   directGroups: (publish?: (groups: Group[]) => void) => directRead(client => client.groups(publish)),
   directProjects: (group: number, publish?: (projects: Project[]) => void) => directRead(client => client.workspaceProjects(group, publish)),
   directAssigned: (publish: (value: { items: Issue[]; complete: boolean }) => void) => directRead(async client => {
@@ -144,15 +159,16 @@ export const api = {
       client.activityInbox(state, page, q));
     return isDemo ? (await sample()).mentions(view, state, page, q) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page, q }));
   },
-  merges: async (page: number, role?: MergeRole, q = '', publish?: (items: Page<MergeRequest>) => void) => {
+  merges: async (page: number, role?: MergeRole, q = '', publish?: (items: Page<MergeRequest>) => void, failed = false, signal?: AbortSignal) => {
+    if (direct() && failed) return directRead(client => client.failedMerges(page, role, q, signal, publish));
     if (direct()) return directRead(async client => mergePage(await client.myMerges(page === 1 && publish ? items => {
       const first = mergePage(items, page, role, q);
       if (first.items.length) publish({ ...first, partial: true, total: null });
     } : undefined), page, role, q));
     return isDemo ? (await sample()).merges(page, role, q) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page, role, q }));
   },
-  userProfile: async (username: string): Promise<UserProfile | null> =>
-    direct() ? directRead(client => client.userProfile(username)) : isDemo ? (await sample()).userProfile(username) :
+  userProfile: async (username: string, signal?: AbortSignal): Promise<UserProfile | null> =>
+    direct() ? directRead(client => client.scopedReader(signal).userProfile(username)) : isDemo ? (await sample()).userProfile(username) :
       request('/api/users/profile' + params({ username })),
   desktopTodos: (since: number) => direct() ? directRead(client => client.desktopTodos(since)) :
     request<Todo[]>('/api/personal/desktop-notifications' + params({ since })),

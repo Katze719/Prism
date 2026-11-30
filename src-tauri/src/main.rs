@@ -11,6 +11,7 @@ mod workspace_export;
 use url::Url;
 
 mod desktop_notifications;
+mod developer_tools;
 mod direct;
 
 struct Desktop {
@@ -20,6 +21,7 @@ struct Desktop {
     pairing: Mutex<Option<Pairing>>,
     gitlab: Mutex<Option<Url>>,
     direct: direct::Direct,
+    repository_operations: Mutex<()>,
 }
 
 enum ServerSession {
@@ -81,6 +83,7 @@ impl Desktop {
             pairing: Mutex::new(None),
             gitlab: Mutex::new(None),
             direct: direct::Direct::default(),
+            repository_operations: Mutex::new(()),
             client: Client::builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
@@ -377,6 +380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
         .manage(Desktop::new()?)
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| desktop_notifications::setup(app))
         .invoke_handler(tauri::generate_handler![
@@ -397,6 +401,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             server_commands::prism_poll_login,
             prism_forget_session,
             desktop_notifications::prism_send_notification,
+            developer_tools::prism_repository,
+            developer_tools::prism_pick_repository,
+            developer_tools::prism_remove_repository,
+            developer_tools::prism_local_merge,
             prism_open_link
         ])
         .run(tauri::generate_context!())?;

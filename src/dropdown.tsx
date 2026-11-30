@@ -1,7 +1,8 @@
 import { Check, ChevronDown } from 'lucide-react';
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { normalizeSearchText } from './search.ts';
 
 type Value = string | number;
 type DropdownOption<T extends Value> = { value: T; label: string };
@@ -32,22 +33,29 @@ function positionMenu(trigger: HTMLElement, container: HTMLElement): Menu | null
   } };
 }
 
-export function Dropdown<T extends Value>({ label, value, options, onChange, name, caption, icon, className, disabled }: {
+export function Dropdown<T extends Value>({ label, value, options, onChange, name, caption, icon, className, disabled, searchable, selectedValues }: {
   label: string; value: T | undefined; options: readonly DropdownOption<T>[];
-  onChange: (value: T) => void; name?: string; caption?: string; icon?: ReactNode; className?: string; disabled?: boolean;
+  onChange: (value: T) => void; name?: string; caption?: string; icon?: ReactNode; className?: string; disabled?: boolean; searchable?: boolean; selectedValues?: readonly T[];
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState('');
   const popup = useRef<HTMLUListElement>(null);
   const typeahead = useRef({ text: '', at: 0 });
   const [menu, setMenu] = useState<Menu | null>(null);
   const [active, setActive] = useState(0);
   const [scrollRow, setScrollRow] = useState(0);
-  const virtual = options.length > 100;
-  const first = virtual ? Math.min(Math.max(0, scrollRow - 6), options.length - renderRows) : 0;
-  const end = virtual ? Math.min(options.length, first + renderRows) : options.length;
+  const visible = useMemo(() => {
+    const term = normalizeSearchText(query);
+    return term ? options.filter(option => normalizeSearchText(option.label).includes(term)) : options;
+  }, [options, query]);
+  const virtual = visible.length > 100;
+  const first = virtual ? Math.min(Math.max(0, scrollRow - 6), visible.length - renderRows) : 0;
+  const end = virtual ? Math.min(visible.length, first + renderRows) : visible.length;
   const selected = options.findIndex(option => option.value === value);
-  const highlighted = Math.min(active, options.length - 1);
+  const highlighted = Math.min(active, visible.length - 1);
   const container = menu?.container;
   const open = (index: number) => {
     const button = trigger.current;
@@ -59,13 +67,22 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
   };
   const close = () => {
     setMenu(null);
+    setQuery('');
     typeahead.current = { text: '', at: 0 };
   };
   const choose = (index: number) => {
-    const option = options[index];
-    if (option && option.value !== value) onChange(option.value);
-    close();
+    const option = visible[index];
+    if (!option) return;
+    if (selectedValues || option.value !== value) onChange(option.value);
+    if (!selectedValues) {
+      close();
+      trigger.current?.focus({ preventScroll: true });
+    }
   };
+
+  useLayoutEffect(() => {
+    if (container && searchable) search.current?.focus({ preventScroll: true });
+  }, [container, searchable]);
 
   useLayoutEffect(() => {
     const button = trigger.current;
@@ -76,7 +93,7 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
     };
     const outside = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (!(button.closest('label') ?? button).contains(target) && !popup.current?.contains(target)) close();
+      if (!(button.closest('label') ?? button).contains(target) && !panel.current?.contains(target)) close();
     };
     window.addEventListener('resize', reposition);
     window.addEventListener('scroll', reposition, true);
@@ -102,28 +119,33 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
     if (virtual) setScrollRow(Math.floor(list.scrollTop / rowHeight));
   }, [container, highlighted, virtual]);
 
-  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement | HTMLInputElement>) => {
     const { key } = event;
-    if (key === 'Tab') { close(); return; }
-    if (key === 'Escape') {
-      if (menu) { event.preventDefault(); event.stopPropagation(); close(); }
+    if (event.nativeEvent.isComposing) return;
+    if (key === 'Tab') {
+      if (event.currentTarget === search.current) trigger.current?.focus({ preventScroll: true });
+      close();
       return;
     }
-    if (key === 'Enter' || key === ' ') {
+    if (key === 'Escape') {
+      if (menu) { event.preventDefault(); event.stopPropagation(); close(); trigger.current?.focus({ preventScroll: true }); }
+      return;
+    }
+    if (key === 'Enter' || key === ' ' && event.currentTarget === trigger.current) {
       event.preventDefault();
       if (menu) choose(highlighted); else open(selected);
       return;
     }
-    if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+    if (key === 'ArrowDown' || key === 'ArrowUp' || !searchable && (key === 'Home' || key === 'End')) {
       event.preventDefault();
-      const last = options.length - 1;
+      const last = Math.max(0, visible.length - 1);
       const next = key === 'Home' ? 0 : key === 'End' ? last :
         !menu ? (selected < 0 && key === 'ArrowUp' ? last : selected) :
           Math.max(0, Math.min(last, highlighted + (key === 'ArrowDown' ? 1 : -1)));
       if (menu) setActive(next); else open(next);
       return;
     }
-    if (key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey || event.nativeEvent.isComposing) return;
+    if (searchable || key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey) return;
     const now = performance.now();
     const char = key.toLocaleLowerCase();
     const previous = now - typeahead.current.at < 650 ? typeahead.current.text : '';
@@ -140,13 +162,14 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
     }
   };
 
-  const text = options[selected]?.label ?? 'Select…';
+  const text = selectedValues ? selectedValues.length ? selectedValues.length + ' selected' : 'Select…' : options[selected]?.label ?? 'Select…';
+  const descendant = highlighted >= first && highlighted < end ? id + '-' + highlighted : undefined;
   return <>
     <button ref={trigger} type="button" role="combobox" className={`dropdown-trigger${className ? ' ' + className : ''}`}
       aria-label={label} aria-haspopup="listbox" aria-expanded={Boolean(menu)} aria-controls={menu ? id : undefined}
-      aria-activedescendant={menu && highlighted >= first && highlighted < end ? `${id}-${highlighted}` : undefined}
+      aria-activedescendant={menu && !searchable ? descendant : undefined}
       disabled={disabled || !options.length} onClick={() => menu ? close() : open(selected)}
-      onBlur={event => { if (event.relatedTarget) close(); }} onKeyDown={onKeyDown}>
+      onBlur={event => { if (event.relatedTarget && !panel.current?.contains(event.relatedTarget as Node)) close(); }} onKeyDown={onKeyDown}>
       {icon}
       {caption && <span className="dropdown-caption">{caption}</span>}
       <span className="dropdown-value" title={text}>{text}</span>
@@ -154,21 +177,29 @@ export function Dropdown<T extends Value>({ label, value, options, onChange, nam
     </button>
     {name && <input type="hidden" name={name} value={value ?? ''} disabled={disabled || !options.length} />}
     {menu && createPortal(
-      <ul ref={popup} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={menu.style}
+      <div ref={panel} className="dropdown-menu" style={menu.style}>
+      {searchable && <input ref={search} type="search" className="dropdown-search" role="combobox"
+        aria-label={`Search ${label.toLowerCase()}`} aria-expanded="true" aria-controls={id} aria-activedescendant={descendant}
+        value={query} onKeyDown={onKeyDown} onBlur={event => {
+          if (event.relatedTarget && event.relatedTarget !== trigger.current && !panel.current?.contains(event.relatedTarget as Node)) close();
+        }} onChange={event => { setQuery(event.target.value); setActive(0); setScrollRow(0); if (popup.current) popup.current.scrollTop = 0; }} />}
+      {visible.length === 0 && <p className="dropdown-empty muted" role="status">No matches</p>}
+      <ul ref={popup} id={id} role="listbox" aria-multiselectable={selectedValues ? true : undefined} aria-label={label} className="dropdown-options"
         onScroll={virtual ? event => setScrollRow(Math.floor(event.currentTarget.scrollTop / rowHeight)) : undefined}>
         {first > 0 && <li role="presentation" aria-hidden="true" style={{ height: first * rowHeight }} />}
-        {options.slice(first, end).map((option, relative) => {
+        {visible.slice(first, end).map((option, relative) => {
           const index = first + relative;
+          const checked = selectedValues ? selectedValues.includes(option.value) : option.value === value;
           return <li id={`${id}-${index}`} key={option.value} role="option"
-            aria-selected={index === selected} aria-posinset={index + 1} aria-setsize={options.length}
+            aria-selected={checked} aria-posinset={index + 1} aria-setsize={visible.length}
             className={virtual ? 'dropdown-virtual-row' : undefined} style={virtual ? { height: rowHeight } : undefined} title={virtual ? option.label : undefined}
             data-active={index === highlighted}
             onPointerMove={event => { if (event.pointerType !== 'touch') setActive(index); }}
             onMouseDown={event => event.preventDefault()} onClick={() => choose(index)}>
-            <span>{option.label}</span>{index === selected && <Check size={15} aria-hidden="true" />}
+            <span>{option.label}</span>{checked && <Check size={15} aria-hidden="true" />}
           </li>;
         })}
-        {end < options.length && <li role="presentation" aria-hidden="true" style={{ height: (options.length - end) * rowHeight }} />}
-      </ul>, menu.container)}
+        {end < visible.length && <li role="presentation" aria-hidden="true" style={{ height: (visible.length - end) * rowHeight }} />}
+      </ul></div>, menu.container)}
   </>;
 }

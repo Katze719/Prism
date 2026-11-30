@@ -1,3 +1,4 @@
+import { LocalRepositorySettings } from './local-repositories.tsx';
 import { AtSign, ChevronRight, CircleDot, ExternalLink, GitPullRequest, KeyRound, Link2, LoaderCircle, LogOut, Monitor, Moon, Palette, Plus, Search, Settings, Sun, Timer, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -54,8 +55,8 @@ export function SearchDialog({ close, group, onIssue, title = 'Search issues', e
   </div></Modal>;
 }
 
-export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout, switchMode, signInHelp }: {
-  close: () => void; viewer: Viewer; activeGroup?: Group; onChange: () => Promise<void>; onLogout: () => void; switchMode?: () => void; signInHelp: ReactNode;
+export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout, switchMode, signInHelp, preference }: {
+  close: () => void; viewer: Viewer; activeGroup?: Group; onChange: () => Promise<void>; onLogout: () => void; switchMode?: () => void; signInHelp: ReactNode; preference: string;
 }) {
   const { selected: theme, themes } = useThemeSettings();
   const customTheme = themes.find(item => item.id === theme);
@@ -131,6 +132,7 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
           {viewer.personalToken && <button type="button" className="button" disabled={busy} onClick={() => void run(() => api.personalToken(null), 'Personal token removed.')}>Remove</button>}</div>
       </form>
     </section>}
+    {viewer.direct && <LocalRepositorySettings preference={preference} />}
     {owned.length > 0 && <section><h3><Settings size={17} /> Group indexing</h3><p>Optional. Use a group token with the Planner role and <code>read_api</code>.</p>
       <form onSubmit={event => { event.preventDefault(); void run(() => api.groupToken(selected, groupToken, Number(tokenId)), 'Group token saved. Synchronization started.'); }}>
         <label>Group<Dropdown label="Group" value={selected} disabled={busy}

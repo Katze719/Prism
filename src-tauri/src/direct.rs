@@ -2,7 +2,7 @@ use base64::Engine as _;
 use futures_util::future::AbortHandle;
 use reqwest::{Client, Method, Response, header::HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::{
     Mutex, MutexGuard,
     atomic::{AtomicU64, Ordering},
@@ -168,6 +168,14 @@ impl Direct {
     /// Returns the active GitLab origin and base path, or an error if the connection lock is poisoned.
     pub fn base(&self) -> Result<Option<Url>, String> {
         Ok(self.get()?.map(|connection| connection.base))
+    }
+
+    pub fn developer_identity(&self) -> Result<(Url, u64, u64), String> {
+        let connection = self.get()?.ok_or("Connect a GitLab account first.")?;
+        let user = connection
+            .verified_user
+            .ok_or("Wait for GitLab to verify your account.")?;
+        Ok((connection.base, user, connection.generation))
     }
 
     fn info(&self) -> Result<DirectInfo, String> {
@@ -368,6 +376,24 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
             iid,
             "discussions" | "participants",
         ] if positive_id(id) && positive_id(iid) => true,
+        [
+            "projects",
+            id,
+            "merge_requests",
+            iid,
+            "versions" | "diffs" | "notes",
+        ]
+        | ["projects", id, "pipelines", iid, "jobs"]
+            if positive_id(id) && positive_id(iid) =>
+        {
+            true
+        }
+        ["projects", id, "merge_requests", iid, "versions", version]
+            if positive_id(id) && positive_id(iid) && positive_id(version) =>
+        {
+            false
+        }
+        ["projects", id, "jobs", job, "trace"] if positive_id(id) && positive_id(job) => false,
         ["user" | "notification_settings"] => false,
         ["projects", id] if positive_id(id) => false,
         ["projects" | "groups", id, "notification_settings"] if positive_id(id) => false,
@@ -395,48 +421,54 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
         ] if positive_id(id) && positive_id(iid) && discussion_id(thread) => false,
         _ => return Err("Invalid GitLab read endpoint.".into()),
     };
-    if target.query_pairs().any(|(key, _)| {
-        !list
-            || !matches!(
-                key.as_ref(),
-                "page"
-                    | "per_page"
-                    | "scope"
-                    | "state"
-                    | "non_archived"
-                    | "order_by"
-                    | "sort"
-                    | "search"
-                    | "iids[]"
-                    | "action"
-                    | "assignee_id"
-                    | "archived"
-                    | "membership"
-                    | "min_access_level"
-                    | "all_available"
-                    | "pagination"
-                    | "cursor"
-                    | "id_after"
-                    | "id_before"
-                    | "updated_after"
-                    | "updated_before"
-                    | "created_after"
-                    | "created_before"
-                    | "milestone"
-                    | "issue_type"
-                    | "include_subgroups"
-                    | "with_shared"
-                    | "with_issues_enabled"
-                    | "include_ancestors"
-                    | "include_ancestor_groups"
-                    | "in"
-                    | "package_type"
-                    | "package_name"
-            )
-    }) {
+    if target
+        .query_pairs()
+        .any(|(key, _)| !list || !read_query_key(&key))
+    {
         return Err("Invalid GitLab read query.".into());
     }
     Ok(target)
+}
+
+fn read_query_key(key: &str) -> bool {
+    matches!(
+        key,
+        "page"
+            | "per_page"
+            | "scope"
+            | "state"
+            | "non_archived"
+            | "order_by"
+            | "sort"
+            | "search"
+            | "iids[]"
+            | "action"
+            | "assignee_id"
+            | "author_id"
+            | "labels"
+            | "archived"
+            | "membership"
+            | "min_access_level"
+            | "all_available"
+            | "pagination"
+            | "cursor"
+            | "id_after"
+            | "id_before"
+            | "updated_after"
+            | "updated_before"
+            | "created_after"
+            | "created_before"
+            | "milestone"
+            | "issue_type"
+            | "include_subgroups"
+            | "with_shared"
+            | "with_issues_enabled"
+            | "include_ancestors"
+            | "include_ancestor_groups"
+            | "in"
+            | "package_type"
+            | "package_name"
+    )
 }
 
 fn valid_username(name: &str) -> bool {
@@ -533,7 +565,7 @@ fn desktop_query(body: Option<&Value>) -> Option<Value> {
             "query PrismIndexMerges($path: ID!, $cursor: String, $after: Time, $before: Time) {
                 project(fullPath: $path) {
                     mergeRequests(first: 50, after: $cursor, sort: CREATED_ASC, updatedAfter: $after, updatedBefore: $before) {
-                        nodes { iid title description updatedAt webUrl userNotesCount }
+                        nodes { iid title description updatedAt webUrl userNotesCount state author { id } assignees { nodes { id } } labels { nodes { title } } }
                         pageInfo { hasNextPage endCursor }
                     }
                 }
@@ -720,7 +752,7 @@ fn allowed_discussion_write(verb: &str, path: &[&str], body: Option<&Value>) -> 
     let [
         "projects",
         project,
-        "issues" | "merge_requests",
+        kind @ ("issues" | "merge_requests"),
         work,
         "discussions",
         suffix @ ..,
@@ -728,7 +760,23 @@ fn allowed_discussion_write(verb: &str, path: &[&str], body: Option<&Value>) -> 
     else {
         return false;
     };
-    if !positive_id(project) || !positive_id(work) || !only_fields(body, &["body"]) {
+    if !positive_id(project) || !positive_id(work) {
+        return false;
+    }
+    if kind == &"merge_requests"
+        && verb == "POST"
+        && suffix.is_empty()
+        && only_fields(body, &["body", "position"])
+        && body
+            .and_then(|payload| payload.get("body"))
+            .is_some_and(Value::is_string)
+        && body
+            .and_then(|payload| payload.get("position"))
+            .is_some_and(diff_position)
+    {
+        return true;
+    }
+    if !only_fields(body, &["body"]) {
         return false;
     }
     match (verb, suffix) {
@@ -737,6 +785,70 @@ fn allowed_discussion_write(verb: &str, path: &[&str], body: Option<&Value>) -> 
         ("PUT", [thread, "notes", note]) => discussion_id(thread) && positive_id(note),
         _ => false,
     }
+}
+
+pub fn git_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn repo_path(value: &str) -> bool {
+    value.len() <= 4096
+        && !value.contains(['\\', '\0', ':'])
+        && value.split('/').all(|segment| {
+            !matches!(segment, "" | "." | "..") && !segment.eq_ignore_ascii_case(".git")
+        })
+}
+
+fn diff_position(position: &Value) -> bool {
+    let Some(fields) = position.as_object() else {
+        return false;
+    };
+    let valid_line = |key| {
+        fields
+            .get(key)
+            .and_then(Value::as_u64)
+            .is_some_and(|line| line > 0)
+    };
+    fields.get("position_type").and_then(Value::as_str) == Some("text")
+        && ["base_sha", "start_sha", "head_sha"]
+            .into_iter()
+            .all(|key| fields.get(key).and_then(Value::as_str).is_some_and(git_sha))
+        && ["old_path", "new_path"].into_iter().all(|key| {
+            fields
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(repo_path)
+        })
+        && (valid_line("old_line") || valid_line("new_line"))
+        && fields.keys().all(|key| match key.as_str() {
+            "position_type" | "base_sha" | "start_sha" | "head_sha" | "old_path" | "new_path" => {
+                true
+            }
+            "old_line" | "new_line" => valid_line(key),
+            _ => false,
+        })
+}
+
+async fn trace_body(mut response: Response) -> Result<(Value, usize), String> {
+    const LIMIT: usize = 256 * 1024;
+    let mut buffer = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read the GitLab job log.")?
+    {
+        let remaining = LIMIT.saturating_sub(buffer.len());
+        buffer.extend(chunk.iter().take(remaining));
+        if chunk.len() > remaining {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((
+        json!({ "text": String::from_utf8_lossy(&buffer), "truncated": truncated }),
+        buffer.len(),
+    ))
 }
 
 async fn authenticated_request(
@@ -901,7 +1013,7 @@ pub mod commands {
     use super::{
         AppHandle, ConnectionState, Desktop, DirectInfo, DirectResponse, Method, State, Value,
         ai_target, archive_body, archive_url, authenticated_request, cache, desktop_query,
-        gitlab_json, instance, limited_body, oauth, request_url, verify,
+        gitlab_json, instance, limited_body, oauth, request_url, trace_body, verify,
     };
     use futures_util::future::{AbortHandle, Abortable};
     use tauri::Manager as _;
@@ -1066,6 +1178,7 @@ pub mod commands {
         let identity =
             method == Method::GET && connection.base.join("api/v4/user").as_ref() == Ok(&target);
         let archive = method == Method::GET && archive_url(&target, &connection.base);
+        let trace = method == Method::GET && target.path().ends_with("/trace");
         let graphql = if method == Method::POST && target.path().ends_with("/api/graphql") {
             desktop_query(body)
         } else {
@@ -1092,7 +1205,7 @@ pub mod commands {
             method,
             body,
             connection.oauth.is_some(),
-            !archive,
+            !archive && !trace,
         )
         .await?;
         let status = response.status().as_u16();
@@ -1109,6 +1222,8 @@ pub mod commands {
             .collect();
         let (body, bytes) = if response.status().is_success() && archive {
             (archive_body(response).await?, 0)
+        } else if response.status().is_success() && trace {
+            trace_body(response).await?
         } else if response.status().is_success() && status != 204 {
             gitlab_json(response).await?
         } else {
@@ -1167,6 +1282,42 @@ mod tests {
         assert!(request_url(&base, archive.as_str(), &Method::GET, None, false).is_ok());
         assert!(archive_url(&archive, &base));
         assert!(request_url(&base, archive.as_str(), &Method::DELETE, None, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assertions report fixture mismatches"
+    )]
+    fn scopes_review_pipeline_and_trace_endpoints() -> Result<(), Box<dyn std::error::Error>> {
+        let base = instance("https://gitlab.example.test/company")?;
+        for path in [
+            "projects/32/pipelines/4/jobs?scope=failed&per_page=25&page=1",
+            "projects/32/jobs/5/trace",
+            "projects/32/merge_requests/4/versions?page=1",
+            "projects/32/merge_requests/4/versions/8",
+            "projects/32/merge_requests/4/diffs?page=2",
+            "projects/32/merge_requests/4/notes?sort=desc&order_by=created_at",
+        ] {
+            let url = base.join(&format!("api/v4/{path}"))?;
+            assert!(request_url(&base, url.as_str(), &Method::GET, None, false).is_ok());
+            assert!(request_url(&base, url.as_str(), &Method::POST, None, true).is_err());
+        }
+        let merge = base.join("api/v4/projects/32/merge_requests/4/discussions")?;
+        let issue = base.join("api/v4/projects/32/issues/4/discussions")?;
+        let sha = "1".repeat(40);
+        let mut body = json!({ "body":"Test review", "position": {
+            "position_type":"text","base_sha":sha,"start_sha":sha,"head_sha":sha,
+            "old_path":"src/old.rs","new_path":"src/new.rs","new_line":2
+        }});
+        assert!(request_url(&base, merge.as_str(), &Method::POST, Some(&body), true).is_ok());
+        assert!(request_url(&base, merge.as_str(), &Method::POST, Some(&body), false).is_err());
+        assert!(request_url(&base, issue.as_str(), &Method::POST, Some(&body), true).is_err());
+        *body
+            .pointer_mut("/position/new_path")
+            .ok_or("Missing fixture field.")? = json!("../outside");
+        assert!(request_url(&base, merge.as_str(), &Method::POST, Some(&body), true).is_err());
         Ok(())
     }
 
