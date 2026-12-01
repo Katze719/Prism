@@ -274,7 +274,7 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, preference
       </div>
     </>}
   </div>
-    {metadata && work && canEditMetadata(work) && <MetadataDialog work={work} close={() => setMetadata(false)}
+    {metadata && work && canEditMetadata(work) && <MetadataDialog work={work} preference={preference} close={() => setMetadata(false)}
       onSave={async patch => { await api.editWork(work, patch, scope?.id || undefined); setMetadata(false); saved(); }} />}
   </Modal>;
 }

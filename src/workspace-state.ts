@@ -13,6 +13,10 @@ export function usePreference<T>(key: string, initial: T) {
   return [value, set] as const;
 }
 
+export function useMarkReadyOnReview(preference: string) {
+  return usePreference(preference + ':mark-ready-on-review', false);
+}
+
 export function useRefreshShortcut(refresh: () => void) {
   const callback = useRef(refresh);
   callback.current = refresh;

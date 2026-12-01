@@ -44,14 +44,16 @@ test('adding a reviewer removes empty template tasks only from the review sectio
     '# Tracking\r\n- [ ]\r\n\r\n# NeedsReview\r\n\r\n- [ ] @123456\r\n\r\nCloses #47');
 });
 
-test('standalone uses the checklist for personal review requests and writes the GitLab description', async () => {
+test('standalone finds checklist review requests and saves the description and ready state together', async () => {
   const url = 'http://gitlab.example';
   const user = { id: 1, username: '123456', name: 'Current user' };
   const nativeReviewer = { id: 2, username: 'other', name: 'GitLab reviewer' };
   let description = 'Summary\n\n# NeedsReview\n\n- [ ]\n- [ ] @123456';
+  let title = 'Draft: Backend update';
   let updatedAt = '2026-01-01T00:00:00Z';
+  let updates = 0;
   const merge = () => ({ id: 10, iid: 5, project_id: 3, description, updated_at: updatedAt, state: 'opened',
-    title: 'Backend update', web_url: url + '/team/backend/-/merge_requests/5', reviewers: [nativeReviewer] });
+    title, draft: title.startsWith('Draft:'), web_url: url + '/team/backend/-/merge_requests/5', reviewers: [nativeReviewer] });
   const reader = new DirectReader({ gitlabUrl: url, generation: 1, writable: true, persisted: false }, async (command, args) => {
     assert.equal(command, 'prism_direct_request');
     const { url: requestUrl, method, body: requestBody } = args as Record<string, unknown>;
@@ -71,10 +73,12 @@ test('standalone uses the checklist for personal review requests and writes the 
       case '/api/graphql': body = { data: { project: { item: { userPermissions: { updateMergeRequest: true } } } } }; break;
       case '/api/v4/projects/3/merge_requests/5':
         if (method === 'PUT') {
-          const { description: saved, reviewer_ids } = requestBody as { description: string; reviewer_ids?: number[] };
+          const { title: updatedTitle, description: saved, reviewer_ids } = requestBody as { title: string; description: string; reviewer_ids?: number[] };
           assert.equal(reviewer_ids, undefined);
+          title = updatedTitle;
           description = saved;
           updatedAt = '2026-01-01T00:01:00Z';
+          updates++;
         }
         body = merge();
         break;
@@ -87,9 +91,13 @@ test('standalone uses the checklist for personal review requests and writes the 
   assert.deepEqual(personal.reviews[0].roles, ['Review requested']);
   const ref = { kind: 'merge_request', projectId: 3, iid: 5 } as const;
   const work = await reader.work(ref);
+  assert.equal(work.branches?.draft, true);
   assert.deepEqual(work.reviewChecklist, [{ username: user.username, completed: false }]);
-  const saved = await reader.saveWork(ref, { expectedUpdatedAt: work.updatedAt,
+  const saved = await reader.saveWork(ref, { expectedUpdatedAt: work.updatedAt, draft: false,
     reviewChecklist: [{ username: user.username, completed: true }, { username: nativeReviewer.username, completed: false }] });
+  assert.equal(updates, 1);
+  assert.equal(saved.title, 'Backend update');
+  assert.equal(saved.branches?.draft, false);
   assert.deepEqual(saved.reviewers, [nativeReviewer]);
   assert.equal(description, 'Summary\n\n# NeedsReview\n\n- [ ] @other\n- [x] @123456');
   assert.equal((await reader.personal(false)).counts.reviews, 0);

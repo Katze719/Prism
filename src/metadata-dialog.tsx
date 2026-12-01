@@ -7,6 +7,7 @@ import { Dropdown } from './dropdown.tsx';
 import type { Person, ReviewChecklistEntry, WorkDetail, WorkEdit } from './model.ts';
 import { useResource } from './resource.ts';
 import { Avatar, dateLabel, errorMessage, Notice, TabSearch } from './ui.tsx';
+import { useMarkReadyOnReview } from './workspace-state.ts';
 
 type Filter = 'all' | 'selected' | 'unselected' | 'project' | 'group' | 'requested' | 'completed' | 'available';
 type Choice<T> = { value: T; label: string; detail?: string; person?: Person; color?: string; scope?: 'project' | 'group' };
@@ -127,13 +128,17 @@ function ReviewChecklist({ entries, people, onChange, ...list }: ListView & {
 const sameSelection = <T,>(a: T[], b: T[]) => a.length === b.length && a.every(item => b.includes(item));
 const reviewKey = ({ username, completed }: ReviewChecklistEntry) => `${username.toLowerCase()}:${completed}`;
 
-export function MetadataDialog({ work, onSave, close }: { work: WorkDetail; onSave: (patch: WorkEdit) => Promise<void>; close: () => void }) {
+export function MetadataDialog({ work, preference, onSave, close }: {
+  work: WorkDetail; preference: string; onSave: (patch: WorkEdit) => Promise<void>; close: () => void;
+}) {
   const [original] = useState(work);
+  const [markReadyOnReview] = useMarkReadyOnReview(preference);
   const { data: options, error: loadError, reload } = useResource('metadata-options', () => api.workEditOptions(original));
   const [labels, setLabels] = useState(original.labels);
   const [assignees, setAssignees] = useState(original.assignees.map(person => person.id));
   const [reviewers, setReviewers] = useState(original.reviewers.map(person => person.id));
-  const [checklist, setChecklist] = useState(original.reviewChecklist ?? []);
+  const originalChecklist = original.reviewChecklist ?? [];
+  const [checklist, setChecklist] = useState(originalChecklist);
   const [milestone, setMilestone] = useState(original.milestone ? [original.milestone.id] : []);
   const [section, setSection] = useState<Section>('labels');
   const [views, setViews] = useState<Partial<Record<Section, View>>>({});
@@ -155,11 +160,15 @@ export function MetadataDialog({ work, onSave, close }: { work: WorkDetail; onSa
       })),
     };
   }, [options, original]);
+  const existingReviewers = new Set(originalChecklist.map(entry => entry.username.toLowerCase()));
+  const markReady = markReadyOnReview && original.kind === 'merge_request' && original.state === 'opened' && original.branches?.draft &&
+    checklist.some(entry => !entry.completed && !existingReviewers.has(entry.username.toLowerCase()));
   const changes = {
     labels: sameSelection(labels, original.labels) ? undefined : labels,
     assigneeIds: sameSelection(assignees, original.assignees.map(person => person.id)) ? undefined : assignees,
     reviewerIds: sameSelection(reviewers, original.reviewers.map(person => person.id)) ? undefined : reviewers,
-    reviewChecklist: sameSelection(checklist.map(reviewKey), (original.reviewChecklist ?? []).map(reviewKey)) ? undefined : checklist,
+    reviewChecklist: sameSelection(checklist.map(reviewKey), originalChecklist.map(reviewKey)) ? undefined : checklist,
+    draft: markReady ? false : undefined,
     milestoneId: milestone[0] === original.milestone?.id ? undefined : milestone[0] ?? null,
   };
   const dirty = Object.values(changes).some(value => value !== undefined);
@@ -212,6 +221,7 @@ export function MetadataDialog({ work, onSave, close }: { work: WorkDetail; onSa
           <p className="loading-inline" role="status"><LoaderCircle size={16} className="spin" />Loading metadata options…</p>}
       </div>}
       <footer className="form-actions metadata-actions">
+        {markReady && <small className="muted metadata-ready-note" role="status">Saving will mark this merge request as ready.</small>}
         <button className="button" type="button" onClick={close} disabled={pending}>Cancel</button>
         <button className="button primary" type="submit" disabled={pending || !options || !dirty}>{pending ? 'Saving…' : 'Save metadata'}</button>
       </footer>

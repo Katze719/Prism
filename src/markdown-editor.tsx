@@ -4,6 +4,7 @@ import type { KeyboardEvent, ReactNode } from 'react';
 import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api, desktop } from './api.ts';
+import { rehypeCollapsibleSections } from './collapsible-markdown.ts';
 import { rehypeMentions } from './mention-markdown.ts';
 import { PersonMention } from './mentions.tsx';
 
@@ -18,7 +19,10 @@ export function RichText({ text, base }: { text: string; base: string }) {
   };
   const anchor = (url: string, label: ReactNode) => url ?
     <a href={url} target="_blank" rel="noopener noreferrer" onClick={desktop ? event => { event.preventDefault(); void api.open(url); } : undefined}>{label}</a> : label;
-  return <div className="markdown"><Markdown skipHtml remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeMentions]} components={{
+  const collapsible = /<details[\s>]/i.test(text);
+  return <div className="markdown"><Markdown skipHtml remarkPlugins={[remarkGfm]}
+    remarkRehypeOptions={collapsible ? { clobberPrefix: '' } : undefined}
+    rehypePlugins={collapsible ? [rehypeCollapsibleSections, rehypeMentions] : [rehypeMentions]} components={{
     a: ({ href, children }) => anchor(link(href), children),
     img: ({ src, alt }) => anchor(link(src), alt || 'Open attachment'),
     span: ({ node, children, ...props }) => {

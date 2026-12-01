@@ -14,6 +14,7 @@ import { ThemeEditor } from './theme-editor.tsx';
 import { themePresets } from './theme-presets.ts';
 import { dependencyIcon, Empty, errorMessage, issueTerm, Notice, relative } from './ui.tsx';
 import { ShortcutSettings } from './workspace-settings.tsx';
+import { useMarkReadyOnReview } from './workspace-state.ts';
 
 export function ItemDialog({ item, close }: { item: Todo | MergeRequest; close: () => void }) {
   const isTodo = 'author' in item;
@@ -59,6 +60,7 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
   close: () => void; viewer: Viewer; activeGroup?: Group; onChange: () => Promise<void>; onLogout: () => void; switchMode?: () => void; signInHelp: ReactNode; preference: string;
 }) {
   const { selected: theme, themes } = useThemeSettings();
+  const [markReadyOnReview, setMarkReadyOnReview] = useMarkReadyOnReview(preference);
   const customTheme = themes.find(item => item.id === theme);
   const [editingTheme, setEditingTheme] = useState<CustomTheme | 'new'>();
   const closeThemeEditor = () => setEditingTheme(undefined);
@@ -116,6 +118,11 @@ export function SettingsDialog({ close, viewer, activeGroup, onChange, onLogout,
         <button className="button" type="button" onClick={() => setEditingTheme('new')}><Plus size={15} aria-hidden="true" /> New theme</button>
         {customTheme && <button className="button" type="button" onClick={() => setEditingTheme(customTheme)}>Edit theme</button>}
       </div>
+    </section>
+    <section>
+      <h3><GitPullRequest size={17} aria-hidden="true" /> Merge requests</h3>
+      <label className="checkbox"><input type="checkbox" checked={markReadyOnReview}
+        onChange={event => setMarkReadyOnReview(event.target.checked)} /> Mark drafts as ready when adding someone to Needs Review</label>
     </section>
     {viewer.direct ? <section><h3><KeyRound size={17} /> Direct GitLab connection</h3>
       <p>{viewer.gitlabUrl}</p>

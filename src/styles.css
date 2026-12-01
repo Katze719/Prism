@@ -434,6 +434,12 @@ a.mention-chip[href]:hover { text-decoration: underline; text-underline-offset: 
 .markdown .task-list-item { list-style: none; }
 .markdown .task-list-item input[type="checkbox"] { width: 14px; height: 14px; border-radius: 3px; vertical-align: text-bottom; }
 .markdown .task-list-item input[type="checkbox"]:checked::before { width: 8px; height: 5px; }
+.markdown details { padding: 0 10px; border: 1px solid var(--border); border-radius: 7px; }
+.markdown details[open] { padding-bottom: 10px; }
+.markdown details > summary { padding-block: 6px; cursor: pointer; font-weight: 600; }
+.markdown details > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.markdown details > summary > p:only-child { display: inline; }
+.markdown details > :not(summary) + * { margin-top: .65em; }
 .markdown blockquote { margin-left: 0; border-left: 3px solid var(--accent-border); padding-left: .7em; color: var(--muted); }
 .markdown pre { overflow: auto; padding: 9px 12px; background: var(--inset); border: 1px solid var(--border); border-radius: 6px; }
 .markdown :not(pre) > code { padding: 2px 5px; border-radius: 5px; background: var(--accent-bg); }
@@ -497,7 +503,8 @@ label.metadata-choice:hover:has(input:enabled) { background: var(--panel-hover);
 .metadata-review-row > button { flex: none; }
 .metadata-more { margin: 10px 8px 0; }
 .metadata-empty { padding: 18px 8px; font-size: 13px; }
-.metadata-actions { flex: none; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid var(--border); background: var(--panel); }
+.metadata-actions { flex: none; flex-wrap: wrap; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid var(--border); background: var(--panel); }
+.metadata-ready-note { flex: 1 1 210px; }
 @media (max-width: 650px) {
   .metadata-fields { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .metadata-nav { flex-direction: row; flex-wrap: wrap; gap: 4px; padding: 7px 10px; border: 0; border-bottom: 1px solid var(--border); }
@@ -512,6 +519,7 @@ label.metadata-choice:hover:has(input:enabled) { background: var(--panel-hover);
 .settings-body section { display: grid; gap: 7px; }
 .settings-body h3 { display: flex; align-items: center; gap: 7px; font-size: 15px; }
 .settings-body h3 svg { color: var(--accent); }
+.settings-body .checkbox { white-space: normal; }
 .settings-body p { color: var(--muted); font-size: 13px; }
 .settings-body p.success { color: var(--green); }
 .settings-body section + section { padding-top: 11px; border-top: 1px solid var(--border); }
