@@ -12,7 +12,7 @@ import { useCachedResource, useResource, WorkspaceResourceCache } from './resour
 import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, Stat, SyncStatus, TabSearch, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 import { NotificationProvider } from './notification-state.tsx';
-import { DesktopNotificationProvider, DesktopNotificationSettings, useInboxActivity } from './desktop-notifications.tsx';
+import { DesktopNotificationProvider, DesktopNotificationSettings, useActivityFeed, useInboxActivity } from './desktop-notifications.tsx';
 import { MentionProvider } from './mentions.tsx';
 import { defaultShortcuts, preferenceKey, shortcutChord, tableScale } from './workspace-shortcuts.ts';
 
@@ -260,7 +260,7 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
   const personal = useCachedResource('personal-overview', () => api.personal(), { enabled: !direct && (overview || view === 'timeline'), revision });
   const assigned = useCachedResource('overview-assigned', api.directAssigned, { enabled: direct && overview, revision, keepComplete: true });
   const mentions = useCachedResource('overview-mentions', api.directMentions, { enabled: direct && overview, revision });
-  const inbox = useCachedResource('personal-inbox:pending:1:', () => api.todos('inbox', 'pending', 1), { enabled: overview, refreshInterval: 30_000, revision });
+  const inbox = useActivityFeed(direct ? 'all' : 'pending', 1, '', revision, overview);
   const reviews = useCachedResource('overview-reviews', api.directReviews, { enabled: direct && overview, revision, keepComplete: true });
   const activity = useCachedResource(overview ? 'overview-timeline' : `personal-timeline:${timelineKind}:${page}:${query}`,
     () => api.directTimeline(overview ? 'all' : timelineKind, overview ? 1 : page, overview ? 3 : 25, query), { enabled: direct && (overview || view === 'timeline'), revision });
@@ -283,7 +283,7 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
     try {
       if (direct) { await api.refreshPersonal(); assigned.reload(); mentions.reload(); reviews.reload(); activity.reload(); }
       else { await api.personal(true); personal.reload(); }
-      if (overview) inbox.reload();
+      if (overview) await inbox.reload();
       issues.reload(); todos.reload(); merges.reload();
     }
     catch (error) { setRefreshError(errorMessage(error)); }
@@ -729,7 +729,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const afterChange = () => setRevision(value => value + 1);
   const personalPreference = preferenceKey(viewer, 'personal');
 
-  const shell = <NotificationProvider key={personalPreference}><DesktopNotificationProvider account={personalPreference} viewerId={viewer.user.id}
+  const shell = <NotificationProvider key={personalPreference}><DesktopNotificationProvider account={personalPreference} viewerId={viewer.user.id} direct={direct} connectionVersion={cacheEpoch}
     inboxOpen={current.space === 'personal' && current.view === 'inbox'}
     onOpen={({ ref, noteId }) => {
       go('inbox', 'personal');
@@ -751,7 +751,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
           <Title title="Work Item Board" detail="Browse and filter GitLab issues by status." />
           <PersonalBoard key={personalPreference} groups={groups} preference={personalPreference + ':board'} revision={revision} open={showIssue} />
         </> : current.view === 'inbox' ? <>
-          <Title title="Activity Inbox" detail="GitLab To-dos that need your attention." />
+          <Title title="Activity Inbox" detail={direct ? 'Your GitLab to-dos and discussions.' : 'GitLab To-dos that need your attention.'} />
           <ActivityInbox preference={personalPreference} revision={revision} direct={direct} onTodo={showItem} />
         </> : current.view === 'notifications' ? <>
           <Title title="GitLab Notifications" detail={desktop ? 'Manage desktop alerts and GitLab project email settings.' : 'Manage GitLab project email settings.'} />

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { CommentInbox } from './comment-inbox.ts';
+import { DesktopActivity } from './desktop-activity.ts';
+import type { ActivitySnapshot } from './desktop-activity.ts';
 import { mapLimit } from './concurrency.ts';
 import { changeIssue, createDraftIssue } from './workspace-writes.ts';
 import { matchesPlanning, type IssueChange, type IssueChangeResult, type IssueDraft, type WorkspaceData, type WorkspacePlanning } from './workspace-tools.ts';
@@ -42,11 +43,10 @@ export class DirectReader extends GitLabReader {
   private readonly pipelines = new Recent<PipelineSummary | null>(30_000, 256);
   private readonly mergeList = new Recent<MergeRequest[]>(60_000);
   private readonly mergeListeners = new Set<(items: MergeRequest[]) => void>();
-  // An open Activity Inbox refreshes every 30 seconds, including when a search is active.
   private readonly todoLists = new Recent<Todo[]>(25_000);
   private readonly mentions = new Recent<Todo[]>(60_000);
   private readonly todoPages = new Recent<Page<Todo>>(25_000, 64);
-  private readonly commentInbox = new CommentInbox();
+  private activity?: DesktopActivity;
   private readonly groupList = new Recent<Group[]>(45_000);
   private readonly projectsList = new Recent<Project[]>(45_000);
   private readonly roadmap = new Recent<Epic[]>(120_000, 24);
@@ -67,7 +67,7 @@ export class DirectReader extends GitLabReader {
   private readonly index?: DesktopIndex;
   private nextRequest = 0;
 
-  constructor(readonly info: DirectInfo, private readonly transport = invoke<DirectResponse>, cache?: DirectCache) {
+  constructor(readonly info: DirectInfo, private readonly transport = invoke<DirectResponse>, private readonly cache?: DirectCache) {
     super(info.gitlabUrl!);
     const reader = this;
     this.background = new class extends GitLabReader {
@@ -121,10 +121,22 @@ export class DirectReader extends GitLabReader {
   stop() {
     clearTimeout(this.warmTimer);
     this.groupListeners.clear(); this.projectListeners.clear(); this.groupProjectListeners.clear(); this.groupProjectPreviews.clear(); this.mergeListeners.clear();
-    this.index?.stop(); this.searchIndex.stop(); this.workspace.stop(); this.commentInbox.stop(); this.requests.stop();
+    this.index?.stop(); this.searchIndex.stop(); this.workspace.stop(); this.activity?.stop(); this.requests.stop();
   }
   warmSearch() { this.warmTimer ??= setTimeout(() => this.searchIndex.start(), 4_000); }
   identity() { return this.identityCache.get('user', this.user); }
+
+  private async activityForViewer() {
+    if (this.activity) return this.activity;
+    const { id } = await this.identity();
+    return this.activity ??= new DesktopActivity(this.background, id, this.info.persisted ? this.cache : undefined);
+  }
+
+  async observeActivity(listener: (snapshot: ActivitySnapshot) => void) {
+    return (await this.activityForViewer()).observe(listener);
+  }
+
+  async refreshActivity() { await (await this.activityForViewer()).refresh(true); }
 
   private writeAccess() {
     if (!this.info.writable) throw new HttpError(403, 'Connect with GitLab API write access to make changes.');
@@ -177,12 +189,9 @@ export class DirectReader extends GitLabReader {
   inbox(state: 'pending' | 'done', page: number) {
     return this.todoPages.get(state + ':' + page, () => this.todoPage(state, page));
   }
-  async activityInbox(state: Todo['state'], page: number, query: string) {
-    if (state === 'pending') {
-      void this.commentInbox.refresh(this.background, (await this.identity()).id);
-      if (this.commentInbox.hasComments) return this.commentInbox.page(this, await this.myTodos(state), page, query);
-    }
-    return query ? todoPage(await this.myTodos(state), page, false, query) : this.inbox(state, page);
+  async activityInbox(state: Todo['state'] | 'all', page: number, query: string) {
+    const items = await (await this.activityForViewer()).items();
+    return todoPage(items.filter(todo => state === 'all' || todo.state === state), page, false, query);
   }
   myMentions(state: 'pending' | 'done') {
     return this.mentions.get(state, async () => {

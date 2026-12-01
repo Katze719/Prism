@@ -32,9 +32,9 @@ const fixtureReader = (transport: (url: URL) => Response | Promise<Response>, ca
 
 function memoryCache() {
   const entries = new Map<string, unknown>();
-  const key = (kind: 'workspace' | 'search', id: number) => kind + ':' + id;
+  const key = (kind: Parameters<DirectCache['read']>[0], id: number) => kind + ':' + id;
   return {
-    async read<T>(kind: 'workspace' | 'search', id: number) { return structuredClone(entries.get(key(kind, id))) as T | undefined; },
+    async read<T>(kind: Parameters<DirectCache['read']>[0], id: number) { return structuredClone(entries.get(key(kind, id))) as T | undefined; },
     async write(kind, id, value) { entries.set(key(kind, id), structuredClone(value)); },
     async remove(kind, id) { entries.delete(key(kind, id)); },
   } satisfies DirectCache;

@@ -14,7 +14,7 @@ const workKey = (ref: WorkRef) => `${ref.kind}:${ref.projectId}:${ref.iid}`;
 type Comment = { todo: Todo & { ref: WorkRef; noteId: number }; thread: string; checked: number };
 type Target = { updatedAt: string; comments: Comment[] };
 
-function commentsFrom(target: CommentTarget, discussions: Discussion[], viewer: number, since: number): Comment[] {
+export function commentsFrom(target: CommentTarget, discussions: Discussion[], viewer: number, since: number): Comment[] {
   return discussions.flatMap(({ id, notes }) => {
     let followingOwnComment = false;
     return [...notes].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id - b.id).flatMap(note => {

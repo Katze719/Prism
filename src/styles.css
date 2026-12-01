@@ -165,6 +165,10 @@ button.feed-row:hover, .epic-row:hover, .workload-row:hover { background: var(--
 .feed-by { color: var(--muted); font-size: 11.5px; }
 .feed-by b { color: var(--text); font-weight: 650; }
 .feed-text small, .feed-time { font-size: 11.5px; color: var(--dim); }
+.todo-target { display: flex; align-items: center; }
+.todo-target-kind { display: inline-flex; align-items: center; flex-shrink: 0; gap: 4px; color: var(--muted); font-weight: 580; }
+.todo-target-kind svg { color: var(--accent); }
+.todo-target-project { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .feed-time { align-self: start; white-space: nowrap; display: flex; align-items: center; gap: 6px; padding-top: 2px; }
 .compact-feed .feed-row { min-height: 78px; align-items: flex-start; padding-top: 13px; }
 .unread { width: 6px; height: 6px; border-radius: 100%; background: var(--accent); }
@@ -427,6 +431,9 @@ a.mention-chip[href]:hover { text-decoration: underline; text-underline-offset: 
 .mention-person small, .feed-text .mention-person small { color: var(--muted); font-size: 12px; white-space: normal; }
 .markdown ul, .markdown ol { padding-left: 1.55em; }
 .markdown ul { list-style: disc; }
+.markdown .task-list-item { list-style: none; }
+.markdown .task-list-item input[type="checkbox"] { width: 14px; height: 14px; border-radius: 3px; vertical-align: text-bottom; }
+.markdown .task-list-item input[type="checkbox"]:checked::before { width: 8px; height: 5px; }
 .markdown blockquote { margin-left: 0; border-left: 3px solid var(--accent-border); padding-left: .7em; color: var(--muted); }
 .markdown pre { overflow: auto; padding: 9px 12px; background: var(--inset); border: 1px solid var(--border); border-radius: 6px; }
 .markdown :not(pre) > code { padding: 2px 5px; border-radius: 5px; background: var(--accent-bg); }

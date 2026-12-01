@@ -4,6 +4,7 @@ import { issueKey, mergePage, pageOf, todoPage } from './model.ts';
 import type { Group, MergeRole } from './model.ts';
 import type { SearchUpdates } from './local-search.ts';
 import type { DirectReader } from './standalone.ts';
+import type { ActivitySnapshot } from './desktop-activity.ts';
 import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData, WorkspacePage, WorkspacePlanning } from './workspace-tools.ts';
 import type { GanttSource, NotificationEdit, NotificationSnapshot, WorkspaceAIAction, WorkspaceAIInput } from './workspace-integrations.ts';
 import { workspaceAIPrompt } from './workspace-integrations.ts';
@@ -154,8 +155,8 @@ export const api = {
   directTimeline: (kind: 'all' | 'upcoming' | 'activity', page: number, size = 25, q = '') =>
     directRead(client => client.personalTimeline(kind, page, size, q)),
   refreshPersonal: () => directRead(async client => { client.refreshPersonal(); }),
-  todos: async (view: 'mentions' | 'inbox', state: 'pending' | 'done', page: number, q = '') => {
-    if (direct()) return directRead(async client => view === 'mentions' ? todoPage(await client.myMentions(state), page, false, q) :
+  todos: async (view: 'mentions' | 'inbox', state: 'pending' | 'done' | 'all', page: number, q = '') => {
+    if (direct()) return directRead(async client => view === 'mentions' ? todoPage(await client.myMentions(state === 'done' ? 'done' : 'pending'), page, false, q) :
       client.activityInbox(state, page, q));
     return isDemo ? (await sample()).mentions(view, state, page, q) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page, q }));
   },
@@ -172,6 +173,8 @@ export const api = {
       request('/api/users/profile' + params({ username })),
   desktopTodos: (since: number) => direct() ? directRead(client => client.desktopTodos(since)) :
     request<Todo[]>('/api/personal/desktop-notifications' + params({ since })),
+  observeDirectActivity: (listener: (snapshot: ActivitySnapshot) => void) => directRead(client => client.observeActivity(listener)),
+  refreshDirectActivity: () => directRead(async client => { await client.refreshActivity(); }),
   management: async (group: number, filters: Filters, refresh = false, publish?: (value: ManagementOverview) => void): Promise<ManagementOverview> => {
     if (direct()) return directRead(client => client.management(group, filters, refresh, publish));
     if (!isDemo) {

@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 
-type CacheKind = 'workspace' | 'search';
+export type CacheKind = 'workspace' | 'search' | 'activity';
 type Manifest = { format: 'parts-v1'; version: string; parts: number; metadata: Record<string, unknown> };
 type Part = { version: string; rows: unknown[] };
 const pageSize = 128;
@@ -32,6 +32,11 @@ export function directCache(generation: number, transport = invoke): DirectCache
     },
     async write(kind, id, value) {
       if (!value || typeof value !== 'object') return;
+      if (kind === 'activity') {
+        // Keep the events and their cursors in one atomic encrypted entry.
+        if (!await request<boolean>(kind, id, { action: 'write', value })) throw new Error('Prism could not save the local Activity Inbox.');
+        return;
+      }
       const { [field(kind)]: rows, ...metadata } = value as Record<string, unknown>;
       if (!Array.isArray(rows)) return;
       const parts = Math.ceil(rows.length / pageSize);

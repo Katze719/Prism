@@ -3,10 +3,12 @@ import type { ReviewChecklistEntry } from './model.ts';
 const username = '[a-z0-9_][a-z0-9_.-]{0,254}';
 export const reviewUsername = new RegExp(`^${username}$`, 'i');
 const task = new RegExp(`^( {0,3}[-*+][ \\t]+\\[)([ xX])(\\][ \\t]+@(${username})(?=[ \\t\\r\\n]|$))`, 'i');
+const placeholder = /^ {0,3}[-*+][ \t]+\[ \][ \t]*$/;
 
 function checklistLines(description: string) {
   const lines = description.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const tasks = new Map<number, ReviewChecklistEntry>();
+  const placeholders: number[] = [];
   let heading: number | undefined;
   let inChecklist = false;
   let fence: string | undefined;
@@ -31,10 +33,12 @@ function checklistLines(description: string) {
       if (inChecklist) heading ??= index;
       continue;
     }
-    const entry = inChecklist ? line.match(task) : null;
+    if (!inChecklist) continue;
+    const entry = line.match(task);
     if (entry) tasks.set(index, { username: entry[4], completed: entry[2] !== ' ' });
+    else if (placeholder.test(line)) placeholders.push(index);
   }
-  return { lines, tasks, heading, unterminated: Boolean(fence || comment) };
+  return { lines, tasks, placeholders, heading, unterminated: Boolean(fence || comment) };
 }
 
 export function readReviewChecklist(description: string): ReviewChecklistEntry[] {
@@ -48,8 +52,9 @@ export function readReviewChecklist(description: string): ReviewChecklistEntry[]
 }
 
 export function writeReviewChecklist(description: string, entries: ReviewChecklistEntry[]) {
-  const { lines, tasks, heading, unterminated } = checklistLines(description);
+  const { lines, tasks, placeholders, heading, unterminated } = checklistLines(description);
   const desired = new Map(entries.map(entry => [entry.username.toLowerCase(), entry]));
+  if (desired.size) for (const index of placeholders) lines[index] = '';
   const pending = new Set([...tasks.values()].filter(entry => !entry.completed).map(entry => entry.username.toLowerCase()));
   const existing = new Set<string>();
   for (const [index, entry] of tasks) {

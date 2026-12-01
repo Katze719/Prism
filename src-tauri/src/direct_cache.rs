@@ -17,6 +17,7 @@ use super::ConnectionState;
 use crate::Desktop;
 
 const DIRECTORY: &str = "direct-v1";
+const ACTIVITY_DIRECTORY: &str = "activity-v1";
 const MAX_ENTRY: u64 = 32 * 1024 * 1024;
 const MAX_CACHE: u64 = 256 * 1024 * 1024;
 const NONCE_SIZE: usize = 24;
@@ -32,20 +33,33 @@ fn directory(app: &AppHandle) -> Option<PathBuf> {
     Some(app.path().app_cache_dir().ok()?.join(DIRECTORY))
 }
 
+fn activity_directory(app: &AppHandle) -> Option<PathBuf> {
+    Some(
+        app.path()
+            .app_local_data_dir()
+            .ok()?
+            .join(ACTIVITY_DIRECTORY),
+    )
+}
+
 /// Best-effort removal of the direct cache after its credential has been replaced or removed.
 pub(super) fn purge(app: &AppHandle) {
     super::index::purge(app);
     if let Some(path) = directory(app) {
         let _ = fs::remove_dir_all(path);
     }
+    if let Some(path) = activity_directory(app) {
+        let _ = fs::remove_dir_all(path);
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-/// Keeps workspace snapshots and search indexes in separate encrypted namespaces.
+/// Keeps workspace snapshots, search indexes and activity history in separate encrypted namespaces.
 pub enum CacheKind {
     Workspace,
     Search,
+    Activity,
 }
 
 #[derive(Deserialize)]
@@ -57,7 +71,7 @@ pub enum CacheRequest {
     Remove,
 }
 
-/// Accesses a disposable cache entry or an individual part owned by the verified direct connection.
+/// Accesses local snapshots owned by the verified direct connection.
 /// A successful write returns `true`. Reads and failed writes have no value on a cache miss.
 #[tauri::command]
 pub async fn prism_direct_cache(
@@ -69,7 +83,12 @@ pub async fn prism_direct_cache(
     request: CacheRequest,
 ) -> Option<Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = directory(&app)?;
+        let activity = matches!(kind, CacheKind::Activity);
+        let root = if activity {
+            activity_directory(&app)?
+        } else {
+            directory(&app)?
+        };
         let state = app.state::<Desktop>();
         // Hold the connection through the filesystem operation so a replacement cannot race a write.
         let guard = state.direct.current().ok()?;
@@ -85,6 +104,7 @@ pub async fn prism_direct_cache(
         let kind = match kind {
             CacheKind::Workspace => "workspace",
             CacheKind::Search => "search",
+            CacheKind::Activity => "activity",
         };
         let mut scope = format!("{DIRECTORY}:{}:{user}:{kind}:{id}", connection.base);
         let name = hex::encode(Sha256::digest(scope.as_bytes()));
@@ -100,7 +120,9 @@ pub async fn prism_direct_cache(
             CacheRequest::Read => read(&path, &cipher, scope.as_bytes()),
             CacheRequest::Write { value } => {
                 write(&path, &cipher, scope.as_bytes(), &value).map(|()| {
-                    trim(&root, &path);
+                    if !activity {
+                        trim(&root, &path);
+                    }
                     Value::Bool(true)
                 })
             }
@@ -182,7 +204,6 @@ fn write(path: &Path, cipher: &XChaCha20Poly1305, scope: &[u8], value: &Value) -
         .saturating_add(u64::try_from(NONCE_SIZE).ok()?)
         > MAX_ENTRY
     {
-        let _ = fs::remove_file(path);
         return None;
     }
     let root = path.parent()?;

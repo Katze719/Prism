@@ -1,16 +1,15 @@
 import { Bookmark, CheckCheck, Clock, Flag, Inbox, LoaderCircle } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api } from './api.ts';
-import { useInboxActivity } from './desktop-notifications.tsx';
-import { issueKey, todoPage } from './model.ts';
+import { api, isDemo } from './api.ts';
+import { useActivityFeed, useInboxActivity } from './desktop-notifications.tsx';
+import { activityKey, issueKey, todoPage } from './model.ts';
 import { snoozeReasons, useInboxSnooze } from './inbox-snooze.tsx';
 import type { SnoozeReason } from './inbox-snooze.tsx';
 import type { Todo } from './model.ts';
-import { useCachedResource } from './resource.ts';
 import { Card, errorMessage, Notice, Pager, SyncStatus, TabSearch, TodoList } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 
-const filters = { pending: 'Pending', done: 'Done', saved: 'Saved', flagged: 'Flagged', snoozed: 'Snoozed' } as const;
+const filters = { all: 'All', pending: 'Pending', done: 'Done', saved: 'Saved', flagged: 'Flagged', snoozed: 'Snoozed' } as const;
 type Filter = keyof typeof filters;
 type Mark = 'saved' | 'flagged';
 type MarkedTodo = { todo: Todo } & Partial<Record<Mark, number>>;
@@ -27,7 +26,7 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
   const [snoozeTodo, setSnoozeTodo] = useState<Todo>();
   const [snoozing, setSnoozing] = useState(false);
   const [snoozeError, setSnoozeError] = useState('');
-  const [marked, saveMarked] = usePreference<Record<number, MarkedTodo>>(preference + ':inbox-marks', {});
+  const [marked, saveMarked] = usePreference<Record<string, MarkedTodo>>(preference + ':inbox-marks', {});
   const [filter, setFilter] = useState<Filter>('pending');
   const [page, setPage] = useState(1);
   const [draft, setDraft] = useState('');
@@ -42,11 +41,10 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
   }, [draft, query]);
 
   const localFilter = filter === 'saved' || filter === 'flagged' ? filter : undefined;
-  const state = filter === 'done' ? 'done' : 'pending';
+  const state = filter === 'done' || filter === 'all' ? filter : 'pending';
   const persisted = Object.values(entries).sort((a, b) => b.at - a.at);
   const snoozed = filter === 'snoozed';
-  const feed = useCachedResource(`personal-inbox:${state}:${page}:${query}`,
-    () => api.todos('inbox', state, page, query), { enabled: !localFilter && !snoozed, refreshInterval: 30_000, revision });
+  const feed = useActivityFeed(state, page, query, revision, !localFilter && !snoozed);
   const restored = filter === 'pending' && page === 1 ? todoPage(persisted.filter(entry => entry.returned)
     .map(entry => entry.todo), 1, false, query).items : [];
   const restoredKeys = new Set(restored.flatMap(todo => todo.ref ? [issueKey(todo.ref)] : []));
@@ -68,23 +66,24 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
     if (refreshing || localFilter || snoozed) return;
     setRefreshing(true); setRefreshError('');
     try {
-      if (direct) await api.refreshPersonal();
-      else await api.personal(true);
-      feed.reload();
+      if (!direct) await api.personal(true);
+      await feed.reload();
     } catch (error) { setRefreshError(errorMessage(error)); }
     finally { setRefreshing(false); }
   };
   useRefreshShortcut(() => void refresh());
 
   const toggle = (todo: Todo, mark: Mark) => {
-    const entry = marked[todo.id];
+    const key = direct ? activityKey(todo) : todo.id;
+    const entry = marked[key] ?? marked[todo.id];
     const removing = entry?.[mark] !== undefined;
     const next = { ...marked };
     const updated = { ...entry, todo };
     if (removing) delete updated[mark];
     else updated[mark] = Date.now();
-    if (updated.saved === undefined && updated.flagged === undefined) delete next[todo.id];
-    else next[todo.id] = updated;
+    delete next[todo.id];
+    if (updated.saved === undefined && updated.flagged === undefined) delete next[key];
+    else next[key] = updated;
     saveMarked(next);
     if (removing && localFilter === mark && page > 1 && data?.items.length === 1) setPage(page - 1);
   };
@@ -105,7 +104,7 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
     action={<div className="table-actions"><TabSearch label="Search to-dos" value={draft} onChange={setDraft} />
       {!localFilter && !snoozed && <SyncStatus loading={refreshing || feed.loading} error={error} updatedAt={feed.updatedAt} />}</div>}>
     <div className="activity-inbox-filters"><div className="segments" role="group" aria-label="To-do status">
-      {(Object.keys(filters) as Filter[]).filter(value => direct || value !== 'snoozed').map(value => <button key={value} type="button" aria-pressed={filter === value}
+      {(Object.keys(filters) as Filter[]).filter(value => direct || (value === 'all' ? isDemo : value !== 'snoozed')).map(value => <button key={value} type="button" aria-pressed={filter === value}
         onClick={() => { setFilter(value); setPage(1); setRefreshError(''); setSnoozeTodo(undefined); setSnoozeError(''); }}>{filters[value]}</button>)}
     </div><button className="button" type="button" onClick={readAllTodos}><CheckCheck size={15} aria-hidden="true" /> Mark all as read</button></div>
     {snoozeTodo && <section className="record-card snooze-panel" aria-label="Snooze merge request">
@@ -124,7 +123,7 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
       </div>} />
     </section>}
     {error && <Notice error action={<button className="text-link" type="button" onClick={() => void refresh()}>Try again</button>}>{error}</Notice>}
-    {data ? <>{(data.items.length > 0 || !restored.length) && <TodoList items={data.items} onTodo={open} emptyTitle={emptyTitle} isUnread={isUnread}
+    {data ? <>{(data.items.length > 0 || !restored.length) && <TodoList items={data.items} onTodo={open} emptyTitle={emptyTitle} isUnread={isUnread} showState={filter === 'all'}
       renderActions={todo => <div className="activity-inbox-actions">
         {snoozed && todo.ref && entryFor(todo) && <>
           <small>{snoozeReasons[entryFor(todo)!.baseline.kind]}</small>
@@ -138,7 +137,7 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
             aria-expanded={snoozeTodo?.id === todo.id} disabled={snoozing}
             onClick={() => { setSnoozeError(''); setSnoozeTodo(snoozeTodo?.id === todo.id ? undefined : todo); }}><Clock size={16} aria-hidden="true" /></button>}
         {!snoozed && marks.map(({ key, icon: Icon, label, remove }) => {
-          const pressed = marked[todo.id]?.[key] !== undefined;
+          const pressed = (marked[direct ? activityKey(todo) : todo.id] ?? marked[todo.id])?.[key] !== undefined;
           return <button key={key} type="button" className={`icon-button inbox-${key}`} aria-label={label} aria-pressed={pressed}
             title={pressed ? remove : label} onClick={() => toggle(todo, key)}><Icon size={16} aria-hidden="true" /></button>;
         })}

@@ -66,12 +66,12 @@ function makeIssue(projectId: number, iid: number, title: string, labels: string
 }
 
 const mentions: Todo[] = [
-  { id: 1, author: sam, title: 'API authentication migration', project: 'platform-api', url: '', action: 'mentioned', state: 'pending', createdAt: fromNow(0, -2) },
-  { id: 2, author: nina, title: 'Settings page accessibility audit', project: 'web-app', url: '', action: 'directly_addressed', state: 'pending', createdAt: fromNow(0, -5) },
-  { id: 3, author: jordan, title: 'Staging environment rollout plan', project: 'infra', url: '', action: 'mentioned', state: 'pending', createdAt: fromNow(-1) },
-  { id: 4, author: ellie, title: 'Token spacing cleanup', project: 'design-system', url: '', action: 'mentioned', state: 'done', createdAt: fromNow(-3) },
-  { id: 5, author: sam, title: 'Add structured request logging', project: 'platform-api', url: '', action: 'review_requested', state: 'pending', createdAt: fromNow(0, -1) },
-  { id: 6, author: nina, title: 'Fix session timeout in settings flow', project: 'web-app', url: '', action: 'assigned', state: 'pending', createdAt: fromNow(-1) },
+  { id: 1, author: sam, title: 'API authentication migration', project: 'platform-api', targetType: 'Issue', url: '', action: 'mentioned', state: 'pending', createdAt: fromNow(0, -2) },
+  { id: 2, author: nina, title: 'Settings page accessibility audit', project: 'web-app', targetType: 'Issue', url: '', action: 'directly_addressed', state: 'pending', createdAt: fromNow(0, -5) },
+  { id: 3, author: jordan, title: 'Staging environment rollout plan', project: 'infra', targetType: 'WikiPage::Meta', url: '', action: 'mentioned', state: 'pending', createdAt: fromNow(-1) },
+  { id: 4, author: ellie, title: 'Token spacing cleanup', project: 'design-system', targetType: 'Issue', url: '', action: 'mentioned', state: 'done', createdAt: fromNow(-3) },
+  { id: 5, author: sam, title: 'Add structured request logging', project: 'platform-api', targetType: 'MergeRequest', ref: { kind: 'merge_request', projectId: 10, iid: 93 }, url: '', action: 'review_requested', state: 'pending', createdAt: fromNow(0, -1) },
+  { id: 6, author: nina, title: 'Fix session timeout in settings flow', project: 'web-app', targetType: 'Issue', ref: { kind: 'issue', projectId: 11, iid: 196 }, url: '', action: 'assigned', state: 'pending', createdAt: fromNow(-1) },
 ];
 const merges: MergeRequest[] = [
   { id: 1, iid: 93, project: 'platform-api', title: 'Add structured request logging', url: '', draft: false, roles: [], updatedAt: fromNow(0, -1) },
@@ -336,7 +336,8 @@ export const demo = {
     };
   },
   mentions: (view: 'mentions' | 'inbox', state: string, page: number, query = ''): Page<Todo> =>
-    todoPage(mentions.filter(todo => todo.state === state), page, view === 'mentions', query),
+    todoPage(state === 'all' ? [...mentions].sort((a, b) => b.createdAt.localeCompare(a.createdAt)) :
+      mentions.filter(todo => todo.state === state), page, view === 'mentions', query),
   merges: (page: number, role?: MergeRole, query = '') => mergePage(personalMerges(), page, role, query),
   management: (filters: Filters) => {
     const matches = issues.filter(issue =>

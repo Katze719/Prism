@@ -37,11 +37,18 @@ test('review edits reuse the existing heading and preserve adjacent Markdown and
     '# Needs Review\n- [x] @123456\n');
 });
 
+test('adding a reviewer removes empty template tasks only from the review section', () => {
+  const description = '# Tracking\r\n- [ ]\r\n\r\n# NeedsReview\r\n\r\n- [ ] \t\r\n\r\nCloses #47';
+  assert.equal(writeReviewChecklist(description, []), description);
+  assert.equal(writeReviewChecklist(description, [{ username: '123456', completed: false }]),
+    '# Tracking\r\n- [ ]\r\n\r\n# NeedsReview\r\n\r\n- [ ] @123456\r\n\r\nCloses #47');
+});
+
 test('standalone uses the checklist for personal review requests and writes the GitLab description', async () => {
   const url = 'http://gitlab.example';
   const user = { id: 1, username: '123456', name: 'Current user' };
   const nativeReviewer = { id: 2, username: 'other', name: 'GitLab reviewer' };
-  let description = 'Summary\n\n# NeedsReview\n\n- [ ] @123456';
+  let description = 'Summary\n\n# NeedsReview\n\n- [ ]\n- [ ] @123456';
   let updatedAt = '2026-01-01T00:00:00Z';
   const merge = () => ({ id: 10, iid: 5, project_id: 3, description, updated_at: updatedAt, state: 'opened',
     title: 'Backend update', web_url: url + '/team/backend/-/merge_requests/5', reviewers: [nativeReviewer] });

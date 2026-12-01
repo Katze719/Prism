@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import { api } from './api.ts';
 import { InlineMentions } from './mentions.tsx';
 import type { ActivityWeek, DetailRef, Epic, Issue, MergeRequest, Page, Person, TimelineItem, Todo, Workload } from './model.ts';
-import { isOverdue, issueKey } from './model.ts';
+import { isOverdue, issueKey, todoTargetLabel } from './model.ts';
 
 const shortDate = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 export const dateLabel = (date: string | null) => date ? shortDate.format(new Date(date)) : '—';
@@ -122,16 +122,29 @@ const actions: Record<string, string> = {
   review_requested: 'requested your review', build_failed: 'Build failed', marked: 'Added to your To-do list',
   commented: 'commented', comment_reply: 'replied in your discussion',
 };
-export function TodoList({ items, onTodo, compact, emptyTitle, isUnread, renderActions }: {
+
+function TodoTarget({ todo, showState }: { todo: Todo; showState?: boolean }) {
+  const label = todoTargetLabel(todo);
+  const Icon = label === 'Issue' ? CircleDot : label === 'Merge Request' ? GitPullRequest : undefined;
+  const iid = todo.ref?.kind === 'merge_request' && label === 'Merge Request' ? ` !${todo.ref.iid}` :
+    todo.ref?.kind === 'issue' && (label === 'Issue' || label === 'Work Item') ? ` #${todo.ref.iid}` : '';
+  return <small className="todo-target">
+    <span className="todo-target-kind">{Icon && <Icon size={12} aria-hidden="true" />}{label}{iid}</span>
+    <span className="tiny-dot" aria-hidden="true">·</span><span className="todo-target-project" title={todo.project}>{todo.project}</span>
+    {showState && <><span className="tiny-dot" aria-hidden="true">·</span><span>{todo.state === 'done' ? 'Done' : 'Pending'}</span></>}
+  </small>;
+}
+
+export function TodoList({ items, onTodo, compact, emptyTitle, isUnread, showState, renderActions }: {
   items: Todo[]; onTodo: (todo: Todo) => void; compact?: boolean; emptyTitle?: string;
-  isUnread?: (todo: Todo) => boolean; renderActions?: (todo: Todo) => ReactNode;
+  isUnread?: (todo: Todo) => boolean; showState?: boolean; renderActions?: (todo: Todo) => ReactNode;
 }) {
   if (!items.length) return <Empty icon={AtSign} title={emptyTitle ?? 'You’re all caught up'} detail={emptyTitle ? undefined : 'Items from GitLab will appear here.'} />;
   return <ul className={`feed ${compact ? 'compact-feed' : ''}`}>{items.map(todo => <li key={todo.id} className={renderActions ? 'feed-row-with-actions' : undefined}>
     <button className="feed-row" onClick={() => onTodo(todo)} type="button">
       <Avatar user={todo.author} />
       <span className="feed-text"><span className="feed-by"><b>{todo.author.name}</b> {actions[todo.action] ?? todo.action.replaceAll('_', ' ')}</span>
-        <strong><InlineMentions text={todo.title} /></strong><small>{todo.project}</small></span>
+        <strong><InlineMentions text={todo.title} /></strong><TodoTarget todo={todo} showState={showState} /></span>
       <span className="feed-time">{relative(todo.createdAt)}
         {isUnread ? isUnread(todo) && <><span className="activity-unread" aria-hidden="true" /><span className="sr-only">New activity</span></> :
           todo.state === 'pending' && <i className="unread" />}

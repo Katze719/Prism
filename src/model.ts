@@ -53,9 +53,35 @@ export type Todo = {
   action: string;
   state: 'pending' | 'done';
   createdAt: string;
+  targetType?: string;
   ref?: WorkRef;
   noteId?: number;
+  commentAction?: 'commented' | 'comment_reply';
 };
+
+export const activityKey = ({ id, noteId }: Pick<Todo, 'id' | 'noteId'>) =>
+  noteId ? `note:${noteId}` : `todo:${id}`;
+
+const todoTargetLabels = new Map([
+  ['Issue', 'Issue'], ['MergeRequest', 'Merge Request'], ['WorkItem', 'Work Item'], ['Epic', 'Epic'],
+  ['Commit', 'Commit'], ['DesignManagement::Design', 'Design'], ['AlertManagement::Alert', 'Alert'],
+  ['Project', 'Project'], ['Namespace', 'Group'], ['Vulnerability', 'Vulnerability'], ['WikiPage::Meta', 'Wiki Page'],
+  ['Key', 'Key'], ['User', 'User'], ['ComplianceManagement::Projects::ComplianceViolation', 'Compliance Violation'],
+  ['Ai::DuoWorkflows::Workflow', 'Duo Workflow'],
+]);
+const todoRouteLabels = new Map([
+  ['issues', 'Issue'], ['merge_requests', 'Merge Request'], ['work_items', 'Work Item'], ['epics', 'Epic'],
+  ['commit', 'Commit'], ['wikis', 'Wiki Page'], ['pipelines', 'Pipeline'], ['milestones', 'Milestone'],
+]);
+
+export function todoTargetLabel(todo: Pick<Todo, 'targetType' | 'ref' | 'url'>) {
+  const declared = todo.targetType && todoTargetLabels.get(todo.targetType);
+  if (declared) return declared;
+  const path = todo.url.split(/[?#]/, 1)[0];
+  const route = path.match(/\/-\/([^/]+)(?:\/|$)/)?.[1];
+  const inferred = route && todoRouteLabels.get(route);
+  return inferred || (todo.ref?.kind === 'merge_request' ? 'Merge Request' : todo.ref ? 'Issue' : 'GitLab Item');
+}
 export type TimelineItem = {
   id: string;
   title: string;
@@ -239,7 +265,7 @@ export function mergePage(items: MergeRequest[], page: number, role?: MergeRole,
 
 export function todoPage(items: Todo[], page: number, mentionsOnly: boolean, query: string): Page<Todo> {
   return pageOf(items.filter(item => (!mentionsOnly || isMention(item)) && matchesTabQuery(query, item.title, item.project,
-    item.author.name, '@' + item.author.username, item.ref && `${item.ref.kind === 'issue' ? '#' : '!'}${item.ref.iid}`)), page);
+    item.author.name, '@' + item.author.username, todoTargetLabel(item), item.ref && `${item.ref.kind === 'issue' ? '#' : '!'}${item.ref.iid}`)), page);
 }
 
 export function timelinePage(items: TimelineItem[], page: number, kind: TimelineKind, query: string, size = 25): Page<TimelineItem> {
