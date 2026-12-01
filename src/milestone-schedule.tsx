@@ -6,7 +6,7 @@ import { mapLimit } from './concurrency.ts';
 import { Dropdown } from './dropdown.tsx';
 import type { Milestone, MilestoneRef } from './model.ts';
 import { matchesTabQuery, milestoneRef, pageOf } from './model.ts';
-import { useResource } from './resource.ts';
+import { useCachedResource } from './resource.ts';
 import { Card, Empty, Notice, Pager, TabSearch } from './ui.tsx';
 
 const dayMs = 86_400_000;
@@ -89,7 +89,7 @@ function MilestoneGantt({ milestones, version, onOpen }: { milestones: Milestone
   const today = new Date();
   const currentDay = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) / dayMs;
   const range = rangeOf(rows.items, currentDay);
-  const progress = useResource(`${version}:${rows.items.map(milestoneKey).join(',')}`, async () => {
+  const progress = useCachedResource(`milestone-progress:${rows.items.map(milestoneKey).join(',')}`, async () => {
     const items = await mapLimit(rows.items, 3, async (item) => {
       const ref = milestoneRef(item);
       if (!ref) return null;
@@ -99,7 +99,7 @@ function MilestoneGantt({ milestones, version, onOpen }: { milestones: Milestone
       } catch { return null; }
     });
     return new Map(rows.items.map((item, index) => [milestoneKey(item), items[index]]));
-  });
+  }, { revision: version });
   const open = (item: Milestone) => { const ref = milestoneRef(item); if (ref) onOpen(ref); };
   const todayInRange = range && currentDay >= range.start && currentDay < range.start + range.days;
   return <>

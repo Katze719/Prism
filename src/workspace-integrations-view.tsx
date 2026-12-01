@@ -5,9 +5,9 @@ import { api } from './api.ts';
 import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
 import { matchesTabQuery } from './model.ts';
-import { useResource } from './resource.ts';
+import { useCachedResource, useResource } from './resource.ts';
 import { useThemeSettings } from './theme.ts';
-import { Card, Empty, errorMessage, Notice, Pager, TabSearch } from './ui.tsx';
+import { Card, Empty, errorMessage, Notice, Pager, SyncStatus, TabSearch } from './ui.tsx';
 import { readGantt } from './workspace-gantt.ts';
 import type { GanttChart, GanttProject } from './workspace-gantt.ts';
 import type { GanttSource, NotificationEvent } from './workspace-integrations.ts';
@@ -59,9 +59,11 @@ export function NotificationProjects({ writable }: { writable: boolean }) {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
   useEffect(() => { const timer = setTimeout(() => { setQuery(draft.trim()); setPage(1); }, 200); return () => clearTimeout(timer); }, [draft]);
-  const data = useResource(`notification-projects:${query}:${page}`, () => api.notificationProjects(query, page));
+  const data = useCachedResource(`notification-projects:${page}:${query}`, () => api.notificationProjects(query, page));
   useRefreshShortcut(data.reload);
-  return <Card title="Project notifications" icon={Bell} action={<button type="button" className="button" onClick={data.reload}><RefreshCw size={15} /> Reload catalog</button>}>
+  return <Card title="Project notifications" icon={Bell} action={<div className="workspace-inline">
+    <SyncStatus {...data} /><button type="button" className="button" onClick={data.reload}><RefreshCw size={15} /> Reload catalog</button>
+  </div>}>
     <div className="workspace-card-footer"><TabSearch label="Search GitLab projects" value={draft} onChange={setDraft} /></div>
     {data.error && <Notice error>{data.error}</Notice>}
     {!data.data && !data.error && <div className="workspace-card-footer loading-inline"><LoaderCircle size={16} /> Loading projects…</div>}
@@ -151,7 +153,8 @@ export function DependencyGantt({ preference, base, writable, demo }: { preferen
   const [query, setQuery] = useState('');
   const [selected, select] = useState('');
   const [expanded, expand] = useState(false);
-  const data = useResource(`gantt:${JSON.stringify(source)}`, async () => readGantt((await api.workspaceGantt(source!)).archive, source!, base), Boolean(source));
+  const data = useCachedResource(`gantt:${JSON.stringify(source)}`, async () => readGantt((await api.workspaceGantt(source!)).archive, source!, base),
+    { enabled: Boolean(source) });
   useRefreshShortcut(data.reload);
   const teams = [...new Set(data.data?.map(chart => chart.team) ?? [])].sort();
   const charts = data.data?.filter(chart => chart.kind === mode && (!team || chart.team === team) &&
@@ -159,6 +162,7 @@ export function DependencyGantt({ preference, base, writable, demo }: { preferen
   const chart = charts.find(item => item.id === selected) ?? charts[0];
   return <div className="workspace-stack">
     <Card title="Dependency and consumer timelines" icon={GitBranch} action={<div className="workspace-inline">
+      {source && <SyncStatus {...data} />}
       <button className="button" type="button" onClick={() => setSettings(true)}><Settings size={15} /> Package source</button>
       {source && <button className="button" type="button" onClick={data.reload}><RefreshCw size={15} /> Reload</button>}
     </div>}>

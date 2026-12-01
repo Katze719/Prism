@@ -1,4 +1,4 @@
-import { Check, CircleDot, Columns3, Download, ListTodo, LoaderCircle, RefreshCw } from 'lucide-react';
+import { Check, CircleDot, Columns3, Download, ListTodo, RefreshCw } from 'lucide-react';
 import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, desktop, desktopIndexEnabled } from './api.ts';
@@ -7,8 +7,8 @@ import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
 import type { Group, Issue, ManagementOverview, Page, Person, Project } from './model.ts';
 import { issueKey, pageOf } from './model.ts';
-import { useResource } from './resource.ts';
-import { Card, Empty, errorMessage, IssueTable, Notice, Pager, TabSearch, Tags } from './ui.tsx';
+import { useCachedResource, useResource } from './resource.ts';
+import { Card, Empty, errorMessage, IssueTable, Notice, Pager, SyncStatus, TabSearch, Tags } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 import type { IssueChange, IssueChangeResult, WorkspaceData, WorkspaceFilters, WorkspacePlanning } from './workspace-tools.ts';
 import { displayDuration, hasLabel, initialWorkspaceFilters, matchesPlanning, matchesWorkspace, milestoneTeam, parseDuration, readWorkspaceSnapshot } from './workspace-tools.ts';
@@ -44,23 +44,29 @@ export function downloadFile(name: string, contents: BlobPart, type: string) {
 
 export function useWorkspace(group: number | undefined, revision: number, beforeRefresh?: () => void,
   indexed?: { page: number; plan: WorkspacePlanning }, enabled = true) {
-  const resource = useResource<WorkspaceData>(`workspace:${group}:${revision}:${JSON.stringify(indexed)}`, async (publish, signal) => {
+  const resource = useCachedResource<WorkspaceData>(`workspace:${group}:${JSON.stringify(indexed)}`, async (publish, signal) => {
     if (indexed && group !== undefined) {
       const data = await api.workbenchPage(group, indexed.page, indexed.plan, publish, signal);
       if (data) return data;
     }
     return api.workspace(group, publish);
-  }, enabled);
+  }, { enabled, revision });
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState('');
   const [waiting, setWaiting] = useState<string>();
-  const dataDate = resource.data?.sync.updatedAt ?? '';
+  const sync = resource.data?.sync;
+  const dataDate = sync?.updatedAt ?? '';
+  const indexing = enabled && (sync?.state === 'loading' || Boolean(indexed && sync?.state === 'stale'));
   useEffect(() => {
-    if (waiting === undefined && resource.data?.sync.state !== 'loading' && !(indexed && resource.data?.sync.state === 'stale')) return;
-    const timer = setInterval(() => resource.reload(), 3500);
+    if (!enabled || resource.loading || resource.error || waiting === undefined && !indexing) return;
+    const timer = setTimeout(resource.reload, 3500);
+    return () => clearTimeout(timer);
+  }, [enabled, waiting, indexing, resource.loading, resource.error, resource.reload]);
+  useEffect(() => {
+    if (waiting === undefined) return;
     const timeout = setTimeout(() => setWaiting(undefined), 90_000);
-    return () => { clearInterval(timer); clearTimeout(timeout); };
-  }, [waiting, resource.data?.sync.state, Boolean(indexed)]);
+    return () => clearTimeout(timeout);
+  }, [waiting]);
   useEffect(() => { if (waiting !== undefined && dataDate && waiting !== dataDate) setWaiting(undefined); }, [dataDate, waiting]);
   const refresh = async (full = false) => {
     beforeRefresh?.();
@@ -73,15 +79,14 @@ export function useWorkspace(group: number | undefined, revision: number, before
     finally { setRefreshing(false); }
   };
   useRefreshShortcut(() => { if (!refreshing && waiting === undefined) void refresh(); });
-  return { ...resource, refresh, refreshing: refreshing || waiting !== undefined, error: resource.error ?? (refreshError || undefined) };
+  return { ...resource, refresh, indexing, refreshing: refreshing || waiting !== undefined, error: resource.error ?? (refreshError || undefined) };
 }
 
 export function WorkspaceStatus({ workspace }: { workspace: ReturnType<typeof useWorkspace> }) {
   if (workspace.error) return <Notice error action={<button className="text-link" type="button" onClick={() => void workspace.refresh()}>Retry</button>}>{workspace.error}</Notice>;
-  if (!workspace.data || workspace.data.sync.state === 'loading') return <div className="loading-inline" role="status"><LoaderCircle size={16} /> Loading GitLab data…</div>;
-  if (workspace.refreshing) return <div className="loading-inline" role="status"><LoaderCircle size={16} /> Refreshing GitLab data…</div>;
-  if (workspace.data.sync.state === 'stale') return <Notice>Showing the last synchronized data.</Notice>;
-  return null;
+  const sync = workspace.data?.sync;
+  return <SyncStatus loading={workspace.loading || workspace.refreshing || workspace.indexing} stale={sync?.state === 'stale'}
+    updatedAt={sync?.updatedAt ?? (sync?.state === 'ready' ? workspace.updatedAt : undefined)} />;
 }
 
 export function WorkspaceRefresh({ workspace, full = true }: { workspace: ReturnType<typeof useWorkspace>; full?: boolean }) {
@@ -396,14 +401,14 @@ export function WorkPlanning({ group, revision, preference, base, writable, open
   return <div className="workspace-stack">
     <div className="workspace-inline"><Dropdown label="Planning view" value={mode} options={planningModes} onChange={value => { setMode(value); reset(); }} />
       <WorkspaceRefresh workspace={workspace} />
-      <button className="button" type="button" disabled={snapshotBusy || workspace.data?.sync.state !== 'ready'} onClick={() => void withSnapshotData(data => {
+      <button className="button" type="button" disabled={snapshotBusy || workspace.loading || workspace.data?.sync.state !== 'ready'} onClick={() => void withSnapshotData(data => {
         const issues = data.issues.filter(issue => !issue.confidential).map(issue => ({
           projectId: issue.projectId, iid: issue.iid, title: issue.title, state: issue.state, labels: issue.labels, dueDate: issue.dueDate,
         }));
         downloadFile('prism-snapshot.json', JSON.stringify({ version: 1, gitlab: base, group, updatedAt: data.sync.updatedAt, issues }), 'application/json');
       })}><Download size={15} /> Save snapshot</button>
       <label className="button workspace-file-button">Open snapshot<input type="file" accept=".json,application/json"
-        disabled={snapshotBusy || workspace.data?.sync.state !== 'ready'} onChange={event => {
+        disabled={snapshotBusy || workspace.loading || workspace.data?.sync.state !== 'ready'} onChange={event => {
           const file = event.target.files?.[0]; event.target.value = ''; setSnapshotError('');
           if (!file || !workspace.data) return;
           if (file.size > 25_000_000) { setSnapshotError('Choose a Prism snapshot smaller than 25 MB.'); return; }

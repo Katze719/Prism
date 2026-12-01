@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, ListTodo, Search } from 'lucide-react';
+import { ArrowDown, ArrowRight, AtSign, CalendarDays, Check, ChevronLeft, ChevronRight, Circle, CircleAlert, CircleDot, ExternalLink, GitMerge, GitPullRequest, Inbox, Layers3, Link2, ListTodo, LoaderCircle, Search } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
@@ -17,6 +17,18 @@ export function relative(date: string) {
   if (Math.abs(minutes) < 60) return format.format(minutes, 'minute');
   if (Math.abs(minutes) < 24 * 60) return format.format(Math.round(minutes / 60), 'hour');
   return format.format(Math.round(minutes / (24 * 60)), 'day');
+}
+
+export function SyncStatus({ loading, updatedAt, error, stale }: {
+  loading?: boolean; updatedAt?: string | null; error?: boolean | string; stale?: boolean;
+}) {
+  const label = loading ? 'Syncing…' : error ? 'Sync failed' : updatedAt ?
+    `${stale ? 'Last synced' : 'Synced'} ${relative(updatedAt)}` : stale ? 'Sync incomplete' : 'Waiting for sync';
+  return <span className="sync-time" role="status" title={updatedAt ? new Date(updatedAt).toLocaleString() : undefined}>
+    {loading ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> :
+      <i className={`connection-dot${error || stale || !updatedAt ? ' offline' : ''}`} aria-hidden="true" />}
+    {label}
+  </span>;
 }
 
 export function Brand() {

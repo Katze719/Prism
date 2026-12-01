@@ -6,8 +6,8 @@ import { issueKey, todoPage } from './model.ts';
 import { snoozeReasons, useInboxSnooze } from './inbox-snooze.tsx';
 import type { SnoozeReason } from './inbox-snooze.tsx';
 import type { Todo } from './model.ts';
-import { useResource } from './resource.ts';
-import { Card, errorMessage, Notice, Pager, TabSearch, TodoList } from './ui.tsx';
+import { useCachedResource } from './resource.ts';
+import { Card, errorMessage, Notice, Pager, SyncStatus, TabSearch, TodoList } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 
 const filters = { pending: 'Pending', done: 'Done', saved: 'Saved', flagged: 'Flagged', snoozed: 'Snoozed' } as const;
@@ -43,10 +43,10 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
 
   const localFilter = filter === 'saved' || filter === 'flagged' ? filter : undefined;
   const state = filter === 'done' ? 'done' : 'pending';
-  const feed = useResource(`personal-inbox:${state}:${page}:${query}:${revision}`,
-    () => api.todos('inbox', state, page, query), !localFilter && filter !== 'snoozed', 30_000);
   const persisted = Object.values(entries).sort((a, b) => b.at - a.at);
   const snoozed = filter === 'snoozed';
+  const feed = useCachedResource(`personal-inbox:${state}:${page}:${query}`,
+    () => api.todos('inbox', state, page, query), { enabled: !localFilter && !snoozed, refreshInterval: 30_000, revision });
   const restored = filter === 'pending' && page === 1 ? todoPage(persisted.filter(entry => entry.returned)
     .map(entry => entry.todo), 1, false, query).items : [];
   const restoredKeys = new Set(restored.flatMap(todo => todo.ref ? [issueKey(todo.ref)] : []));
@@ -102,7 +102,8 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
     snoozed ? 'No snoozed merge requests' : localFilter === 'saved' ? 'Nothing saved for later' : localFilter === 'flagged' ? 'Nothing flagged for follow-up' : undefined;
   const error = localFilter || snoozed ? undefined : refreshError || feed.error;
   return <Card title={snoozed ? filters.snoozed : localFilter ? filters[localFilter] : 'To-dos'} icon={Inbox}
-    action={<TabSearch label="Search to-dos" value={draft} onChange={setDraft} />}>
+    action={<div className="table-actions"><TabSearch label="Search to-dos" value={draft} onChange={setDraft} />
+      {!localFilter && !snoozed && <SyncStatus loading={refreshing || feed.loading} error={error} updatedAt={feed.updatedAt} />}</div>}>
     <div className="activity-inbox-filters"><div className="segments" role="group" aria-label="To-do status">
       {(Object.keys(filters) as Filter[]).filter(value => direct || value !== 'snoozed').map(value => <button key={value} type="button" aria-pressed={filter === value}
         onClick={() => { setFilter(value); setPage(1); setRefreshError(''); setSnoozeTodo(undefined); setSnoozeError(''); }}>{filters[value]}</button>)}

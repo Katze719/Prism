@@ -8,8 +8,8 @@ import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOvervi
 import { isOverdue, issueKey, matchesTabQuery, mergeRoles, timelinePage } from './model.ts';
 import { Dropdown } from './dropdown.tsx';
 import { Modal } from './modal.tsx';
-import { useResource } from './resource.ts';
-import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, relative, Stat, TabSearch, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
+import { useCachedResource, useResource, WorkspaceResourceCache } from './resource.ts';
+import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, Stat, SyncStatus, TabSearch, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 import { NotificationProvider } from './notification-state.tsx';
 import { DesktopNotificationProvider, DesktopNotificationSettings, useInboxActivity } from './desktop-notifications.tsx';
@@ -87,6 +87,14 @@ function Pending() {
 
 function ErrorNotice({ error, retry }: { error?: string; retry: () => void }) {
   return error ? <Notice error action={<button className="button small-button" type="button" onClick={retry}>Retry</button>}>{error}</Notice> : null;
+}
+
+function syncFor(resources: { loading: boolean; updatedAt?: string; error?: string }[], refreshing = false) {
+  return {
+    loading: refreshing || resources.some(resource => resource.loading),
+    error: resources.some(resource => resource.error),
+    updatedAt: resources.map(resource => resource.updatedAt).filter(Boolean).sort()[0],
+  };
 }
 
 function Login({ onLogin, gitlabUrl, switchMode }: { onLogin: () => void; gitlabUrl: string | null; switchMode?: () => void }) {
@@ -249,22 +257,27 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
     return () => clearTimeout(timer);
   }, [draft, query, mergeRole]);
   const overview = view === 'overview';
-  const personal = useResource(`personal:${revision}`, () => api.personal(), !direct && (overview || view === 'timeline'));
-  const assigned = useResource<{ items: Issue[]; complete: boolean }>(`assigned:${revision}`, api.directAssigned, direct && overview);
-  const mentions = useResource(`mentions:${revision}`, api.directMentions, direct && overview);
-  const inbox = useResource(`overview-inbox:${revision}`, () => api.todos('inbox', 'pending', 1), overview, 30_000);
-  const reviews = useResource(`reviews:${revision}`, api.directReviews, direct && overview);
-  const activity = useResource(`timeline:${overview}:${timelineKind}:${page}:${query}:${revision}`,
-    () => api.directTimeline(overview ? 'all' : timelineKind, overview ? 1 : page, overview ? 3 : 25, query), direct && (overview || view === 'timeline'));
-  const issues = useResource<Page<Issue>>(`personal-issues:${page}:${query}:${revision}`, (_, signal) => api.personalIssues(page, query, signal), view === 'issues');
-  const todos = useResource(`personal-${view}:${state}:${page}:${query}:${revision}`,
-    () => api.todos('mentions', state, page, query), view === 'mentions');
-  const merges = useResource<Page<MergeRequest>>(`personal-merges:${mergeRole ?? ''}:${page}:${query}:${revision}:${failedCi}`, (publish, signal) => api.merges(page, mergeRole, query, publish, failedCi, signal), view === 'merges');
+  const personal = useCachedResource('personal-overview', () => api.personal(), { enabled: !direct && (overview || view === 'timeline'), revision });
+  const assigned = useCachedResource('overview-assigned', api.directAssigned, { enabled: direct && overview, revision, keepComplete: true });
+  const mentions = useCachedResource('overview-mentions', api.directMentions, { enabled: direct && overview, revision });
+  const inbox = useCachedResource('personal-inbox:pending:1:', () => api.todos('inbox', 'pending', 1), { enabled: overview, refreshInterval: 30_000, revision });
+  const reviews = useCachedResource('overview-reviews', api.directReviews, { enabled: direct && overview, revision, keepComplete: true });
+  const activity = useCachedResource(overview ? 'overview-timeline' : `personal-timeline:${timelineKind}:${page}:${query}`,
+    () => api.directTimeline(overview ? 'all' : timelineKind, overview ? 1 : page, overview ? 3 : 25, query), { enabled: direct && (overview || view === 'timeline'), revision });
+  const issues = useCachedResource<Page<Issue>>(`personal-issues:${page}:${query}`, (_, signal) => api.personalIssues(page, query, signal),
+    { enabled: view === 'issues', revision });
+  const todos = useCachedResource(`personal-mentions:${state}:${page}:${query}`,
+    () => api.todos('mentions', state, page, query), { enabled: view === 'mentions', revision });
+  const merges = useCachedResource<Page<MergeRequest>>(`personal-merges:${mergeRole ?? ''}:${Boolean(failedCi)}:${page}:${query}`,
+    (publish, signal) => api.merges(page, mergeRole, query, publish, failedCi, signal), { enabled: view === 'merges', revision, keepComplete: true });
   const data = personal.data;
   const overviewIssues = direct ? assigned.data?.items : data?.issues;
   const completeIssues = assigned.data?.complete ? assigned.data.items : undefined;
   const overviewReviews = direct ? reviews.data : data?.reviews;
   const overviewTimeline = direct ? activity.data?.items : data?.timeline;
+  const sync = syncFor(overview ? direct ? [assigned, mentions, inbox, reviews, activity] : [personal, inbox] :
+    [view === 'issues' ? issues : view === 'mentions' ? todos : view === 'merges' ? merges : direct ? activity : personal], refreshing);
+  const status = <SyncStatus {...sync} error={refreshError || sync.error} />;
   const refresh = async () => {
     setRefreshing(true); setRefreshError('');
     try {
@@ -279,10 +292,11 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
   useRefreshShortcut(() => { if (!refreshing) void refresh(); });
   if (overview) return <>
     <Title title={`Welcome back, ${user.name.split(' ')[0]}`} detail="Here’s what needs your attention across GitLab.">
+      {status}
       <div className="date-chip"><CalendarDays size={16} />{fullDate.format(new Date())}</div>
       <button className="icon-button border" type="button" aria-label="Refresh personal workspace" disabled={refreshing} onClick={() => void refresh()}><RefreshCw className={refreshing ? 'spin' : ''} size={16} /></button>
     </Title>
-    <ErrorNotice error={personal.error ?? refreshError} retry={() => void refresh()} />
+    <ErrorNotice error={personal.error ?? mentions.error ?? refreshError} retry={() => void refresh()} />
     {!direct && !data && !personal.error && <Pending />}
     {(direct || data) && <>
       <div className="stats">
@@ -316,15 +330,15 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
     </>}
   </>;
 
-  if (view === 'issues') return <><Title title="My Issues" detail="Open issues assigned to you across GitLab." />
-    <ErrorNotice error={issues.error} retry={issues.reload} /><Card title="Assigned to me" icon={CircleDot}
+  if (view === 'issues') return <><Title title="My Issues" detail="Open issues assigned to you across GitLab.">{status}</Title>
+    <ErrorNotice error={refreshError || issues.error} retry={refreshError ? () => void refresh() : issues.reload} /><Card title="Assigned to me" icon={CircleDot}
       action={<TabSearch label="Search my issues" value={draft} onChange={setDraft} />}>
       {issues.data ? <><IssueTable issues={issues.data.items} onIssue={onIssue} /><Pager page={page} data={issues.data} onPage={setPage} /></> : !issues.error && <Pending />}
     </Card></>;
 
   if (view === 'mentions') {
-    return <><Title title="My Mentions" detail="Mentions available in your GitLab To-do history." />
-      <ErrorNotice error={todos.error} retry={todos.reload} />
+    return <><Title title="My Mentions" detail="Mentions available in your GitLab To-do history.">{status}</Title>
+      <ErrorNotice error={refreshError || todos.error} retry={refreshError ? () => void refresh() : todos.reload} />
       <Card title="Mentions" icon={AtSign} action={<div className="table-actions">
         <TabSearch label="Search mentions" value={draft} onChange={setDraft} />
         <div className="segments" role="group" aria-label="To-do status">
@@ -336,7 +350,7 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
       </Card></>;
   }
 
-  if (view === 'merges') return <><Title title="Merge Requests" detail="Open merge requests you authored, own, or were asked to review." />
+  if (view === 'merges') return <><Title title="Merge Requests" detail="Open merge requests you authored, own, or were asked to review.">{status}</Title>
     <div className="filter-bar">
       <TabSearch label="Search merge requests" value={draft} onChange={setDraft} />
       {direct && <label className="checkbox"><input type="checkbox" checked={Boolean(failedCi)} onChange={event => {
@@ -347,7 +361,7 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
           onClick={() => { setPage(1); onMergeRole(role); }}>{role ?? 'All'}</button>)}
       </div>
     </div>
-    <ErrorNotice error={merges.error} retry={merges.reload} /><Card title="Open merge requests" icon={GitPullRequest}>
+    <ErrorNotice error={refreshError || merges.error} retry={refreshError ? () => void refresh() : merges.reload} /><Card title="Open merge requests" icon={GitPullRequest}>
       {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} renderStatus={direct ? mergeStatus : undefined} emptyTitle={mergeRole || query ? 'No matching merge requests' : undefined} />
         {merges.data.partial ? <p className="loading-inline" role="status">Checking for more merge requests…</p> :
           <Pager page={page} data={merges.data} onPage={setPage} />}</> : !merges.error && <Pending />}
@@ -355,8 +369,8 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
 
   const timelineError = direct ? activity.error : personal.error;
   const results = direct ? activity.data : data && timelinePage(data.timeline, page, timelineKind, query);
-  return <><Title title="My Timeline" detail="Due dates and recent activity from your personal workspace." />
-    <ErrorNotice error={timelineError} retry={direct ? activity.reload : personal.reload} /><Card title="Timeline" icon={CalendarDays}
+  return <><Title title="My Timeline" detail="Due dates and recent activity from your personal workspace.">{status}</Title>
+    <ErrorNotice error={refreshError || timelineError} retry={refreshError ? () => void refresh() : direct ? activity.reload : personal.reload} /><Card title="Timeline" icon={CalendarDays}
       action={<div className="table-actions">
         <TabSearch label="Search timeline" value={draft} onChange={setDraft} />
         <div className="segments" role="group" aria-label="Timeline filter">{(['all', 'upcoming', 'activity'] as const).map(kind =>
@@ -413,34 +427,39 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
     return () => clearTimeout(timer);
   }, [draft, filters.q, searchesIssues, view]);
 
-  const key = `${group.id}:${JSON.stringify(filters)}:${revision}`;
+  const key = JSON.stringify([group.id, filters.project, filters.assignee, filters.milestone, filters.label, filters.q]);
   const needsOverview = view !== 'milestones' && !(direct && view === 'roadmap');
-  const data = useResource<ManagementOverview>(key, publish => api.management(group.id, filters, false, publish), needsOverview);
-  const projectOptions = useResource<Project[]>(`projects:${group.id}:${revision}`, publish => api.directProjects(group.id, publish), Boolean(direct) && view !== 'milestones');
+  const refreshInterval = direct ? 60_000 : 30_000;
+  const data = useCachedResource<ManagementOverview>(`management:${key}`, publish => api.management(group.id, filters, false, publish),
+    { enabled: needsOverview, revision, refreshInterval });
+  const needsProjects = Boolean(direct) && view !== 'milestones';
+  const projectOptions = useCachedResource<Project[]>(`projects:${group.id}`, publish => api.directProjects(group.id, publish),
+    { enabled: needsProjects, revision });
   const projectsPending = !projectOptions.data && !projectOptions.error;
   const milestoneVersion = `${group.id}:${revision}:${milestoneRefresh}`;
-  const catalog = useResource(`milestones:${milestoneVersion}`, () => api.milestones(group.id, milestoneRefresh > 0), view === 'milestones');
-  const epics = useResource(`epics:${group.id}:${revision}`, () => api.epics(group.id), view === 'overview' || view === 'roadmap');
-  const epic = useResource(`epic:${selectedEpic && issueKey(selectedEpic)}:${revision}`, () => api.epic(group.id, selectedEpic!), view === 'roadmap' && Boolean(selectedEpic));
+  const catalog = useCachedResource(`milestones:${group.id}`, () => api.milestones(group.id, milestoneRefresh > 0),
+    { enabled: view === 'milestones', revision: milestoneVersion });
+  const epics = useCachedResource(`epics:${group.id}`, () => api.epics(group.id), { enabled: view === 'overview' || view === 'roadmap', revision, refreshInterval });
+  const epic = useResource(`epic:${selectedEpic && issueKey(selectedEpic)}:${revision}`, () => api.epic(group.id, selectedEpic!), view === 'roadmap' && Boolean(selectedEpic),
+    direct ? 0 : refreshInterval);
   const hasTable = view === 'sprints' || view === 'dependencies' || view === 'workload' && (filters.assignee !== undefined || Boolean(filters.q));
-  const issues = useResource<Page<Issue>>(`list:${key}:${page}:${showClosed}:${view}`, (publish, signal) => api.managementIssues(group.id,
-    { ...filters, state: hasTable && !showClosed && ['sprints', 'workload'].includes(view) ? 'opened' : undefined }, page, publish, signal), hasTable);
+  const issues = useCachedResource<Page<Issue>>(`management-issues:${key}:${page}:${showClosed}:${view}`, (publish, signal) => api.managementIssues(group.id,
+    { ...filters, state: hasTable && !showClosed && ['sprints', 'workload'].includes(view) ? 'opened' : undefined }, page, publish, signal),
+    { enabled: hasTable, revision, refreshInterval });
+  const indexingOverview = Boolean(direct && needsOverview && data.data?.sync.indexed && data.data.sync.state !== 'ready' && !data.error);
+  const indexingIssues = Boolean(direct && hasTable && issues.data?.partial && !issues.error);
   const requestData = data.reload;
   const requestIssues = issues.reload;
-  const indexing = data.data?.sync.indexed && data.data.sync.state !== 'ready' || issues.data?.partial;
+  const loadingIndex = data.loading || issues.loading;
   useEffect(() => {
-    if (!direct || !indexing) return;
-    const timer = setInterval(() => { if (!document.hidden) { requestData(); requestIssues(); } }, 3500);
-    return () => clearInterval(timer);
-  }, [Boolean(direct), indexing, key, page]);
-  useEffect(() => {
-    const interval = setInterval(() => {
-      if (direct && document.hidden) return;
-      requestData(); requestIssues(); epics.reload();
-      if (!direct) epic.reload();
-    }, direct ? 60_000 : 30_000);
-    return () => clearInterval(interval);
-  }, [group.id, key, direct]);
+    if (loadingIndex || !(indexingOverview || indexingIssues)) return;
+    const timer = setTimeout(() => {
+      if (document.hidden) return;
+      if (indexingOverview) requestData();
+      if (indexingIssues) requestIssues();
+    }, 3500);
+    return () => clearTimeout(timer);
+  }, [loadingIndex, indexingOverview, indexingIssues, requestData, requestIssues]);
   useEffect(() => { if (data.data && !filters.project && filters.assignee === undefined && filters.milestone === undefined && !filters.label && !filters.q) setPool(data.data); }, [data.data, filters]);
   useEffect(() => { if (data.denied) { setPool(undefined); setSelected(undefined); } }, [data.denied]);
 
@@ -455,7 +474,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
     catch (value) { setRefreshError(errorMessage(value)); }
     finally { setRefreshing(false); }
   };
-  const overview = data.data;
+  const overview = needsOverview ? data.data : undefined;
   const projects = overview?.projects ?? pool?.projects ?? projectOptions.data ?? [];
   const people = (pool?.workload ?? overview?.workload ?? []).flatMap(row => row.person ? [row.person] : []);
   const milestones = pool?.milestones ?? overview?.milestones ?? [];
@@ -464,10 +483,16 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
   const issueAction = (item: Issue) => onIssue(item, group);
   const refreshEpic = () => { epics.reload(); epic.reload(); };
   const matchingEpics = view === 'roadmap' ? epics.data?.filter(item => matchesTabQuery(draft, item.title, item.project, `#${item.iid}`)) : undefined;
+  const sync = syncFor([
+    ...(needsOverview ? [data] : []), ...(hasTable ? [issues] : []), ...(view === 'milestones' ? [catalog] : []),
+    ...(view === 'overview' || view === 'roadmap' ? [epics] : []), ...(needsProjects ? [projectOptions] : []),
+  ], refreshing);
   useRefreshShortcut(() => { if (!refreshing) void refresh(); });
 
   return <>
     <Title title={title} detail={managementDetails[view] ?? ''}>
+      <SyncStatus loading={sync.loading || indexingOverview || indexingIssues || (!data.error && overview?.sync.state === 'loading')} error={refreshError || sync.error}
+        updatedAt={overview?.sync.updatedAt ?? (overview?.sync.state === 'stale' ? undefined : sync.updatedAt)} stale={overview?.sync.state === 'stale'} />
       <Dropdown label="Management group" className="group-dropdown" icon={<Users size={16} aria-hidden="true" />} value={group.id}
         options={groups.map(item => ({ value: item.id, label: item.name }))} onChange={onGroup} />
       {view === 'roadmap' && (!direct || direct.writable) && <button className="button primary" type="button" disabled={!projects.length} onClick={() => setCreatingEpic(true)}><Plus size={16} /> New epic</button>}
@@ -485,11 +510,8 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
         options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(item => ({ value: item.id, label: item.title }))]}
         onChange={milestone => filter({ milestone: milestone === '' ? undefined : milestone })} />
       {searchesIssues && <TabSearch label="Search group issues" value={draft} onChange={setDraft} />}
-      <span className="sync-time"><i className={`connection-dot ${overview?.sync.state === 'ready' ? '' : 'offline'}`} />{overview?.sync.updatedAt ? `Synced ${relative(overview.sync.updatedAt)}` : 'Waiting for sync'}</span>
     </div>}
     <ErrorNotice error={data.error ?? refreshError} retry={() => void refresh()} />
-    {overview?.sync.state === 'stale' && !data.error && <Notice>Showing the last synchronized data. A refresh is in progress.</Notice>}
-    {overview?.sync.state === 'loading' && <Notice>GitLab data is loading. This view updates automatically.</Notice>}
     {!overview && !data.error && needsOverview && !hasTable && <Pending />}
     {overview && view === 'overview' && <>
       <div className="stats">
@@ -598,6 +620,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const [history, setHistory] = useState<{ target: DetailRef; noteId?: number; group?: Group }[]>([]);
   const [item, setItem] = useState<Todo | MergeRequest>();
   const [revision, setRevision] = useState(0);
+  const [cacheEpoch, setCacheEpoch] = useState(0);
   const [workspaceExport, setWorkspaceExport] = useState<{ message: string; error: boolean }>();
   const viewerRequest = useRef(0);
   const groupsResource = useResource<Group[]>(`groups:${viewer?.gitlabUrl}:${viewer?.user?.id}:${revision}`, api.directGroups,
@@ -625,7 +648,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   useEffect(() => {
     if (viewer?.user) tableScale(viewer);
     const handleHash = () => setCurrent(readLocation());
-    const handleExpiry = () => { setHistory([]); setItem(undefined); setDialog(undefined); setEpicSelection(undefined); void reloadViewer(); };
+    const handleExpiry = () => { setViewer(undefined); setHistory([]); setItem(undefined); setDialog(undefined); setEpicSelection(undefined); void reloadViewer(); };
     const handleKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       const editable = event.target instanceof HTMLElement && event.target.matches('input, textarea, select, [contenteditable="true"]');
@@ -718,6 +741,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
       <Header current={current} user={viewer.user} go={go} search={() => setDialog('search')} settings={openSettings} menu={() => setMobile(true)} />
       <main className="workspace-content" id="workspace">
         {error && <ErrorNotice error={error} retry={() => void reloadViewer()} />}
+        <WorkspaceResourceCache key={`${personalPreference}:${cacheEpoch}`}>
         <Suspense fallback={<Pending />}>
         {current.space === 'personal' ? current.view === 'search' && desktopIndexEnabled() ? <>
           <Title title="Search GitLab" detail="Find work and discussions across your projects." />
@@ -746,6 +770,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
                 <Empty icon={Users} title="No configured groups are visible" detail="Ask your Prism administrator to configure a GitLab group your account can access." />}
             </Card></>}
         </Suspense>
+        </WorkspaceResourceCache>
       </main>
     </div>
     <Suspense fallback={<Modal title="Loading…" close={() => { setHistory([]); setItem(undefined); setDialog(undefined); }}><Pending /></Modal>}>
@@ -757,7 +782,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     {dialog === 'settings' && <SettingsDialog viewer={{ ...viewer, groups }} activeGroup={group} preference={personalPreference} close={() => setDialog(undefined)}
       signInHelp={<SignInHelpLauncher initial={direct ? viewer.direct?.oauth ? 'oauth' : 'token' : desktop ? 'pair' : 'web'} />} onChange={async () => {
       if (direct) { setHistory([]); setItem(undefined); setEpicSelection(undefined); }
-      await reloadViewer(); setRevision(n => n + 1);
+      await reloadViewer(); setCacheEpoch(n => n + 1); setRevision(n => n + 1);
     }} onLogout={() => void logout()} switchMode={switchMode} />}
     {item && <ItemDialog item={item} close={() => setItem(undefined)} />}
     </Suspense>
