@@ -1,4 +1,4 @@
-import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, MergeRole, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
+import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
 import { isMention, isOverdue, issueKey, mergePage, pageOf, timeline, todoPage } from './model.ts';
 import { summarizeEpic } from './epics.ts';
 import { mergeRequestTitle } from './gitlab.ts';
@@ -77,6 +77,8 @@ const merges: MergeRequest[] = [
   { id: 1, iid: 93, project: 'platform-api', title: 'Add structured request logging', url: '', draft: false, roles: [], updatedAt: fromNow(0, -1) },
   { id: 2, iid: 121, project: 'web-app', title: 'Refactor workspace navigation', url: '', draft: false, roles: [], updatedAt: fromNow(0, -6) },
   { id: 3, iid: 42, project: 'design-system', title: 'Add pill and status variants', url: '', draft: true, roles: ['Authored'], updatedAt: fromNow(-1) },
+  { id: 4, iid: 82, project: 'platform-api', title: 'Document rate limit headers', url: '', draft: false, roles: ['Authored'], updatedAt: fromNow(-3) },
+  { id: 5, iid: 109, project: 'web-app', title: 'Replace the settings sidebar', url: '', draft: false, roles: ['Authored'], updatedAt: fromNow(-5) },
 ];
 for (const merge of merges) merge.projectId = projects.find(project => project.name === merge.project)?.id;
 let edges: [IssueRef, IssueRef][] = [[issues[0], issues[1]], [issues[2], issues[0]]];
@@ -112,16 +114,16 @@ const commentSearchHits: SearchHit[] = [
 ];
 const workKey = (ref: WorkRef) => `${ref.kind}:${issueKey(ref)}`;
 const descriptions = new Map<string, string>();
-const mergeStates = new Map<number, 'opened' | 'closed'>();
+const mergeStates = new Map<number, MergeState>([[4, 'merged'], [5, 'closed']]);
 const mergeMetadata = new Map<number, Pick<WorkDetail, 'labels' | 'assignees' | 'reviewers' | 'milestone'>>();
 
-function personalMerges() {
-  return merges.filter(merge => mergeStates.get(merge.id) !== 'closed').flatMap(merge => {
+function personalMerges(state: MergeState = 'opened') {
+  return merges.filter(merge => (mergeStates.get(merge.id) ?? 'opened') === state).flatMap(merge => {
     const work = demo.work({ kind: 'merge_request', projectId: merge.projectId!, iid: merge.iid });
     const roles = [...merge.roles];
     if (work.assignees.some(person => person.id === demoUser.id)) roles.push('Assigned');
     if (work.reviewers.some(person => person.id === demoUser.id) ||
-        work.reviewChecklist?.some(entry => !entry.completed && entry.username.toLowerCase() === demoUser.username)) {
+        work.reviewChecklist?.some(entry => (state !== 'opened' || !entry.completed) && entry.username.toLowerCase() === demoUser.username)) {
       roles.push('Review requested');
     }
     return roles.length ? [{ ...merge, roles }] : [];
@@ -338,7 +340,7 @@ export const demo = {
   mentions: (view: 'mentions' | 'inbox', state: string, page: number, query = ''): Page<Todo> =>
     todoPage(state === 'all' ? [...mentions].sort((a, b) => b.createdAt.localeCompare(a.createdAt)) :
       mentions.filter(todo => todo.state === state), page, view === 'mentions', query),
-  merges: (page: number, role?: MergeRole, query = '') => mergePage(personalMerges(), page, role, query),
+  merges: (page: number, state: MergeState, role?: MergeRole, query = '') => mergePage(personalMerges(state), page, role, query),
   management: (filters: Filters) => {
     const matches = issues.filter(issue =>
       (!filters.project || issue.projectId === filters.project) &&

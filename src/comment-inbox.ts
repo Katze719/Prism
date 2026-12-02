@@ -84,9 +84,9 @@ export class CommentInbox {
     }).finally(() => { this.running = false; });
   }
 
-  async page(reader: GitLabReader, native: Todo[], page: number, query: string) {
+  async page(reader: GitLabReader, native: Todo[], page: number, query: string, nativeIncludesDone = false) {
     const oldest = Date.now() - lookback;
-    const done = await this.completed.get('recent', () => reader.desktopTodos(oldest, ['done'])).catch(() => undefined);
+    const done = nativeIncludesDone ? [] : await this.completed.get('recent', () => reader.desktopTodos(oldest, ['done'])).catch(() => undefined);
     if (!this.active || !done) return todoPage(native, page, false, query);
     const known = new Set([...native, ...done].map(todo => todo.noteId));
     const comments = new Map<number, Comment>();

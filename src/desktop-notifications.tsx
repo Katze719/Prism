@@ -186,12 +186,14 @@ export function useInboxActivity() {
   return controls;
 }
 
-export function useActivityFeed(state: Todo['state'] | 'all', page: number, query: string, revision: number, enabled = true) {
+export function useActivityFeed(state: Todo['state'] | 'all', page: number, query: string, revision: number, enabled = true,
+  visible?: (todo: Todo) => boolean) {
   const { activity, refreshActivity, direct } = useInboxActivity();
   const legacy = useCachedResource(`personal-inbox:${state}:${page}:${query}`, () => api.todos('inbox', state, page, query),
     { enabled: enabled && !direct, refreshInterval: 30_000, revision });
-  const data = useMemo(() => enabled && activity.data ? todoPage(activity.data.filter(item => state === 'all' || item.state === state), page, false, query) : undefined,
-    [activity.data, enabled, state, page, query]);
+  const data = useMemo(() => enabled && activity.data ? todoPage(activity.data.filter(item =>
+    (state === 'all' || item.state === state) && (!visible || visible(item))), page, false, query) : undefined,
+    [activity.data, enabled, state, page, query, visible]);
   return direct ? { ...activity, data, reload: refreshActivity } : legacy;
 }
 

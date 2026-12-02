@@ -4,8 +4,8 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, desktop, desktopIndexEnabled, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
-import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, Page, Person, Project, SavedSearch, TimelineKind, Todo, Viewer } from './model.ts';
-import { isOverdue, issueKey, matchesTabQuery, mergeRoles, timelinePage } from './model.ts';
+import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, MergeState, Page, Person, Project, SavedSearch, TimelineKind, Todo, Viewer } from './model.ts';
+import { isOverdue, issueKey, matchesTabQuery, mergeRoles, mergeStates, timelinePage } from './model.ts';
 import { Dropdown } from './dropdown.tsx';
 import { Modal } from './modal.tsx';
 import { useCachedResource, useResource, WorkspaceResourceCache } from './resource.ts';
@@ -64,7 +64,9 @@ const managementNav = [
 
 type Space = 'personal' | 'management';
 type View = typeof personalNav[number]['id'] | typeof managementNav[number]['id'];
-type Location = { space: Space; view: View; mergeRole?: MergeRole; failedCi?: boolean };
+type MergeFilters = { mergeState?: MergeState; mergeRole?: MergeRole; failedCi?: boolean };
+type Location = { space: Space; view: View } & MergeFilters;
+const mergeStateLabels: Record<MergeState, string> = { opened: 'Open', merged: 'Merged', closed: 'Closed' };
 const navigation = (space: Space) => space === 'personal' ? personalNav.filter(item => item.id !== 'search' || desktopIndexEnabled()) : managementNav;
 const spaceTitle = (space: Space) => space === 'personal' ? 'Personal' : 'Management';
 
@@ -73,8 +75,11 @@ function readLocation(): Location {
   const [spaceHash, viewHash] = path.split('/');
   const space: Space = spaceHash === 'management' ? 'management' : 'personal';
   const view = navigation(space).find(item => item.id === viewHash)?.id ?? 'overview';
-  const role = new URLSearchParams(query).get('role');
-  return { space, view, failedCi: view === 'merges' && new URLSearchParams(query).get('ci') === 'failed', mergeRole: view === 'merges' ? mergeRoles.find(item => item === role) : undefined };
+  if (view !== 'merges') return { space, view };
+  const params = new URLSearchParams(query);
+  const mergeState = mergeStates.find(state => state === params.get('state')) ?? 'opened';
+  return { space, view, mergeState, failedCi: mergeState === 'opened' && params.get('ci') === 'failed',
+    mergeRole: mergeRoles.find(role => role === params.get('role')) };
 }
 
 function Title({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) {
@@ -235,15 +240,15 @@ function mergeStatus(item: MergeRequest) {
   return item.projectId ? <Suspense fallback={null}><PipelineBadge target={{ projectId: item.projectId, iid: item.iid, kind: 'merge_request' }} /></Suspense> : null;
 }
 
-function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter, onIssue, onItem, onRecord, revision, direct }: {
+function Personal({ view, user, go, mergeState = 'opened', mergeRole, failedCi = false, onMergeState, onMergeRole, onCiFilter, onIssue, onItem, onRecord, revision, direct }: MergeFilters & {
   view: View; user: Person; go: (view: View) => void; onIssue: ShowIssue; onItem: ShowItem; onRecord: ShowRecord; revision: number; direct: boolean;
-  mergeRole?: MergeRole; failedCi?: boolean; onCiFilter: (failed: boolean) => void; onMergeRole: (role?: MergeRole) => void;
+  onCiFilter: (failed: boolean) => void; onMergeRole: (role?: MergeRole) => void; onMergeState: (state: MergeState) => void;
 }) {
   const { isUnread, readTodo } = useInboxActivity();
   const openActivity = (todo: Todo) => { readTodo(todo); onItem(todo); };
-  const [paging, setPaging] = useState({ page: 1, role: mergeRole });
-  const page = paging.role === mergeRole ? paging.page : 1;
-  const setPage = (page: number) => setPaging({ page, role: mergeRole });
+  const [paging, setPaging] = useState({ page: 1, role: mergeRole, mergeState, failedCi });
+  const page = paging.role === mergeRole && paging.mergeState === mergeState && paging.failedCi === failedCi ? paging.page : 1;
+  const setPage = (page: number) => setPaging({ page, role: mergeRole, mergeState, failedCi });
   const [draft, setDraft] = useState('');
   const [query, setQuery] = useState('');
   const [state, setState] = useState<'pending' | 'done'>('pending');
@@ -253,9 +258,9 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
   useEffect(() => {
     const next = draft.trim();
     if (next === query) return;
-    const timer = setTimeout(() => { setPaging({ page: 1, role: mergeRole }); setQuery(next); }, 200);
+    const timer = setTimeout(() => { setPaging({ page: 1, role: mergeRole, mergeState, failedCi }); setQuery(next); }, 200);
     return () => clearTimeout(timer);
-  }, [draft, query, mergeRole]);
+  }, [draft, query, mergeRole, mergeState, failedCi]);
   const overview = view === 'overview';
   const personal = useCachedResource('personal-overview', () => api.personal(), { enabled: !direct && (overview || view === 'timeline'), revision });
   const assigned = useCachedResource('overview-assigned', api.directAssigned, { enabled: direct && overview, revision, keepComplete: true });
@@ -268,8 +273,9 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
     { enabled: view === 'issues', revision });
   const todos = useCachedResource(`personal-mentions:${state}:${page}:${query}`,
     () => api.todos('mentions', state, page, query), { enabled: view === 'mentions', revision });
-  const merges = useCachedResource<Page<MergeRequest>>(`personal-merges:${mergeRole ?? ''}:${Boolean(failedCi)}:${page}:${query}`,
-    (publish, signal) => api.merges(page, mergeRole, query, publish, failedCi, signal), { enabled: view === 'merges', revision, keepComplete: true });
+  const merges = useCachedResource<Page<MergeRequest>>(`personal-merges:${mergeState}:${mergeRole ?? ''}:${Boolean(failedCi)}:${page}:${query}`,
+    (publish, signal) => api.merges({ page, state: mergeState, role: mergeRole, q: query, publish, failed: failedCi, signal }),
+    { enabled: view === 'merges', revision, keepComplete: true });
   const data = personal.data;
   const overviewIssues = direct ? assigned.data?.items : data?.issues;
   const completeIssues = assigned.data?.complete ? assigned.data.items : undefined;
@@ -350,10 +356,14 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
       </Card></>;
   }
 
-  if (view === 'merges') return <><Title title="Merge Requests" detail="Open merge requests you authored, own, or were asked to review.">{status}</Title>
+  if (view === 'merges') return <><Title title="Merge Requests" detail="Merge requests you authored, were assigned to, or were asked to review.">{status}</Title>
     <div className="filter-bar">
+      <div className="segments" role="group" aria-label="Merge request status">
+        {mergeStates.map(state => <button key={state} type="button" aria-pressed={mergeState === state}
+          onClick={() => { setPage(1); onMergeState(state); }}>{mergeStateLabels[state]}</button>)}
+      </div>
       <TabSearch label="Search merge requests" value={draft} onChange={setDraft} />
-      {direct && <label className="checkbox"><input type="checkbox" checked={Boolean(failedCi)} onChange={event => {
+      {direct && mergeState === 'opened' && <label className="checkbox"><input type="checkbox" checked={Boolean(failedCi)} onChange={event => {
         setPage(1); onCiFilter(event.target.checked);
       }} /> Failed CI only</label>}
       <div className="segments merge-filters" role="group" aria-label="Filter merge requests by role">
@@ -361,8 +371,10 @@ function Personal({ view, user, go, mergeRole, failedCi, onMergeRole, onCiFilter
           onClick={() => { setPage(1); onMergeRole(role); }}>{role ?? 'All'}</button>)}
       </div>
     </div>
-    <ErrorNotice error={refreshError || merges.error} retry={refreshError ? () => void refresh() : merges.reload} /><Card title="Open merge requests" icon={GitPullRequest}>
-      {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} renderStatus={direct ? mergeStatus : undefined} emptyTitle={mergeRole || query ? 'No matching merge requests' : undefined} />
+    <ErrorNotice error={refreshError || merges.error} retry={refreshError ? () => void refresh() : merges.reload} />
+    <Card title={mergeStateLabels[mergeState] + ' merge requests'} icon={GitPullRequest}>
+      {merges.data ? <><MRList items={merges.data.items} onMerge={onItem} renderStatus={direct && mergeState === 'opened' ? mergeStatus : undefined}
+        emptyTitle={mergeRole || query || failedCi ? 'No matching merge requests' : `No ${mergeStateLabels[mergeState].toLowerCase()} merge requests`} />
         {merges.data.partial ? <p className="loading-inline" role="status">Checking for more merge requests…</p> :
           <Pager page={page} data={merges.data} onPage={setPage} />}</> : !merges.error && <Pending />}
     </Card></>;
@@ -676,20 +688,21 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     window.addEventListener('prism-session-expired', handleExpiry);
     return () => { window.removeEventListener('hashchange', handleHash); window.removeEventListener('keydown', handleKey); window.removeEventListener('prism-session-expired', handleExpiry); };
   }, [viewer]);
-  const go = (view: View, space = current.space, mergeRole?: MergeRole, failedCi?: boolean) => {
+  const go = (view: View, space = current.space, { mergeState, mergeRole, failedCi }: MergeFilters = {}) => {
     const params = new URLSearchParams();
+    if (mergeState && mergeState !== 'opened') params.set('state', mergeState);
     if (mergeRole) params.set('role', mergeRole);
     if (failedCi) params.set('ci', 'failed');
     const query = params.size ? '?' + params : '';
     location.hash = `${space}/${view}${query}`;
-    setCurrent({ space, view, mergeRole, failedCi }); setMobile(false); setDialog(undefined);
+    setCurrent({ space, view, mergeState, mergeRole, failedCi }); setMobile(false); setDialog(undefined);
     window.scrollTo(0, 0);
   };
   const showAdvanced = (seed: Pick<SavedSearch, 'q' | 'kind' | 'filters'>) => {
     setSearch(previous => ({ seed, revision: previous.revision + 1 }));
     go('search', 'personal');
   };
-  const failedReviews = () => go('merges', 'personal', 'Review requested', true);
+  const failedReviews = () => go('merges', 'personal', { mergeRole: 'Review requested', failedCi: true });
   const logout = async () => {
     try { await api.logout(); setViewer(undefined); setDialog(undefined); setHistory([]); setItem(undefined); void reloadViewer(); }
     catch (value) { setError(errorMessage(value)); }
@@ -758,8 +771,11 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
           <DesktopNotificationSettings account={personalPreference} />
           <NotificationProjects writable={viewer.direct?.writable ?? true} />
         </> : <Personal key={`${viewer.gitlabUrl}:${viewer.user.id}:${current.view}`} view={current.view} user={viewer.user} go={go}
-          mergeRole={current.mergeRole} failedCi={current.failedCi} onMergeRole={role => go('merges', 'personal', role, current.failedCi)}
-          onCiFilter={failed => go('merges', 'personal', current.mergeRole, failed)} onIssue={showIssue} onItem={showItem} onRecord={openRecord} revision={revision} direct={direct} /> :
+          mergeState={current.mergeState} mergeRole={current.mergeRole} failedCi={current.failedCi}
+          onMergeState={mergeState => go('merges', 'personal', { mergeState, mergeRole: current.mergeRole, failedCi: mergeState === 'opened' && current.failedCi })}
+          onMergeRole={mergeRole => go('merges', 'personal', { mergeState: current.mergeState, mergeRole, failedCi: current.failedCi })}
+          onCiFilter={failedCi => go('merges', 'personal', { mergeRole: current.mergeRole, failedCi })}
+          onIssue={showIssue} onItem={showItem} onRecord={openRecord} revision={revision} direct={direct} /> :
           group ? <ManagementWorkspace viewer={viewer} afterChange={afterChange} key={`${viewer.gitlabUrl}:${viewer.user.id}:${group.id}:${current.view}`} view={current.view} group={group} groups={groups} onGroup={setGroupId} go={go} onIssue={showIssue} onRecord={openRecord} revision={revision} direct={viewer.direct}
             selectedEpic={epicSelection?.group === group.id ? epicSelection.ref : undefined} onEpic={epic => {
               setEpicSelection({ group: group.id, ref: epic });

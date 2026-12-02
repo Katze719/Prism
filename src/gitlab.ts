@@ -1,5 +1,5 @@
 import type { DiffPosition, DiffVersion, JobTrace, MergeDiff, PipelineJob, PipelineSummary } from './model.ts';
-import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueRef, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchFilters, SearchParent, Todo, UserProfile, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
+import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueRef, MergeRequest, MergeState, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchFilters, SearchParent, Todo, UserProfile, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
 import { canEditMetadata } from './model.ts';
 import { epicDescription, epicMarker, epicMetadata, visibleEpicDescription } from './epics.ts';
 import { readReviewChecklist, reviewUsername, writeReviewChecklist } from './review-checklist.ts';
@@ -16,6 +16,7 @@ export class HttpError extends Error {
 }
 
 type Query = Record<string, string | number | boolean | number[] | undefined>;
+const personalBoardQuery = { scope: 'assigned_to_me', state: 'all', non_archived: true, order_by: 'updated_at', sort: 'desc' };
 export type RawPerson = Pick<Person, 'id' | 'name' | 'username'> & { state?: string; bot?: boolean; avatar_url?: string | null; web_url?: string | null };
 export const avatarOrigins = ['https://gravatar.com', 'https://www.gravatar.com', 'https://secure.gravatar.com', 'https://seccdn.libravatar.org'];
 export type RawMilestone = { id: number; title: string; start_date: string | null; due_date: string | null; state: string;
@@ -412,9 +413,24 @@ export abstract class GitLabReader {
     return { ...page, items: page.items.map(raw => this.normalizeIssue(raw)) };
   }
 
-  async personalBoardIssues() {
-    return (await this.all<RawIssue>('issues', { scope: 'assigned_to_me', state: 'all', non_archived: true,
-      order_by: 'updated_at', sort: 'desc' })).filter(issue => !issue.moved_to_id).map(issue => this.normalizeIssue(issue));
+  private normalizeBoardIssues(issues: RawIssue[]) {
+    return issues.filter(issue => !issue.moved_to_id).map(issue => this.normalizeIssue(issue));
+  }
+
+  async personalBoardPage(page: number): Promise<Page<Issue>> {
+    const result = await this.page<RawIssue>('issues', personalBoardQuery, page, 100);
+    const items = this.normalizeBoardIssues(result.items);
+    return { ...result, items, total: items.length === result.items.length ? result.total : null };
+  }
+
+  async personalBoardIssues(publish?: (first: Issue[]) => void) {
+    const issues: Issue[] = [];
+    for await (const batch of this.batches<RawIssue>('issues', personalBoardQuery)) {
+      const items = this.normalizeBoardIssues(batch);
+      if (!issues.length && items.length) publish?.(items);
+      issues.push(...items);
+    }
+    return issues;
   }
 
   async todos(state: 'pending' | 'done', action?: string): Promise<Todo[]> {
@@ -458,11 +474,12 @@ export abstract class GitLabReader {
     });
   }
 
-  async personalMerges(username?: string, preview?: Promise<MergePreview | undefined>, publish?: (items: MergeRequest[]) => void,
-    checklistReader: GitLabReader = this) {
+  async personalMerges(username: string, state: MergeState, preview?: Promise<MergePreview | undefined>,
+    publish?: (items: MergeRequest[]) => void, checklistReader: GitLabReader = this) {
     const items = new Map<number, MergeRequest>();
-    const query = { state: 'opened', order_by: 'updated_at', sort: 'desc', non_archived: false };
+    const query = { state, order_by: 'updated_at', sort: 'desc', non_archived: false };
     const add = (raw: RawMerge, role: string) => {
+      if (raw.state && raw.state !== state) return;
       const current = items.get(raw.id);
       if (!current) items.set(raw.id, this.normalizeMerge(raw, [role]));
       else if (!current.roles.includes(role)) current.roles.push(role);
@@ -470,11 +487,13 @@ export abstract class GitLabReader {
     const snapshot = () => [...items.values()].map(item => ({ ...item, roles: [...item.roles].sort() }))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id - a.id);
     const checklist = async () => {
-      const handle = (username ?? (await this.user()).username).toLowerCase();
-      // Search for candidates, then match the exact pending username in the Markdown section.
-      for await (const batch of checklistReader.batches<RawMerge>('merge_requests', { ...query, scope: 'all', search: 'Needs', in: 'description' })) {
+      const handle = username.toLowerCase();
+      // Narrow the history search to this user's mentions before parsing review checklists.
+      const search = state === 'opened' ? 'Needs' : '@' + handle;
+      for await (const batch of checklistReader.batches<RawMerge>('merge_requests', { ...query, scope: 'all', search, in: 'description' })) {
         for (const raw of batch) {
-          if (readReviewChecklist(raw.description ?? '').some(entry => !entry.completed && entry.username.toLowerCase() === handle)) {
+          if (readReviewChecklist(raw.description ?? '').some(entry =>
+            entry.username.toLowerCase() === handle && (state !== 'opened' || !entry.completed))) {
             add(raw, 'Review requested');
           }
         }

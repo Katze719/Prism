@@ -102,3 +102,39 @@ test('standalone finds checklist review requests and saves the description and r
   assert.equal(description, 'Summary\n\n# NeedsReview\n\n- [ ] @other\n- [x] @123456');
   assert.equal((await reader.personal(false)).counts.reviews, 0);
 });
+
+test('standalone keeps open, merged, and closed requests apart and finds completed historical reviews', async t => {
+  const url = 'http://gitlab.example';
+  const user = { id: 1, username: '123456', name: 'Current user' };
+  const calls: string[] = [];
+  const reader = new DirectReader({ gitlabUrl: url, generation: 1, writable: false, persisted: false }, async (command, args) => {
+    assert.equal(command, 'prism_direct_request');
+    const target = new URL(String((args as Record<string, unknown>).url));
+    if (target.pathname === '/api/v4/user') return { status: 200, headers: [], body: user };
+    assert.equal(target.pathname, '/api/v4/merge_requests');
+    const state = target.searchParams.get('state');
+    const scope = target.searchParams.get('scope');
+    calls.push(`${state}:${scope}`);
+    const merge = (id: number, description = '') => ({ id, iid: id, project_id: 3, state, title: `Request ${id}`, description,
+      updated_at: '2026-01-01T00:00:00Z', web_url: `${url}/team/backend/-/merge_requests/${id}` });
+    const checked = '# Needs Review\n\n- [x] @123456';
+    const records = state === 'opened' ? { created_by_me: [merge(1)], all: [merge(2, checked)] } :
+      state === 'merged' ? { created_by_me: [merge(3)], reviews_for_me: [merge(3), merge(4)], all: [merge(5, checked), merge(6, checked + '7')] } :
+        { assigned_to_me: [merge(7)], all: [merge(8, '# QA\n\n- [x] @123456')] };
+    if (scope === 'all') assert.equal(target.searchParams.get('search'), state === 'opened' ? 'Needs' : '@123456');
+    return { status: 200, headers: [], body: records[scope as keyof typeof records] ?? [] };
+  });
+  t.after(() => reader.stop());
+  const mergedPreviews: number[] = [];
+  const [opened, merged, closed] = await Promise.all([
+    reader.myMerges(), reader.myMerges('merged', items => mergedPreviews.push(...items.map(item => item.id))), reader.myMerges('closed'),
+  ]);
+  assert.deepEqual(opened.map(item => item.id), [1]);
+  assert.deepEqual(merged.map(item => [item.id, item.roles]), [
+    [5, ['Review requested']], [4, ['Review requested']], [3, ['Authored', 'Review requested']],
+  ]);
+  assert.deepEqual(closed.map(item => [item.id, item.roles]), [[7, ['Assigned']]]);
+  assert.ok(mergedPreviews.length > 0 && mergedPreviews.every(id => id >= 3 && id <= 5));
+  assert.deepEqual(await reader.myMerges('merged'), merged);
+  assert.equal(calls.filter(call => call.startsWith('merged:')).length, 4);
+});

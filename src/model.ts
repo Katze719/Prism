@@ -44,6 +44,8 @@ export type MergeRequest = {
 };
 export const mergeRoles = ['Review requested', 'Authored', 'Assigned'] as const;
 export type MergeRole = typeof mergeRoles[number];
+export const mergeStates = ['opened', 'merged', 'closed'] as const;
+export type MergeState = typeof mergeStates[number];
 export type Todo = {
   id: number;
   title: string;

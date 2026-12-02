@@ -55,6 +55,10 @@ test('participant comments and replies enter the inbox without duplicating GitLa
   t.after(() => inbox.stop());
   await inbox.refresh(reader, viewer.id);
   assert.ok(inbox.hasComments);
+  const done: Todo = { id: 5, noteId: 22, title: 'Review branch', url: mrUrl, project: 'example',
+    author: colleague, state: 'done', action: 'mentioned', createdAt: stamp };
+  assert.deepEqual((await inbox.page(reader, [done], 1, '', true)).items.map(item => item.id), [5, -11, -12, -21]);
+  assert.ok(!requests.some(url => url.pathname.endsWith('/todos')));
   const result = await inbox.page(reader, [], 1, '');
   assert.deepEqual(result.items.map(item => [item.id, item.action, item.url]), [
     [-11, 'comment_reply', issueUrl + '#note_11'], [-12, 'commented', issueUrl + '#note_12'], [-21, 'commented', mrUrl + '#note_21'],

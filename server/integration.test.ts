@@ -149,8 +149,9 @@ async function upstream() {
       }
       if (path === '/api/v4/merge_requests') {
         const scope = url.searchParams.get('scope');
+        const state = url.searchParams.get('state');
         const search = url.searchParams.get('search')?.toLowerCase();
-        const matches = member.has(profile) && mergeFields.state === 'opened' &&
+        const matches = member.has(profile) && (!state || state === 'all' || mergeFields.state === state) &&
           (scope === 'all' || scope === 'created_by_me' && profile === 'owner' ||
            scope === 'assigned_to_me' && mergeFields.assignees.some(person => person.id === user.id) ||
            scope === 'reviews_for_me' && mergeFields.reviewers.some(person => person.id === user.id)) &&
@@ -429,12 +430,20 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal(personal.json().counts.issues, 2);
     assert.equal(personal.json().issues[0].assignees[0].avatarUrl, ownerAvatar);
     assert.deepEqual(personal.json().reviews[0].roles, ['Assigned', 'Authored', 'Review requested']);
+    const board = await run('/api/personal/board', { token });
+    const boardPage = await run('/api/personal/board?page=1', { token });
+    assert.equal(boardPage.statusCode, 200, boardPage.body);
+    assert.equal(boardPage.json().items.length, 2);
+    assert.deepEqual(boardPage.json().items, board.json());
     assert.match((await run('/api/personal/mentions?state=done', { token })).json().items[0].url, /#note_41$/);
     assert.equal((await run('/api/personal/mentions?state=done&q=plan+the+api', { token })).json().total, 1);
     assert.equal((await run('/api/personal/mentions?state=done&q=unrelated', { token })).json().total, 0);
     const inbox = (await run('/api/personal/inbox', { token })).json();
     assert.equal(inbox.items.length, 1);
     assert.equal(inbox.items[0].author.avatarUrl, guestAvatar);
+    const allActivity = await run('/api/personal/inbox?state=all&q=plan+the+api', { token });
+    assert.equal(allActivity.statusCode, 200, allActivity.body);
+    assert.deepEqual(allActivity.json().items.map((item: { state: string }) => item.state), ['done', 'pending']);
     const desktopFeed = '/api/personal/desktop-notifications?since=';
     assert.equal((await run(desktopFeed + Date.parse(date))).statusCode, 401);
     assert.deepEqual((await run(desktopFeed + Date.parse(date), { token })).json().map((item: { id: number }) => item.id), [4, 5]);
@@ -598,6 +607,17 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal((await run('/api/personal', { token: guest })).json().counts.reviews, 1);
     assert.deepEqual((await reviewMerges()).json(), { items: [], total: 0, hasMore: false });
     assert.deepEqual((await reviewMerges(guest)).json().items[0].roles, ['Review requested']);
+    const closedReview = '/api/personal/merges?state=closed&role=Review+requested&q=%217';
+    assert.equal((await run(closedReview, { token })).json().total, 0);
+    const closed = await editMerge({ state: 'closed', expectedUpdatedAt: completed.json().updatedAt });
+    assert.equal(closed.statusCode, 200, closed.body);
+    assert.deepEqual((await run(closedReview, { token })).json().items[0].roles, ['Authored', 'Review requested']);
+    assert.equal((await run('/api/personal/merges?state=merged', { token })).json().total, 0);
+    assert.equal((await run('/api/personal/merges', { token })).json().total, 0);
+    const reopened = await editMerge({ state: 'opened', expectedUpdatedAt: closed.json().updatedAt });
+    assert.equal(reopened.statusCode, 200, reopened.body);
+    assert.equal((await run(closedReview, { token })).json().total, 0);
+    assert.equal((await run('/api/personal/merges', { token })).json().total, 1);
     for (const [path, thread] of [[issueWork, 'fixture-issue-thread'], [mrWork, 'fixture-merge-thread']]) {
       const conversation = path + '/discussions';
       const comment = (payload: object, session = token) => run(conversation, { method: 'POST', token: session, origin: config.appUrl, payload });

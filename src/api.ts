@@ -1,7 +1,7 @@
 import type { DiffPosition } from './model.ts';
 import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Project, SearchFilters, SearchKind, SearchPage, Todo, UserProfile, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
 import { issueKey, mergePage, pageOf, todoPage } from './model.ts';
-import type { Group, MergeRole } from './model.ts';
+import type { Group, MergeRole, MergeState } from './model.ts';
 import type { SearchUpdates } from './local-search.ts';
 import type { DirectReader } from './standalone.ts';
 import type { ActivitySnapshot } from './desktop-activity.ts';
@@ -24,7 +24,8 @@ export class ApiError extends Error {
 
 type Update = { assigneeId: number | null; milestoneId: number | null; expectedUpdatedAt: string };
 
-async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   let status: number;
   let value: unknown;
   if (desktop) {
@@ -35,12 +36,13 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
     value = result.body;
   } else {
     const response = await fetch(path, {
-      method, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
       ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     });
     status = response.status;
     value = status === 204 ? undefined : await response.json();
   }
+  signal?.throwIfAborted();
   if (status >= 400) {
     if (status === 401 && path !== '/api/viewer') window.dispatchEvent(new Event('prism-session-expired'));
     throw new ApiError((value as { message?: string })?.message ?? 'Prism could not complete the request.', status);
@@ -150,7 +152,7 @@ export const api = {
   directMentions: () => directRead(client => client.myMentions('pending')),
   directReviews: (publish?: (items: MergeRequest[]) => void) => directRead(async client => {
     const reviews = (items: MergeRequest[]) => items.filter(item => item.roles.includes('Review requested'));
-    return reviews(await client.myMerges(publish && (items => { const value = reviews(items); if (value.length) publish(value); })));
+    return reviews(await client.myMerges('opened', publish && (items => { const value = reviews(items); if (value.length) publish(value); })));
   }),
   directTimeline: (kind: 'all' | 'upcoming' | 'activity', page: number, size = 25, q = '') =>
     directRead(client => client.personalTimeline(kind, page, size, q)),
@@ -160,13 +162,16 @@ export const api = {
       client.activityInbox(state, page, q));
     return isDemo ? (await sample()).mentions(view, state, page, q) : request<Page<Todo>>(`/api/personal/${view}` + params({ state, page, q }));
   },
-  merges: async (page: number, role?: MergeRole, q = '', publish?: (items: Page<MergeRequest>) => void, failed = false, signal?: AbortSignal) => {
-    if (direct() && failed) return directRead(client => client.failedMerges(page, role, q, signal, publish));
-    if (direct()) return directRead(async client => mergePage(await client.myMerges(page === 1 && publish ? items => {
+  merges: async ({ page, state, role, q, publish, failed, signal }: {
+    page: number; state: MergeState; role?: MergeRole; q: string; publish?: (items: Page<MergeRequest>) => void;
+    failed?: boolean; signal?: AbortSignal;
+  }) => {
+    if (direct() && state === 'opened' && failed) return directRead(client => client.failedMerges(page, role, q, signal, publish));
+    if (direct()) return directRead(async client => mergePage(await client.myMerges(state, page === 1 && publish ? items => {
       const first = mergePage(items, page, role, q);
       if (first.items.length) publish({ ...first, partial: true, total: null });
     } : undefined), page, role, q));
-    return isDemo ? (await sample()).merges(page, role, q) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page, role, q }));
+    return isDemo ? (await sample()).merges(page, state, role, q) : request<Page<MergeRequest>>('/api/personal/merges' + params({ page, state, role, q }));
   },
   userProfile: async (username: string, signal?: AbortSignal): Promise<UserProfile | null> =>
     direct() ? directRead(client => client.scopedReader(signal).userProfile(username)) : isDemo ? (await sample()).userProfile(username) :
@@ -204,22 +209,42 @@ export const api = {
     const { issues } = (await sample()).management(filters);
     return pageOf(issues.filter(issue => !filters.state || issue.state === filters.state), page);
   },
-  workspace: async (group: number | undefined, publish?: (value: WorkspaceData) => void): Promise<WorkspaceData> => {
+  workspace: async (group: number | undefined, { publish, signal, preview = false }: {
+    publish?: (value: WorkspaceData) => void; signal?: AbortSignal; preview?: boolean;
+  } = {}): Promise<WorkspaceData> => {
     if (isDemo) return (await sample()).workspace(group);
     if (group === undefined) {
-      const issues = direct() ? await directRead(client => client.personalBoardIssues()) : await request<Issue[]>('/api/personal/board');
-      return { issues, projects: [...new Map(issues.map(issue =>
-        [issue.projectId, { id: issue.projectId, name: issue.project, path: issue.project }])).values()],
-        sync: { updatedAt: new Date().toISOString(), state: 'ready', indexed: false } };
+      const data = (issues: Issue[], ready: boolean): WorkspaceData => ({
+        issues, projects: [...new Map(issues.map(issue =>
+          [issue.projectId, { id: issue.projectId, name: issue.project, path: issue.project }])).values()],
+        sync: { updatedAt: ready ? new Date().toISOString() : null, state: ready ? 'ready' : 'loading', indexed: false },
+      });
+      if (direct()) {
+        const issues = await directRead(client => client.scopedReader(signal)
+          .personalBoardIssues(publish && (first => publish(data(first, false)))));
+        return data(issues, true);
+      }
+      const records = new Map<string, Issue>();
+      let more = true;
+      for (let page = 1; more; page++) {
+        const result = await request<Page<Issue> | Issue[]>('/api/personal/board' + params({ page }), 'GET', undefined, signal);
+        if (Array.isArray(result)) return data(result, true);
+        const firstItems = !records.size && result.items.length > 0;
+        for (const issue of result.items) records.set(issueKey(issue), issue);
+        if (firstItems && result.hasMore) publish?.(data([...records.values()], false));
+        more = result.hasMore;
+      }
+      return data([...records.values()], true);
     }
-    if (direct()) return directRead(client => client.workbench(group, publish));
+    if (direct()) return directRead(client => client.workbench(group, publish, preview ? { signal } : undefined));
     const path = `/api/groups/${group}/workspace`;
-    const first = await request<WorkspacePage>(path);
+    const first = await request<WorkspacePage>(path, 'GET', undefined, signal);
     const records = new Map(first.issues.map(issue => [issueKey(issue), issue]));
     const { projects, sync } = first;
+    if (preview && first.hasMore && first.issues.length) publish?.({ issues: first.issues, projects, sync: { ...sync, state: 'loading' } });
     let more = first.hasMore;
     for (let page = 2; more; page++) {
-      const next = await request<WorkspacePage>(path + params({ page }));
+      const next = await request<WorkspacePage>(path + params({ page }), 'GET', undefined, signal);
       if (next.sync.updatedAt !== sync.updatedAt || next.projects.map(project => project.id).join() !== projects.map(project => project.id).join()) {
         const partial = { issues: [], projects: next.projects, sync: { ...next.sync, state: 'loading' as const } };
         return partial;

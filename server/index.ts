@@ -4,8 +4,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { Issue, MergeRequest, Person, Todo, Viewer } from '../src/model.ts';
-import { canEditMetadata, issueKey, mergePage, mergeRoles, pageOf, personalOverview, todoPage } from '../src/model.ts';
+import type { Issue, MergeRequest, MergeState, Person, Todo, Viewer } from '../src/model.ts';
+import { canEditMetadata, issueKey, mergePage, mergeRoles, mergeStates, pageOf, personalOverview, todoPage } from '../src/model.ts';
 import { avatarOrigins } from '../src/gitlab.ts';
 import { CommentInbox } from '../src/comment-inbox.ts';
 import { configuration, HttpError } from './config.ts';
@@ -21,7 +21,8 @@ import { packagePart, workspaceAIPrompt } from '../src/workspace-integrations.ts
 
 const id = z.coerce.number().int().positive().safe();
 const optionalId = z.coerce.number().int().nonnegative().safe().optional();
-const pagination = z.coerce.number().int().min(1).max(100_000).default(1);
+const pageNumber = z.coerce.number().int().min(1).max(100_000);
+const pagination = pageNumber.default(1);
 const filters = z.object({
   project: id.optional(), assignee: optionalId, milestone: optionalId,
   label: z.string().trim().min(1).max(255).optional(), q: z.string().trim().max(200).optional(),
@@ -308,8 +309,8 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
   function myTodos(user: Person, gitlab: GitLab, state: 'pending' | 'done') {
     return todoLists.get(`${user.id}:${state}`, () => gitlab.todos(state));
   }
-  function myMerges(user: Person, gitlab: GitLab) {
-    return mergeLists.get(`${user.id}:open`, () => gitlab.personalMerges(user.username));
+  function myMerges(user: Person, gitlab: GitLab, state: MergeState = 'opened') {
+    return mergeLists.get(`${user.id}:${state}`, () => gitlab.personalMerges(user.username, state));
   }
 
   app.get('/api/personal', async request => {
@@ -331,8 +332,10 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
 
   app.get('/api/personal/merges', async request => {
     const { user, gitlab } = await authed(request);
-    const { page, role, q } = z.object({ page: pagination, role: z.enum(mergeRoles).optional(), q: filters.shape.q }).parse(request.query);
-    return mergePage(await myMerges(user, gitlab), page, role, q);
+    const { page, role, state, q } = z.object({
+      page: pagination, role: z.enum(mergeRoles).optional(), state: z.enum(mergeStates).default('opened'), q: filters.shape.q,
+    }).parse(request.query);
+    return mergePage(await myMerges(user, gitlab, state), page, role, q);
   });
 
   app.get('/api/users/profile', async request => {
@@ -351,13 +354,18 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
   for (const view of ['mentions', 'inbox'] as const) {
     app.get('/api/personal/' + view, async request => {
       const { user, gitlab } = await authed(request);
-      const { page, state, q } = z.object({ page: pagination, state: z.enum(['pending', 'done']).default('pending'), q: filters.shape.q }).parse(request.query);
-      if (view === 'inbox' && state === 'pending') {
-        const inbox = commentInbox(user.id);
-        void inbox.refresh(gitlab, user.id);
-        if (inbox.hasComments) return inbox.page(gitlab, await myTodos(user, gitlab, state), page, q ?? '');
-      }
-      return todoPage(await myTodos(user, gitlab, state), page, view === 'mentions', q ?? '');
+      const states = view === 'inbox' ? ['pending', 'done', 'all'] as const : ['pending', 'done'] as const;
+      const { page, state, q } = z.object({ page: pagination, state: z.enum(states).default('pending'), q: filters.shape.q }).parse(request.query);
+      const inbox = view === 'inbox' && state !== 'done' ? commentInbox(user.id) : undefined;
+      void inbox?.refresh(gitlab, user.id);
+      let items: Todo[];
+      if (state === 'all') {
+        const [done, pending] = await Promise.all([myTodos(user, gitlab, 'done'), myTodos(user, gitlab, 'pending')]);
+        items = [...new Map([...done, ...pending].map(todo => [todo.id, todo])).values()]
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id);
+      } else items = await myTodos(user, gitlab, state);
+      if (inbox?.hasComments) return inbox.page(gitlab, items, page, q ?? '', state === 'all');
+      return todoPage(items, page, view === 'mentions', q ?? '');
     });
   }
 
@@ -403,7 +411,8 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
 
   app.get('/api/personal/board', async request => {
     const { gitlab } = await authed(request);
-    return gitlab.personalBoardIssues();
+    const { page } = z.object({ page: pageNumber.optional() }).parse(request.query);
+    return page === undefined ? gitlab.personalBoardIssues() : gitlab.personalBoardPage(page);
   });
 
   app.get('/api/personal/notification-projects/:project', async request => {

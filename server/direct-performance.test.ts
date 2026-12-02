@@ -55,6 +55,28 @@ async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean) {
   assert.fail('The fixture did not reach the expected state');
 }
 
+test('the assigned board publishes its first cards while later pages are pending', { timeout: 5000 }, async t => {
+  const second = deferred<Response>();
+  const requested = deferred<void>();
+  const previews: Issue[][] = [];
+  const reader = fixtureReader(request => {
+    assert.equal(request.pathname, '/api/v4/issues');
+    assert.equal(request.searchParams.get('scope'), 'assigned_to_me');
+    assert.equal(request.searchParams.get('state'), 'all');
+    if (request.searchParams.get('page') === '1') {
+      return response([issue(1), issue(2, { moved_to_id: 50 })], [['x-next-page', '2']]);
+    }
+    requested.resolve();
+    return second.promise;
+  });
+  t.after(() => { second.resolve(response([])); reader.stop(); });
+  const board = reader.personalBoardIssues(items => previews.push(items));
+  await requested.promise;
+  assert.deepEqual(previews.map(items => items.map(item => item.iid)), [[1]]);
+  second.resolve(response([issue(3, { state: 'closed', closed_at: date })]));
+  assert.deepEqual((await board).map(item => [item.iid, item.state]), [[1, 'opened'], [3, 'closed']]);
+});
+
 test('personal sections share the viewer, filter mentions, and page the inbox and timeline', async t => {
   const first = { id: 41, action_name: 'mentioned', target: { title: 'Mention', iid: 1 },
     project, author: user, state: 'pending', target_url: issue(1).web_url, created_at: date };

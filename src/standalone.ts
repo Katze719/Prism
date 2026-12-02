@@ -13,7 +13,7 @@ import { summarizeEpic } from './epics.ts';
 import { GitLabError, GitLabReader, HttpError } from './gitlab.ts';
 import { LocalSearch, type SearchProjects, type SearchUpdates } from './local-search.ts';
 import { summarize } from './metrics.ts';
-import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, MergeRole, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PipelineSummary, Project, SearchFilters, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
+import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PipelineSummary, Project, SearchFilters, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
 import { canEditMetadata, isMention, issueKey, matchesTabQuery, pageOf, personalOverview, timeline, timelinePage, todoPage } from './model.ts';
 import { Recent } from './recent.ts';
 
@@ -42,7 +42,9 @@ export class DirectReader extends GitLabReader {
   private readonly issuePreview = new Recent<Page<Issue>>(60_000);
   private readonly pipelines = new Recent<PipelineSummary | null>(30_000, 256);
   private readonly mergeList = new Recent<MergeRequest[]>(60_000);
-  private readonly mergeListeners = new Set<(items: MergeRequest[]) => void>();
+  private readonly mergeListeners: Record<MergeState, Set<(items: MergeRequest[]) => void>> = {
+    opened: new Set(), merged: new Set(), closed: new Set(),
+  };
   private readonly todoLists = new Recent<Todo[]>(25_000);
   private readonly mentions = new Recent<Todo[]>(60_000);
   private readonly todoPages = new Recent<Page<Todo>>(25_000, 64);
@@ -120,7 +122,8 @@ export class DirectReader extends GitLabReader {
 
   stop() {
     clearTimeout(this.warmTimer);
-    this.groupListeners.clear(); this.projectListeners.clear(); this.groupProjectListeners.clear(); this.groupProjectPreviews.clear(); this.mergeListeners.clear();
+    this.groupListeners.clear(); this.projectListeners.clear(); this.groupProjectListeners.clear(); this.groupProjectPreviews.clear();
+    for (const listeners of Object.values(this.mergeListeners)) listeners.clear();
     this.index?.stop(); this.searchIndex.stop(); this.workspace.stop(); this.activity?.stop(); this.requests.stop();
   }
   warmSearch() { this.warmTimer ??= setTimeout(() => this.searchIndex.start(), 4_000); }
@@ -170,20 +173,21 @@ export class DirectReader extends GitLabReader {
       return first.hasMore ? this.personalIssues({ all: true }) : first.items;
     });
   }
-  async myMerges(publish?: (items: MergeRequest[]) => void) {
-    if (publish) this.mergeListeners.add(publish);
+  async myMerges(state: MergeState = 'opened', publish?: (items: MergeRequest[]) => void) {
+    const listeners = this.mergeListeners[state];
+    if (publish) listeners.add(publish);
     try {
-      return await this.mergeList.get('open', async () => {
-        const preview = this.transport === invoke ? this.personalMergePreview().catch(error => {
+      return await this.mergeList.get(state, async () => {
+        const preview = state === 'opened' && this.transport === invoke ? this.personalMergePreview().catch(error => {
           if (error instanceof HttpError && [401, 429].includes(error.status)) throw error;
           return undefined;
         }) : undefined;
         if (preview) void preview.catch(() => undefined);
-        return this.personalMerges((await this.identity()).username, preview,
-          items => { for (const listener of this.mergeListeners) listener(items); },
+        return this.personalMerges((await this.identity()).username, state, preview,
+          items => { for (const listener of listeners) listener(items); },
           this.transport === invoke ? this.background : this);
       });
-    } finally { if (publish) this.mergeListeners.delete(publish); }
+    } finally { if (publish) listeners.delete(publish); }
   }
   myTodos(state: 'pending' | 'done') { return this.todoLists.get(state, () => super.todos(state)); }
   inbox(state: 'pending' | 'done', page: number) {
@@ -411,11 +415,22 @@ export class DirectReader extends GitLabReader {
     } finally { newer = true; }
   }
 
-  async workbench(group: number, publish?: (value: WorkspaceData) => void) {
+  async workbench(group: number, publish?: (value: WorkspaceData) => void, preview?: { signal?: AbortSignal }) {
     const data = ({ issues, projects, updatedAt, stale }: WorkspaceSnapshot): WorkspaceData => ({
       issues, projects, sync: { updatedAt, state: stale ? 'stale' : 'ready', indexed: false },
     });
-    return data(await this.workspace.get(group, false, publish && (value => publish(data(value))), this));
+    let snapshotShown = false;
+    if (preview && publish) void this.previewManagementIssues(group, {}, preview.signal).then(result => {
+      if (snapshotShown || preview.signal?.aborted || !result.items.length) return;
+      const known = group ? this.groupProjectPreviews.get(group) : this.projectPreview;
+      publish({ issues: result.items, projects: known?.projects ?? [], sync: { updatedAt: null, state: 'loading', indexed: false } });
+    }).catch(() => undefined);
+    try {
+      return data(await this.workspace.get(group, false, publish && (value => {
+        snapshotShown = true;
+        publish(data(value));
+      }), this));
+    } finally { snapshotShown = true; }
   }
 
   async workbenchPage(group: number, page: number, plan: WorkspacePlanning, publish?: (value: WorkspaceData) => void, signal?: AbortSignal) {

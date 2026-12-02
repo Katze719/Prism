@@ -42,26 +42,27 @@ export function downloadFile(name: string, contents: BlobPart, type: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function useWorkspace(group: number | undefined, revision: number, beforeRefresh?: () => void,
-  indexed?: { page: number; plan: WorkspacePlanning }, enabled = true) {
+export function useWorkspace(group: number | undefined, revision: number, { beforeRefresh, indexed, preview = false }: {
+  beforeRefresh?: () => void; indexed?: { page: number; plan: WorkspacePlanning }; preview?: boolean;
+} = {}) {
   const resource = useCachedResource<WorkspaceData>(`workspace:${group}:${JSON.stringify(indexed)}`, async (publish, signal) => {
     if (indexed && group !== undefined) {
       const data = await api.workbenchPage(group, indexed.page, indexed.plan, publish, signal);
       if (data) return data;
     }
-    return api.workspace(group, publish);
-  }, { enabled, revision });
+    return api.workspace(group, { publish, signal, preview });
+  }, { revision, keepComplete: preview && !indexed });
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState('');
   const [waiting, setWaiting] = useState<string>();
   const sync = resource.data?.sync;
   const dataDate = sync?.updatedAt ?? '';
-  const indexing = enabled && (sync?.state === 'loading' || Boolean(indexed && sync?.state === 'stale'));
+  const indexing = sync?.state === 'loading' || Boolean(indexed && sync?.state === 'stale');
   useEffect(() => {
-    if (!enabled || resource.loading || resource.error || waiting === undefined && !indexing) return;
+    if (resource.loading || resource.error || waiting === undefined && !indexing) return;
     const timer = setTimeout(resource.reload, 3500);
     return () => clearTimeout(timer);
-  }, [enabled, waiting, indexing, resource.loading, resource.error, resource.reload]);
+  }, [waiting, indexing, resource.loading, resource.error, resource.reload]);
   useEffect(() => {
     if (waiting === undefined) return;
     const timeout = setTimeout(() => setWaiting(undefined), 90_000);
@@ -97,12 +98,13 @@ export function WorkspaceRefresh({ workspace, full = true }: { workspace: Return
 }
 
 export function ScopeChoice({ groups, selected, onChange }: { groups: Group[]; selected?: number; onChange: (id: number | undefined) => void }) {
-  return <Dropdown label="Project scope" className="group-dropdown" options={[{ value: '', label: 'Assigned to me' },
+  return <Dropdown searchable label="Project scope" className="group-dropdown" options={[{ value: '', label: 'Assigned to me' },
     ...groups.map(group => ({ value: group.id, label: group.name }))]} value={selected ?? ''} onChange={value => onChange(value === '' ? undefined : value)} />;
 }
 
 export function WorkspaceFilterBar({ data, facets, value, onChange, extra }: {
-  data: WorkspaceData; facets?: ManagementOverview; value: WorkspaceFilters; onChange: (value: WorkspaceFilters) => void; extra?: ReactNode;
+  data: Pick<WorkspaceData, 'issues' | 'projects'>; facets?: ManagementOverview;
+  value: WorkspaceFilters; onChange: (value: WorkspaceFilters) => void; extra?: ReactNode;
 }) {
   const set = (patch: Partial<WorkspaceFilters>) => onChange({ ...value, ...patch });
   const [labelSearch, setLabelSearch] = useState('');
@@ -132,11 +134,11 @@ export function WorkspaceFilterBar({ data, facets, value, onChange, extra }: {
   return <div className="workspace-filter-stack">
     <div className="filter-bar workspace-filter-bar">
       <TabSearch label="Search issues" value={value.q} onChange={q => set({ q })} />
-      <Dropdown label="Project" value={value.project ?? ''} options={[{ value: '', label: 'All projects' }, ...data.projects.map(project => ({ value: project.id, label: project.path }))]} onChange={project => set({ project: project || undefined })} />
-      <Dropdown label="Assignee" value={value.assignee ?? ''} options={[{ value: '', label: 'Everyone' }, { value: 0, label: 'Unassigned' }, ...people.map(person => ({ value: person.id, label: person.name }))]} onChange={assignee => set({ assignee: assignee === '' ? undefined : assignee })} />
+      <Dropdown searchable label="Project" value={value.project ?? ''} options={[{ value: '', label: 'All projects' }, ...data.projects.map(project => ({ value: project.id, label: project.path }))]} onChange={project => set({ project: project || undefined })} />
+      <Dropdown searchable label="Assignee" value={value.assignee ?? ''} options={[{ value: '', label: 'Everyone' }, { value: 0, label: 'Unassigned' }, ...people.map(person => ({ value: person.id, label: person.name }))]} onChange={assignee => set({ assignee: assignee === '' ? undefined : assignee })} />
       {teams.length > 0 && <Dropdown searchable label="Team" value={value.team ?? ''} options={[{ value: '', label: 'All teams' }, ...teams.map(team => ({ value: team, label: team }))]} onChange={team => set({ team: team || undefined })} />}
-      <Dropdown label="Milestone" value={value.milestone ?? ''} options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(([id, label]) => ({ value: id, label }))]} onChange={milestone => set({ milestone: milestone === '' ? undefined : milestone })} />
-      <Dropdown label="Issue status" value={value.state ?? ''} options={[{ value: '', label: 'Any status' }, { value: 'opened', label: 'Open' }, { value: 'closed', label: 'Closed' }]} onChange={state => set({ state: state ? state as Issue['state'] : undefined })} />
+      <Dropdown searchable label="Milestone" value={value.milestone ?? ''} options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(([id, label]) => ({ value: id, label }))]} onChange={milestone => set({ milestone: milestone === '' ? undefined : milestone })} />
+      <Dropdown searchable label="Issue status" value={value.state ?? ''} options={[{ value: '', label: 'Any status' }, { value: 'opened', label: 'Open' }, { value: 'closed', label: 'Closed' }]} onChange={state => set({ state: state ? state as Issue['state'] : undefined })} />
       {labels.length > 0 && <details className="workspace-label-filter">
         <summary>Labels{value.labels.length > 0 && ` (${value.labels.length})`}</summary>
         <div className="workspace-label-options">
@@ -144,8 +146,8 @@ export function WorkspaceFilterBar({ data, facets, value, onChange, extra }: {
             <button className="button" type="button" aria-label="Toggle all or any labels" onClick={() => set({ anyLabel: !value.anyLabel })}>{value.anyLabel ? 'OR' : 'AND'}</button>
             {value.labels.length > 0 && <button className="text-link" type="button" onClick={() => set({ labels: [] })}>Clear</button>}
           </div>
-          {labels.length > 10 && <input className="workspace-search" value={labelSearch} placeholder="Find labels" aria-label="Find labels"
-            onChange={event => setLabelSearch(event.target.value)} />}
+          <input type="search" className="workspace-search" value={labelSearch} placeholder="Find labels" aria-label="Find labels"
+            onChange={event => setLabelSearch(event.target.value)} />
           {labels.filter(label => value.labels.includes(label) || label.toLowerCase().includes(labelSearch.toLowerCase())).map(label => <label className="checkbox" key={label}><input type="checkbox" checked={value.labels.includes(label)} onChange={event =>
             set({ labels: event.target.checked ? [...value.labels, label] : value.labels.filter(item => item !== label) })} /> {label}</label>)}
         </div>
@@ -156,6 +158,8 @@ export function WorkspaceFilterBar({ data, facets, value, onChange, extra }: {
       <button key={label} type="button" className="tag neutral" onClick={() => set({ labels: value.labels.filter(item => item !== label) })} aria-label={`Remove label ${label}`}>{label} ×</button>)}</div>}
   </div>;
 }
+
+const emptyBoardData = { issues: [], projects: [] };
 
 export function PersonalBoard({ groups, preference, revision, open }: {
   groups: Group[]; preference: string; revision: number; open: (issue: Issue, group?: Group) => void;
@@ -168,8 +172,9 @@ export function PersonalBoard({ groups, preference, revision, open }: {
   const matching = useDeferredValue(filters);
   const indexed = Boolean(group && desktopIndexEnabled());
   const plan: WorkspacePlanning = { mode: 'all', filters: matching, recent: [] };
-  const workspace = useWorkspace(group?.id, revision, undefined, indexed ? { page, plan } : undefined);
-  const facets = useWorkspaceFacets(indexed ? group?.id : undefined, revision);
+  const workspace = useWorkspace(group?.id, revision, { indexed: indexed ? { page, plan } : undefined, preview: true });
+  const facets = useWorkspaceFacets(indexed && workspace.data ? group?.id : undefined, revision);
+  const pending = workspace.data?.sync.state === 'loading' || !workspace.data && workspace.loading;
   const selected = useMemo(() => workspace.data?.issues.filter(issue => !issue.epic && matchesWorkspace(issue, matching)) ?? [],
     [workspace.data?.issues, matching]);
   const lanes = [
@@ -185,17 +190,18 @@ export function PersonalBoard({ groups, preference, revision, open }: {
       </div><WorkspaceRefresh workspace={workspace} full={Boolean(group)} />
     </div>
     <WorkspaceStatus workspace={workspace} />
-    {workspace.data && <WorkspaceFilterBar data={workspace.data} facets={facets} value={filters} onChange={value => { setFilters(value); setPage(1); }} />}
+    <WorkspaceFilterBar data={workspace.data ?? emptyBoardData} facets={facets} value={filters} onChange={value => { setFilters(value); setPage(1); }} />
     {indexed && group && mode === 'board' && <div className="work-board">{lanes.map((lane, index) =>
-      <IndexedBoardLane key={lane.name} group={group.id} {...lane} lane={index === 0 ? 'open' : index === 1 ? 'progress' : 'closed'}
+      <IndexedBoardLane key={JSON.stringify([group.id, lane.name, matching])} group={group.id} {...lane} lane={index === 0 ? 'open' : index === 1 ? 'progress' : 'closed'}
         revision={revision} plan={plan} onOpen={issue => open(issue, group)} />)}</div>}
-    {!indexed && selected.length > 0 && mode === 'board' && <div className="work-board">{lanes.map(lane => {
+    {!indexed && (selected.length > 0 || pending) && mode === 'board' && <div className="work-board">{lanes.map(lane => {
       const items = selected.filter(lane.filter);
-      return <BoardLane key={lane.name} {...lane} items={items} onOpen={issue => open(issue, group)} />;
+      return <BoardLane key={JSON.stringify([group?.id, lane.name, matching])} {...lane} items={items} pending={pending} onOpen={issue => open(issue, group)} />;
     })}</div>}
-    {mode === 'list' && workspace.data && <Card title="Work items">
-      <IssueTable issues={(workspace.data.page ?? pageOf(selected, page)).items} onIssue={issue => open(issue, group)} />
-      <Pager page={page} data={workspace.data.page ?? pageOf(selected, page)} onPage={setPage} />
+    {mode === 'list' && (workspace.data || pending) && <Card title="Work items">
+      {pending && !selected.length ? <p className="loading-inline" role="status">Loading issues…</p> :
+        <IssueTable issues={(workspace.data?.page ?? pageOf(selected, page)).items} onIssue={issue => open(issue, group)} />}
+      {(!pending || indexed) && <Pager page={page} data={workspace.data?.page ?? pageOf(selected, page)} onPage={setPage} />}
     </Card>}
     {!indexed && mode === 'board' && workspace.data?.sync.state === 'ready' && !selected.length && <Card title="Work items"><Empty title="No matching issues" /></Card>}
   </div>;
@@ -205,7 +211,7 @@ function IndexedBoardLane({ group, name, icon, lane, revision, plan, onOpen }: {
   group: number; name: string; icon: typeof CircleDot; lane: WorkspacePlanning['lane']; revision: number; plan: WorkspacePlanning; onOpen: (issue: Issue) => void;
 }) {
   const [page, setPage] = useState(1);
-  const workspace = useWorkspace(group, revision, undefined, { page, plan: { ...plan, lane } });
+  const workspace = useWorkspace(group, revision, { indexed: { page, plan: { ...plan, lane } } });
   return <BoardLane name={name} icon={icon} items={workspace.data?.issues ?? []} onOpen={onOpen}
     paging={{ page, setPage, data: workspace.data?.page }} pending={!workspace.data || workspace.data.sync.state === 'loading'} />;
 }
@@ -217,15 +223,15 @@ function BoardLane({ name, icon, items, onOpen, paging, pending }: {
   const [localPage, setLocalPage] = useState(1);
   const page = paging?.page ?? Math.min(localPage, Math.max(1, Math.ceil(items.length / 25)));
   const data = paging?.data ?? pageOf(items, page);
-  return <Card title={name} icon={icon} action={data.total !== null && <span className="muted">{data.total}</span>}>
-    <div className="work-lane">{pending ? <p className="muted">Loading issues…</p> : !data.items.length && <p className="muted">No issues</p>}
+  return <Card title={name} icon={icon} action={!pending && data.total !== null && <span className="muted">{data.total}</span>}>
+    <div className="work-lane">{!data.items.length && <p className="muted">{pending ? 'Loading issues…' : 'No issues'}</p>}
       {data.items.map(issue =>
       <button className="work-card" key={issueKey(issue)} type="button" onClick={() => onOpen(issue)}>
         <span className="muted">{issue.project} #{issue.iid}</span><strong>{issue.title}</strong>
         {issue.labels.length > 0 && <Tags values={issue.labels.slice(0, 3)} />}
         <span>{issue.assignees.map(person => person.name).join(', ') || 'Unassigned'}</span>
       </button>)}
-      <Pager page={page} data={data} onPage={paging?.setPage ?? setLocalPage} />
+      {(!pending || paging) && <Pager page={page} data={data} onPage={paging?.setPage ?? setLocalPage} />}
     </div>
   </Card>;
 }
@@ -354,7 +360,9 @@ export function WorkPlanning({ group, revision, preference, base, writable, open
   const query = useDeferredValue(filters);
   const indexedPlan: WorkspacePlanning = { mode, filters: query, recent: [...recent],
     completedSince: showCompleted ? new Date(Date.now() - days * 86_400_000).toISOString() : undefined };
-  const workspace = useWorkspace(group, revision, () => { setRecent(new Set()); select(new Map()); }, indexed ? { page, plan: indexedPlan } : undefined);
+  const workspace = useWorkspace(group, revision, {
+    beforeRefresh: () => { setRecent(new Set()); select(new Map()); }, indexed: indexed ? { page, plan: indexedPlan } : undefined,
+  });
   const facets = useWorkspaceFacets(indexed ? group : undefined, revision);
   const [snapshot, setSnapshot] = useState<{ updatedAt: string; issues: Issue[] }>();
   const [snapshotPage, setSnapshotPage] = useState(1);
