@@ -4,14 +4,14 @@ import type { ReactNode } from 'react';
 import { api, desktop, desktopIndexEnabled } from './api.ts';
 import { mapLimit } from './concurrency.ts';
 import { Modal } from './modal.tsx';
-import { Dropdown } from './dropdown.tsx';
+import { Dropdown, FilterDropdown } from './dropdown.tsx';
 import type { Group, Issue, ManagementOverview, Page, Person, Project } from './model.ts';
 import { issueKey, pageOf } from './model.ts';
 import { useCachedResource, useResource } from './resource.ts';
 import { Card, Empty, errorMessage, IssueTable, Notice, Pager, SyncStatus, TabSearch, Tags } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
 import type { IssueChange, IssueChangeResult, WorkspaceData, WorkspaceFilters, WorkspacePlanning } from './workspace-tools.ts';
-import { displayDuration, hasLabel, initialWorkspaceFilters, matchesPlanning, matchesWorkspace, milestoneTeam, parseDuration, readWorkspaceSnapshot } from './workspace-tools.ts';
+import { displayDuration, filterSelection, hasLabel, initialWorkspaceFilters, matchesPlanning, matchesWorkspace, milestoneTeam, parseDuration, readWorkspaceSnapshot } from './workspace-tools.ts';
 
 export function downloadFile(name: string, contents: BlobPart, type: string) {
   const blob = new Blob([contents], { type });
@@ -98,16 +98,15 @@ export function WorkspaceRefresh({ workspace, full = true }: { workspace: Return
 }
 
 export function ScopeChoice({ groups, selected, onChange }: { groups: Group[]; selected?: number; onChange: (id: number | undefined) => void }) {
-  return <Dropdown searchable label="Project scope" className="group-dropdown" options={[{ value: '', label: 'Assigned to me' },
+  return <Dropdown label="Project scope" className="group-dropdown" options={[{ value: '', label: 'Assigned to me' },
     ...groups.map(group => ({ value: group.id, label: group.name }))]} value={selected ?? ''} onChange={value => onChange(value === '' ? undefined : value)} />;
 }
 
-export function WorkspaceFilterBar({ data, facets, value, onChange, extra }: {
+export function WorkspaceFilterBar({ data, facets, value, onChange, extra, assignedOnly = false, searchLabel = 'Search issues' }: {
   data: Pick<WorkspaceData, 'issues' | 'projects'>; facets?: ManagementOverview;
-  value: WorkspaceFilters; onChange: (value: WorkspaceFilters) => void; extra?: ReactNode;
+  value: WorkspaceFilters; onChange: (value: WorkspaceFilters) => void; extra?: ReactNode; assignedOnly?: boolean; searchLabel?: string;
 }) {
   const set = (patch: Partial<WorkspaceFilters>) => onChange({ ...value, ...patch });
-  const [labelSearch, setLabelSearch] = useState('');
   const { people, milestones, teams, labels } = useMemo(() => {
     const people = new Map<number, Person>(), milestones = new Map<number, string>();
     const teams = new Set<string>(), labels = new Set<string>();
@@ -133,25 +132,25 @@ export function WorkspaceFilterBar({ data, facets, value, onChange, extra }: {
   }, [data.issues, facets, value.labels]);
   return <div className="workspace-filter-stack">
     <div className="filter-bar workspace-filter-bar">
-      <TabSearch label="Search issues" value={value.q} onChange={q => set({ q })} />
-      <Dropdown searchable label="Project" value={value.project ?? ''} options={[{ value: '', label: 'All projects' }, ...data.projects.map(project => ({ value: project.id, label: project.path }))]} onChange={project => set({ project: project || undefined })} />
-      <Dropdown searchable label="Assignee" value={value.assignee ?? ''} options={[{ value: '', label: 'Everyone' }, { value: 0, label: 'Unassigned' }, ...people.map(person => ({ value: person.id, label: person.name }))]} onChange={assignee => set({ assignee: assignee === '' ? undefined : assignee })} />
-      {teams.length > 0 && <Dropdown searchable label="Team" value={value.team ?? ''} options={[{ value: '', label: 'All teams' }, ...teams.map(team => ({ value: team, label: team }))]} onChange={team => set({ team: team || undefined })} />}
-      <Dropdown searchable label="Milestone" value={value.milestone ?? ''} options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(([id, label]) => ({ value: id, label }))]} onChange={milestone => set({ milestone: milestone === '' ? undefined : milestone })} />
-      <Dropdown searchable label="Issue status" value={value.state ?? ''} options={[{ value: '', label: 'Any status' }, { value: 'opened', label: 'Open' }, { value: 'closed', label: 'Closed' }]} onChange={state => set({ state: state ? state as Issue['state'] : undefined })} />
-      {labels.length > 0 && <details className="workspace-label-filter">
-        <summary>Labels{value.labels.length > 0 && ` (${value.labels.length})`}</summary>
-        <div className="workspace-label-options">
-          <div className="workspace-inline">
-            <button className="button" type="button" aria-label="Toggle all or any labels" onClick={() => set({ anyLabel: !value.anyLabel })}>{value.anyLabel ? 'OR' : 'AND'}</button>
-            {value.labels.length > 0 && <button className="text-link" type="button" onClick={() => set({ labels: [] })}>Clear</button>}
-          </div>
-          <input type="search" className="workspace-search" value={labelSearch} placeholder="Find labels" aria-label="Find labels"
-            onChange={event => setLabelSearch(event.target.value)} />
-          {labels.filter(label => value.labels.includes(label) || label.toLowerCase().includes(labelSearch.toLowerCase())).map(label => <label className="checkbox" key={label}><input type="checkbox" checked={value.labels.includes(label)} onChange={event =>
-            set({ labels: event.target.checked ? [...value.labels, label] : value.labels.filter(item => item !== label) })} /> {label}</label>)}
-        </div>
-      </details>}
+      <TabSearch label={searchLabel} value={value.q} onChange={q => set({ q })} />
+      <FilterDropdown label="Project" placeholder="All projects" selected={filterSelection(value.projects, value.project)}
+        options={data.projects.map(project => ({ value: project.id, label: project.path }))}
+        onChange={projects => set({ project: undefined, projects })} />
+      <FilterDropdown label="Assignee" placeholder="All assignees" selected={filterSelection(value.assignees, value.assignee)} options={[
+        ...(assignedOnly ? [] : [{ value: 0, label: 'Unassigned' }]), ...people.map(person => ({ value: person.id, label: person.name }))]}
+        onChange={assignees => set({ assignee: undefined, assignees })}
+        match={{ any: Boolean(value.anyAssignee), onChange: anyAssignee => set({ anyAssignee }) }} />
+      {teams.length > 0 && <FilterDropdown label="Team" placeholder="All teams" selected={filterSelection(value.teams, value.team)}
+        options={teams.map(team => ({ value: team, label: team }))} onChange={teams => set({ team: undefined, teams })} />}
+      <FilterDropdown label="Milestone" placeholder="All milestones" selected={filterSelection(value.milestones, value.milestone)}
+        options={[{ value: 0, label: 'No milestone' }, ...milestones.map(([id, label]) => ({ value: id, label }))]}
+        onChange={milestones => set({ milestone: undefined, milestones })} />
+      <FilterDropdown label="Issue status" placeholder="Any status" selected={filterSelection(value.states, value.state)}
+        options={[{ value: 'opened', label: 'Open' }, { value: 'closed', label: 'Closed' }]}
+        onChange={states => set({ state: undefined, states })} />
+      {labels.length > 0 && <FilterDropdown label="Labels" placeholder="Labels" selected={value.labels}
+        options={labels.map(label => ({ value: label, label }))} onChange={labels => set({ labels })}
+        match={{ any: value.anyLabel, onChange: anyLabel => set({ anyLabel }) }} />}
       {extra}
     </div>
     {value.labels.length > 0 && <div className="workspace-inline">{value.labels.map(label =>
@@ -318,14 +317,12 @@ function BulkChanges({ group, records, defaultCompleted, close, changed }: {
           <button className="button primary" type="button" disabled={busy} onClick={() => void apply()}>{busy ? 'Saving…' : `Save ${records.length} issues`}</button></div>
       </> : <>
         <div className="workspace-fields">
-          <label>Assignee<select value={assignee} onChange={event => setAssignee(event.target.value)}>
-            <option value="">Keep current</option><option value="0">Unassign</option>
-            {options.data?.people.map(person => <option value={person.id} key={person.id}>{person.name}</option>)}
-          </select></label>
-          <label>Milestone<select value={milestone} onChange={event => setMilestone(event.target.value)}>
-            <option value="">Keep current</option><option value="0">Clear milestone</option>
-            {options.data?.milestones.map(item => <option value={item.id} key={item.id}>{item.title}</option>)}
-          </select></label>
+          <label>Assignee<Dropdown label="Assignee" value={assignee} onChange={setAssignee}
+            options={[{ value: '', label: 'Keep current' }, { value: '0', label: 'Unassign' }, ...(options.data?.people ?? []).map(person =>
+              ({ value: String(person.id), label: person.name, detail: '@' + person.username }))]} /></label>
+          <label>Milestone<Dropdown label="Milestone" value={milestone} onChange={setMilestone}
+            options={[{ value: '', label: 'Keep current' }, { value: '0', label: 'Clear milestone' }, ...(options.data?.milestones ?? []).map(item =>
+              ({ value: String(item.id), label: item.title }))]} /></label>
           <label>Time estimate<input value={estimate} placeholder="e.g. 2h 30m" onChange={event => setEstimate(event.target.value)} /></label>
           <label>Total time spent<input value={spent} placeholder="e.g. 1h 30m" onChange={event => setSpent(event.target.value)} /></label>
         </div>

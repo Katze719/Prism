@@ -741,10 +741,13 @@ fn notification_write(body: Option<&Value>) -> bool {
         "success_pipeline",
     ];
     body.and_then(Value::as_object).is_some_and(|fields| {
-        fields.get("level").and_then(Value::as_str) == Some("custom")
-            && fields.iter().all(|(key, value)| {
+        match fields.get("level").and_then(Value::as_str) {
+            Some("global") => fields.len() == 1,
+            Some("custom") => fields.iter().all(|(key, value)| {
                 key == "level" || EVENTS.contains(&key.as_str()) && value.is_boolean()
-            })
+            }),
+            _ => false,
+        }
     })
 }
 
@@ -1276,6 +1279,12 @@ mod tests {
         assert!(request_url(&base, group.as_str(), &Method::GET, None, false).is_ok());
         assert!(request_url(&base, project.as_str(), &Method::PUT, Some(&change), true).is_ok());
         assert!(request_url(&base, group.as_str(), &Method::PUT, Some(&change), true).is_err());
+        let inherit = serde_json::json!({ "level": "global" });
+        assert!(request_url(&base, project.as_str(), &Method::PUT, Some(&inherit), true).is_ok());
+        assert!(request_url(&base, project.as_str(), &Method::PUT, Some(&inherit), false).is_err());
+        assert!(request_url(&base, group.as_str(), &Method::PUT, Some(&inherit), true).is_err());
+        let mixed = serde_json::json!({ "level": "global", "new_release": false });
+        assert!(request_url(&base, project.as_str(), &Method::PUT, Some(&mixed), true).is_err());
 
         let archive =
             base.join("api/v4/projects/32/packages/generic/project-gantts/12/gantts.zip")?;

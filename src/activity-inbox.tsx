@@ -76,15 +76,17 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
   };
   useRefreshShortcut(() => void refresh());
 
+  const markKey = (todo: Todo) => direct ? activityKey(todo) : todo.id;
+  const markFor = (todo: Todo) => marked[markKey(todo)] ?? (todo.action !== 'issue_created' ? marked[todo.id] : undefined);
   const toggle = (todo: Todo, mark: Mark) => {
-    const key = direct ? activityKey(todo) : todo.id;
-    const entry = marked[key] ?? marked[todo.id];
+    const key = markKey(todo);
+    const entry = markFor(todo);
     const removing = entry?.[mark] !== undefined;
     const next = { ...marked };
     const updated = { ...entry, todo };
     if (removing) delete updated[mark];
     else updated[mark] = Date.now();
-    delete next[todo.id];
+    if (todo.action !== 'issue_created') delete next[todo.id];
     if (updated.saved === undefined && updated.flagged === undefined) delete next[key];
     else next[key] = updated;
     saveMarked(next);
@@ -100,11 +102,11 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
   };
   const entryFor = (todo: Todo) => todo.ref && entries[issueKey(todo.ref)];
   const open = (todo: Todo) => { readTodo(todo); onTodo(todo); };
-  const emptyTitle = query ? 'No matching to-dos' :
+  const emptyTitle = query ? direct ? 'No matching activity' : 'No matching to-dos' :
     snoozed ? 'No snoozed merge requests' : localFilter === 'saved' ? 'Nothing saved for later' : localFilter === 'flagged' ? 'Nothing flagged for follow-up' : undefined;
   const error = localFilter || snoozed ? undefined : refreshError || feed.error;
-  return <Card title={snoozed ? filters.snoozed : localFilter ? filters[localFilter] : 'To-dos'} icon={Inbox}
-    action={<div className="table-actions"><TabSearch label="Search to-dos" value={draft} onChange={setDraft} />
+  return <Card title={snoozed ? filters.snoozed : localFilter ? filters[localFilter] : direct ? 'Activity' : 'To-dos'} icon={Inbox}
+    action={<div className="table-actions"><TabSearch label={direct ? 'Search activity' : 'Search to-dos'} value={draft} onChange={setDraft} />
       {!localFilter && !snoozed && <SyncStatus loading={refreshing || feed.loading} error={error} updatedAt={feed.updatedAt} />}</div>}>
     <div className="activity-inbox-filters"><div className="segments" role="group" aria-label="To-do status">
       {(Object.keys(filters) as Filter[]).filter(value => direct || value !== 'snoozed').map(value => <button key={value} type="button" aria-pressed={filter === value}
@@ -140,7 +142,7 @@ export function ActivityInbox({ preference, revision, direct, onTodo }: {
             aria-expanded={snoozeTodo?.id === todo.id} disabled={snoozing}
             onClick={() => { setSnoozeError(''); setSnoozeTodo(snoozeTodo?.id === todo.id ? undefined : todo); }}><Clock size={16} aria-hidden="true" /></button>}
         {!snoozed && marks.map(({ key, icon: Icon, label, remove }) => {
-          const pressed = (marked[direct ? activityKey(todo) : todo.id] ?? marked[todo.id])?.[key] !== undefined;
+          const pressed = markFor(todo)?.[key] !== undefined;
           return <button key={key} type="button" className={`icon-button inbox-${key}`} aria-label={label} aria-pressed={pressed}
             title={pressed ? remove : label} onClick={() => toggle(todo, key)}><Icon size={16} aria-hidden="true" /></button>;
         })}

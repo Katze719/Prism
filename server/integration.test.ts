@@ -64,6 +64,7 @@ async function upstream() {
   let nextLink = 1;
   let hideIssueNote = false;
   const member = new Set<Profile>(['owner', 'guest', 'sync']);
+  let projectNotification: { level: string; events?: Record<string, boolean> } = { level: 'custom', events: { new_release: true } };
   let hideProject = false;
   let gitlabUrl = '';
   const mergeFields = { title: 'Review the API', description: 'Updates the pagination protocol.', updated_at: date, state: 'opened',
@@ -159,12 +160,37 @@ async function upstream() {
         return reply(response, matches ? [merge()] : []);
       }
       if (path === '/api/v4/issues') {
-        return reply(response, issues.filter(item => visible(item) && item.state === 'opened' && item.assignees.some(person => person.id === user.id) &&
-          (!url.searchParams.has('search') || item.title.toLowerCase().includes(url.searchParams.get('search')!.toLowerCase()))));
+        const state = url.searchParams.get('state') ?? 'all';
+        const q = url.searchParams.get('search')?.toLowerCase();
+        const iids = url.searchParams.getAll('iids[]');
+        const found = issues.filter(item => visible(item) && (state === 'all' || item.state === state) &&
+          item.assignees.some(person => person.id === user.id) && (!iids.length || iids.includes(String(item.iid))) &&
+          (!q || [item.title, item.description].some(text => text.toLowerCase().includes(q))));
+        const order = url.searchParams.get('order_by');
+        if (order === 'created_at' || order === 'updated_at') {
+          found.sort((a, b) => url.searchParams.get('sort') === 'asc' ?
+            a[order].localeCompare(b[order]) : b[order].localeCompare(a[order]));
+        }
+        return reply(response, found);
       }
       if (path === '/api/v4/projects') {
         const allowed = url.searchParams.has('membership') ? member.has(profile) : profile === 'owner' || profile === 'sync';
         return reply(response, allowed ? projects.filter(project => !hideProject || project.id !== 11) : []);
+      }
+      if (path === '/api/v4/projects/10/notification_settings') {
+        if (profile !== 'owner') return reply(response, {}, 404);
+        if (request.method === 'PUT') {
+          const fields = JSON.parse(await body(request));
+          assert.deepEqual(fields, { level: 'global' });
+          projectNotification = fields;
+        }
+        return reply(response, projectNotification);
+      }
+      if (path === '/api/v4/projects/10' && profile === 'owner') {
+        return reply(response, { ...projects[0], namespace: { kind: 'group', id: group } });
+      }
+      if (path === `/api/v4/groups/${group}/notification_settings` && profile === 'owner') {
+        return reply(response, { level: 'mention' });
       }
       const discussionMatch = path.match(/^\/api\/v4\/projects\/(\d+)\/(issues|merge_requests)\/(\d+)\/discussions(?:\/([\w-]+)(\/notes(?:\/(\d+))?)?)?$/);
       if (discussionMatch) {
@@ -406,6 +432,18 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     const token = await login('owner');
     const guest = await login('guest');
     const outsider = await login('stranger');
+    const notification = '/api/personal/notification-projects/10';
+    const override = (await run(notification, { token })).json();
+    assert.equal(override.own.level, 'custom');
+    const reset = { inherit: true, expectedVersion: override.version };
+    const changeNotification = (payload: object) => run(notification, { method: 'PUT', token, origin: config.appUrl, payload });
+    assert.equal((await changeNotification({ ...reset, event: 'releases', enabled: false })).statusCode, 400);
+    const inherited = await changeNotification(reset);
+    assert.equal(inherited.statusCode, 200, inherited.body);
+    assert.deepEqual(inherited.json().own, { level: 'global' });
+    assert.deepEqual(inherited.json().effective, { level: 'mention' });
+    assert.equal(inherited.json().source, 'Group · engineering');
+    assert.equal((await changeNotification(reset)).statusCode, 409);
     const viewer = (await run('/api/viewer', { token })).json();
     const ownerAvatar = source.gitlabUrl + profiles.owner.avatar_url;
     const guestAvatar = 'https://secure.gravatar.com/avatar/fixture';
@@ -430,6 +468,30 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal(personal.json().counts.issues, 2);
     assert.equal(personal.json().issues[0].assignees[0].avatarUrl, ownerAvatar);
     assert.deepEqual(personal.json().reviews[0].roles, ['Assigned', 'Authored', 'Review requested']);
+    const historicalIssue = source.issues.find(item => item.state === 'closed')!;
+    const previousAssignees = historicalIssue.assignees;
+    historicalIssue.assignees = [profiles.owner];
+    try {
+      const historical = await run('/api/personal/issues?state=closed&q=%233&size=100', { token });
+      assert.equal(historical.statusCode, 200, historical.body);
+      assert.equal(historical.json().items[0].id, historicalIssue.id);
+      const all = await run('/api/personal/issues?state=all&size=100', { token });
+      assert.equal(all.json().items.length, 3);
+      const descriptionMatch = await run('/api/personal/issues?q=burst+throttling&size=100', { token });
+      assert.equal(descriptionMatch.json().items[0].title, 'Plan the API');
+      assert.equal((await run('/api/personal/issues', { token })).json().total, 2);
+    } finally { historicalIssue.assignees = previousAssignees; }
+    const nestedIssue = source.issues.find(item => item.project_id === 11)!;
+    const previousCreated = nestedIssue.created_at;
+    nestedIssue.created_at = new Date(Date.parse(previousCreated) + 1000).toISOString();
+    try {
+      const created = await run('/api/personal/issues?orderBy=created_at', { token });
+      assert.equal(created.statusCode, 200, created.body);
+      assert.equal(created.json().items[0].projectId, 11);
+      const updated = await run('/api/personal/issues?orderBy=updated_at', { token });
+      assert.equal(updated.statusCode, 200, updated.body);
+      assert.equal(updated.json().items[0].projectId, 10);
+    } finally { nestedIssue.created_at = previousCreated; }
     const board = await run('/api/personal/board', { token });
     const boardPage = await run('/api/personal/board?page=1', { token });
     assert.equal(boardPage.statusCode, 200, boardPage.body);
@@ -465,6 +527,13 @@ test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip
     assert.equal(managementData.sync.indexed, true);
     assert.equal(managementData.counts.open, 3);
     assert.equal(managementData.medianDays, 0);
+    const multiFilter = scope + '/issues?state=opened&projects=10,11&assignees=0,1&milestones=0,30';
+    const either = await run(multiFilter + '&anyAssignee=true', { token });
+    assert.equal(either.statusCode, 200, either.body);
+    assert.equal(either.json().items.length, 3);
+    const both = await run(multiFilter + '&anyAssignee=false', { token });
+    assert.equal(both.statusCode, 200, both.body);
+    assert.equal(both.json().items.length, 0);
     assert.equal((await ready(guest)).counts.open, 2);
     assert.equal((await run(scope + '/issues?state=opened', { token: guest })).json().items.some((item: { confidential: boolean }) => item.confidential), false);
     const workspace = (await run(scope + '/workspace', { token })).json<WorkspacePage>();

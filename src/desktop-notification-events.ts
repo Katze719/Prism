@@ -31,6 +31,7 @@ export const desktopEvent = (action: string): DesktopEvent => categories.get(act
 export type DesktopChoices = Partial<Record<DesktopEvent, number>>;
 
 export function subscribedEvent(item: Todo, choices: DesktopChoices, viewerId: number) {
+  if (item.action === 'issue_created') return;
   const primary = desktopEvent(item.action);
   const fallback = item.commentAction && desktopEvent(item.commentAction);
   const created = Date.parse(item.createdAt);

@@ -38,6 +38,9 @@ class FixtureReader extends GitLabReader {
   windows: { kind: WorkRef['kind']; after: number }[] = [];
   doneSince?: number;
   subscribed = false;
+  newIssues: Todo[] = [];
+  unavailableProjects = new Set<number>();
+  issueChecks: { id: number; since: number }[] = [];
 
   protected override async http<T>(): Promise<never> { throw new Error('Unexpected GitLab request'); }
   override async todos(state: Todo['state']) { return state === 'pending' ? this.pending : this.done; }
@@ -55,6 +58,11 @@ class FixtureReader extends GitLabReader {
   override async hasParticipant() { return false; }
   override async workSubscribed() { return this.subscribed; }
   override async discussions(ref: WorkRef) { return this.threads[ref.kind] ?? []; }
+  override async *projectIssueActivity(id: number, _path: string, since: number, until: number) {
+    this.issueChecks.push({ id, since });
+    if (this.unavailableProjects.has(id)) throw new GitLabError(404);
+    yield this.newIssues.filter(item => item.ref?.projectId === id && Date.parse(item.createdAt) >= since && Date.parse(item.createdAt) <= until);
+  }
 }
 
 function memoryCache() {
@@ -123,5 +131,48 @@ test('failed discussions leave their cursor intact while other sources advance a
     assert.ok(next.windows.find(window => window.kind === 'merge_request')!.after > now - 180_000);
     assert.equal(next.doneSince, old);
     assert.deepEqual((await restored.items()).map(item => [item.id, item.state]), [[-10, 'pending'], [11, 'done']]);
+  } finally { restored.stop(); }
+});
+
+test('new issue alerts follow individual projects, overlap polls without duplicating and resume after restart', async () => {
+  const cache = memoryCache();
+  const reader = new FixtureReader();
+  const since = now - 600_000;
+  const follows = { 3: { since, path: 'team/core' } };
+  const alert = (id: number, offset: number, projectId = 3) => todo(id, {
+    action: 'issue_created', createdAt: at(offset), ref: { ...issue, projectId },
+  });
+  reader.pending = [todo(70)];
+  reader.newIssues = [alert(69, -700_000), alert(70, -300_000), alert(71, -40_000), alert(72, -20_000, 4)];
+  const activity = new DesktopActivity(reader, viewer.id, cache);
+  try {
+    await activity.refresh();
+    assert.equal(reader.issueChecks.length, 0);
+    const stop = activity.observe(() => {}, follows);
+    await activity.refresh();
+    await activity.refresh();
+    assert.equal(reader.issueChecks[0].since, since);
+    assert.ok(reader.issueChecks.at(-1)!.since > since);
+    const items = await activity.items();
+    assert.deepEqual(items.map(activityKey), ['issue-created:71', 'todo:70', 'issue-created:70']);
+    assert.equal(subscribedEvent(items[0], { other: since }, viewer.id), undefined);
+    stop();
+  } finally { activity.stop(); }
+
+  const next = new FixtureReader();
+  next.newIssues = [alert(71, -40_000), alert(73, -10_000)];
+  const restored = new DesktopActivity(next, viewer.id, cache);
+  try {
+    const stop = restored.observe(() => {}, follows);
+    await restored.refresh();
+    assert.ok(next.issueChecks[0].since > since);
+    assert.deepEqual((await restored.items()).map(activityKey), ['issue-created:73', 'issue-created:71', 'issue-created:70']);
+    next.unavailableProjects.add(3);
+    await restored.refresh(true);
+    assert.deepEqual(await restored.items(), []);
+    stop();
+    restored.observe(() => {}, {});
+    await restored.refresh();
+    assert.equal(next.issueChecks.length, 2);
   } finally { restored.stop(); }
 });

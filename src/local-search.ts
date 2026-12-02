@@ -7,6 +7,7 @@ import { SearchCatalog, type Candidates, type IndexedDocument, type SearchQuery,
 import type { Discussion, Project, SearchHit, SearchFilters, SearchKind, SearchPage, SearchParent, WorkRef } from './model.ts';
 import { Recent } from './recent.ts';
 import { normalizeSearchText, searchReference, searchSnippet, searchTerms } from './search.ts';
+import { filterSelection, singleSelection } from './workspace-tools.ts';
 
 const minute = 60_000;
 const refreshAfter = 2 * minute;
@@ -27,10 +28,12 @@ type Preview = Awaited<ReturnType<GitLabReader['searchPreview']>>;
 export type SearchUpdates = { signal?: AbortSignal; publish?: (page: SearchPage) => void };
 export type SearchProjects = { projects: Project[]; complete: boolean };
 
-const matchesParent = (item: SearchItem, filters: SearchFilters) =>
-  (!filters.state || item.state === filters.state) &&
+const matchesParent = (item: SearchItem, filters: SearchFilters) => {
+  const states = filterSelection(filters.states, filters.state);
+  return (!states.length || Boolean(item.state && states.includes(item.state))) &&
   (!filters.label || item.labels?.includes(filters.label)) &&
-  (filters.assignee === undefined || (item.assignees ?? (item.assignee ? [item.assignee] : [])).some(person => person.id === filters.assignee));
+    (filters.assignee === undefined || (item.assignees ?? (item.assignee ? [item.assignee] : [])).some(person => person.id === filters.assignee));
+};
 
 function matchesNoteOrParent(author: number | undefined, updated: string, filters: SearchFilters) {
   const timestamp = Date.parse(updated);
@@ -136,11 +139,12 @@ export class LocalSearch {
     const scope = await this.availableProjects();
     const { complete } = scope;
     const group = groupProjects && new Set(groupProjects.map(project => project.id));
-    const projects = scope.projects.filter(project => (!group || group.has(project.id)) && (!filters?.project || filters.project === project.id));
+    const selected = filterSelection(filters?.projects, filters?.project);
+    const projects = scope.projects.filter(project => (!group || group.has(project.id)) && (!selected.length || selected.includes(project.id)));
     signal?.throwIfAborted();
     const offset = (page - 1) * pageSize;
     const byId = new Map(projects.map(project => [project.id, project]));
-    this.native?.prioritizeSearch(filters?.project || filters?.group ? projects : []);
+    this.native?.prioritizeSearch(selected.length || filters?.group ? projects : []);
     const native = await this.native?.search(projects, query, kind, offset, pageSize, filters).catch(() => undefined);
     if (native?.indexed) this.hasNativeResults = true;
     const { items, hasMore } = native ??
@@ -154,7 +158,8 @@ export class LocalSearch {
       indexStage: native?.commentsPending && complete && indexedProjects === projects.length ? 'comments' :
         state === 'indexing' ? 'metadata' : undefined,
     });
-    const scopedPreview = page === 1 && kind !== 'comment' && filters?.project !== undefined && byId.has(filters.project);
+    const project = singleSelection(filters?.projects, filters?.project);
+    const scopedPreview = page === 1 && kind !== 'comment' && project !== undefined && byId.has(project);
     if (!items.length && (canPreview || scopedPreview) && state !== 'ready') {
       try {
         const items = await this.preview(query, kind, byId, signal, preview, scopedPreview ? filters : undefined);
@@ -184,7 +189,7 @@ export class LocalSearch {
       (kind === undefined || kind === parent || kind === 'epic' && parent === 'issue'));
     return Promise.all(selected.map(async parent => {
       try {
-        const scoped = filters?.project;
+        const scoped = singleSelection(filters?.projects, filters?.project);
         let items: (SearchItem & { project_id: number })[];
         if (reference && (scoped || reference.parent === 'merge_request')) {
           items = await this.previewReference(parent, reference.iid, [...(projects?.values() ?? [])], signal);

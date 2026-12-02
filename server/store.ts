@@ -4,6 +4,7 @@ import type { PoolClient } from 'pg';
 import type { ActivityWeek, Filters, Issue, IssueRef, ManagementOverview, Milestone, Person, Workload } from '../src/model.ts';
 import { issueKey, today } from '../src/model.ts';
 import { recentWeeks } from '../src/metrics.ts';
+import { filterSelection } from '../src/workspace-tools.ts';
 import { HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import type { Grant } from './gitlab.ts';
@@ -331,11 +332,18 @@ export class Store {
       args.push(value); where.push(format('$' + args.length));
     };
     if (state) add(parameter => 'i.opened=' + parameter, state === 'opened');
-    if (filters.project !== undefined) add(parameter => 'i.project_id=' + parameter, filters.project);
-    if (filters.assignee === 0) where.push('cardinality(i.assignees)=0');
-    else if (filters.assignee !== undefined) add(parameter => `i.assignees @> ARRAY[${parameter}::bigint]`, filters.assignee);
-    if (filters.milestone === 0) where.push('i.milestone_id IS NULL');
-    else if (filters.milestone !== undefined) add(parameter => 'i.milestone_id=' + parameter, filters.milestone);
+    const projects = filterSelection(filters.projects, filters.project);
+    const assignees = filterSelection(filters.assignees, filters.assignee);
+    const people = assignees.filter(id => id !== 0);
+    const unassigned = assignees.includes(0);
+    const milestones = filterSelection(filters.milestones, filters.milestone);
+    if (projects.length) add(parameter => `i.project_id=ANY(${parameter}::bigint[])`, projects);
+    if (unassigned && !people.length) where.push('cardinality(i.assignees)=0');
+    else if (unassigned && !filters.anyAssignee) where.push('false');
+    else if (people.length && filters.anyAssignee) add(parameter => unassigned ?
+      `(cardinality(i.assignees)=0 OR i.assignees && ${parameter}::bigint[])` : `i.assignees && ${parameter}::bigint[]`, people);
+    else if (people.length) add(parameter => `i.assignees @> ${parameter}::bigint[]`, people);
+    if (milestones.length) add(parameter => `coalesce(i.milestone_id,0)=ANY(${parameter}::bigint[])`, milestones);
     if (filters.label) add(parameter => `i.labels @> ARRAY[${parameter}::text]`, filters.label);
     if (filters.q) {
       const iid = filters.q.match(/^#(\d+)$/)?.[1];

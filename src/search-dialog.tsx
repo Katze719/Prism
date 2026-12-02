@@ -1,44 +1,134 @@
-import { AtSign, Bookmark, ChevronRight, CircleDot, GitPullRequest, Layers3, LoaderCircle, RefreshCw, Search } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { AtSign, Bookmark, ChevronRight, CircleDot, ExternalLink, FolderGit2, GitPullRequest, Layers3, LoaderCircle, RefreshCw, Search } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { api, ApiError, desktopIndexEnabled, isDemo } from './api.ts';
 import { Modal } from './modal.tsx';
-import { Dropdown } from './dropdown.tsx';
+import { Dropdown, FilterDropdown } from './dropdown.tsx';
 import { mapLimit } from './concurrency.ts';
-import type { Group, Project, SavedSearch, SearchFilters, SearchHit, SearchKind, SearchPage, WorkState } from './model.ts';
+import type { Group, Page, Project, SavedSearch, SearchFilters, SearchHit, SearchKind, SearchPage } from './model.ts';
 import { Empty, errorMessage, Notice, Pager } from './ui.tsx';
-import { useResource } from './resource.ts';
+import { useCachedResource, useResource } from './resource.ts';
 import { usePreference } from './workspace-state.ts';
+import { filterSelection, singleSelection } from './workspace-tools.ts';
 
 const types = { issue: 'Issue', merge_request: 'Merge request', comment: 'Comment', epic: 'Epic' };
 const resultTypes = [{ value: '' as const, label: 'All types' }, ...(Object.keys(types) as SearchKind[]).map(value => ({ value, label: types[value] }))];
 const icons = { issue: CircleDot, merge_request: GitPullRequest, comment: AtSign, epic: Layers3 };
+const searchTabs = [
+  { id: 'projects', label: 'Projects', icon: FolderGit2 },
+  { id: 'global', label: 'Global Search', icon: Search },
+] as const;
 
-type SearchSeed = Pick<SavedSearch, 'q' | 'kind' | 'filters'>;
+type ContentSearch = Pick<SavedSearch, 'q' | 'kind' | 'filters'>;
+type SearchScope = (typeof searchTabs)[number]['id'];
+export type SearchSeed = ContentSearch & { scope?: SearchScope };
+const emptySearch: ContentSearch = { q: '', filters: {} };
 
-export function GlobalSearchDialog({ close, onSelect, direct, preference, onAdvanced, onFailedReviews }: {
-  close: () => void; onSelect: (hit: SearchHit) => void; direct?: boolean; preference: string;
-  onAdvanced: (seed: SearchSeed) => void; onFailedReviews: () => void;
+type SearchActions = {
+  onSelect: (hit: SearchHit) => void; preference: string; onFailedReviews: () => void;
+};
+
+export function GlobalSearchDialog({ close, onSelect, ...props }: SearchActions & {
+  close: () => void; direct?: boolean; onAdvanced: (seed: SearchSeed) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   return <Modal title="Search GitLab" width="wide-modal" close={close} initialFocus={input}>
-    <SearchPanel input={input} onSelect={hit => { close(); onSelect(hit); }} direct={direct} preference={preference}
-      onAdvanced={onAdvanced} onFailedReviews={onFailedReviews} />
+    <SearchWorkspace {...props} input={input} onOpenProject={close} onSelect={hit => { close(); onSelect(hit); }} />
   </Modal>;
 }
 
-export function SearchView({ seed, groups, onSelect, preference, onFailedReviews }: {
-  seed: SearchSeed; groups: Group[]; onSelect: (hit: SearchHit) => void; preference: string; onFailedReviews: () => void;
-}) {
-  const input = useRef<HTMLInputElement>(null);
-  return <SearchPanel input={input} seed={seed} groups={groups} onSelect={onSelect} direct preference={preference} onFailedReviews={onFailedReviews} />;
+export function SearchView(props: SearchActions & { seed: SearchSeed; groups: Group[] }) {
+  return <SearchWorkspace {...props} direct />;
 }
 
-function SearchPanel({ input, seed, groups, onSelect, direct, preference, onAdvanced, onFailedReviews }: {
-  input: React.RefObject<HTMLInputElement | null>; seed?: SearchSeed; groups?: Group[];
-  onSelect: (hit: SearchHit) => void; direct?: boolean; preference: string;
-  onAdvanced?: (seed: SearchSeed) => void; onFailedReviews: () => void;
+function SearchWorkspace({ input, seed, groups, onOpenProject, onAdvanced, ...actions }: SearchActions & {
+  input?: React.RefObject<HTMLInputElement | null>; seed?: SearchSeed; groups?: Group[]; direct?: boolean;
+  onOpenProject?: () => void; onAdvanced?: (seed: SearchSeed) => void;
 }) {
-  const [query, setQuery] = useState(seed?.q ?? '');
+  const compact = !seed;
+  const contentSeed = seed?.scope === 'projects' ? emptySearch : seed;
+  const [tab, setTab] = useState<SearchScope>(seed?.scope ?? 'global');
+  const [query, setQuery] = useState(contentSeed?.q ?? '');
+  const [projectQuery, setProjectQuery] = useState(seed?.scope === 'projects' ? seed.q : '');
+  const id = useId();
+  const tabs = useRef<HTMLDivElement>(null);
+  const previousKey = compact ? 'ArrowLeft' : 'ArrowUp';
+  const nextKey = compact ? 'ArrowRight' : 'ArrowDown';
+  return <div className={compact ? 'quick-search' : 'search-workspace'}>
+    <div className={compact ? 'search-tabs' : 'card search-tabs'} ref={tabs} role="tablist" aria-label="Search scope"
+      aria-orientation={compact ? 'horizontal' : 'vertical'}>
+      {searchTabs.map(({ id: scope, label, icon: Icon }, index) => <button key={scope} id={id + '-' + scope} type="button" role="tab"
+        aria-selected={tab === scope} aria-controls={id + '-' + scope + '-panel'} tabIndex={tab === scope ? 0 : -1}
+        onClick={() => setTab(scope)} onKeyDown={event => {
+          let next: number;
+          switch (event.key) {
+            case 'Home': next = 0; break;
+            case 'End': next = searchTabs.length - 1; break;
+            case previousKey: next = (index + searchTabs.length - 1) % searchTabs.length; break;
+            case nextKey: next = (index + 1) % searchTabs.length; break;
+            default: return;
+          }
+          event.preventDefault();
+          setTab(searchTabs[next].id);
+          tabs.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+        }}><Icon size={16} aria-hidden="true" />{label}</button>)}
+    </div>
+    <div role="tabpanel" id={id + '-projects-panel'} aria-labelledby={id + '-projects'} hidden={tab !== 'projects'}>
+      <ProjectSearch visible={tab === 'projects'} compact={compact} draft={compact ? query : projectQuery}
+        onChange={compact ? setQuery : setProjectQuery} onOpen={onOpenProject} onAdvanced={onAdvanced} />
+    </div>
+    <div role="tabpanel" id={id + '-global-panel'} aria-labelledby={id + '-global'} hidden={tab !== 'global'}>
+      <SearchPanel {...actions} input={input} seed={contentSeed} groups={groups} visible={tab === 'global'} query={query}
+        onChange={setQuery} onAdvanced={onAdvanced} />
+    </div>
+  </div>;
+}
+
+function ProjectSearch({ visible, compact, draft, onChange, onOpen, onAdvanced }: {
+  visible: boolean; compact: boolean; draft: string; onChange: (value: string) => void;
+  onOpen?: () => void; onAdvanced?: (seed: SearchSeed) => void;
+}) {
+  const [{ q, page }, setQuery] = useState(() => ({ q: draft.trim(), page: 1 }));
+  const text = draft.trim();
+  const pending = text !== q;
+  useEffect(() => {
+    if (!visible || !pending) return;
+    const timer = setTimeout(() => setQuery({ q: text, page: 1 }), 200);
+    return () => clearTimeout(timer);
+  }, [visible, text, pending]);
+  const projects = useCachedResource<Page<Project & { url: string }>>(`project-search:${page}:${q}`, (_, signal) => api.findProjects(q, page, signal),
+    { enabled: visible && !pending });
+  const result = pending ? undefined : projects.data;
+  const error = pending ? undefined : projects.error;
+  return <div className={compact ? 'modal-body project-search' : 'card advanced-search project-search'}>
+    <label className="search-input"><Search size={17} aria-hidden="true" />
+      <input type="search" aria-label="Search GitLab projects" placeholder="Search by project name, slug, or ID" maxLength={200}
+        value={draft} onChange={event => onChange(event.target.value)} />
+    </label>
+    {onAdvanced && desktopIndexEnabled() && <button className="text-link" type="button"
+      onClick={() => onAdvanced({ scope: 'projects', q: text, filters: {} })}>Show all results</button>}
+    {error && <Notice error action={<button className="button small-button" type="button" onClick={projects.reload}>Retry</button>}>{error}</Notice>}
+    {!result && !error && <p className="loading-inline" role="status"><LoaderCircle size={15} />{text ? 'Searching projects…' : 'Loading projects…'}</p>}
+    {result && !result.items.length && <Empty icon={FolderGit2} title={text ? 'No matching projects' : 'No projects found'} />}
+    {result && result.items.length > 0 && <ul className="search-results" key={page}>
+      {result.items.map(project => {
+        const label = <><FolderGit2 size={16} aria-hidden="true" /><span><strong>{project.name}</strong>
+          <small>{project.path} · #{project.id}</small></span></>;
+        return <li key={project.id}>{project.url
+          ? <button type="button" title="Open in GitLab" onClick={() => { onOpen?.(); void api.open(project.url); }}>
+            {label}<ExternalLink size={14} aria-hidden="true" />
+          </button>
+          : <div className="search-project-entry">{label}</div>}</li>;
+      })}
+    </ul>}
+    {result && <Pager page={page} data={result} onPage={next => setQuery({ q, page: next })} />}
+  </div>;
+}
+
+function SearchPanel({ input, seed, groups, onSelect, direct, visible, query, onChange, preference, onAdvanced, onFailedReviews }: SearchActions & {
+  input?: React.RefObject<HTMLInputElement | null>; seed?: ContentSearch; groups?: Group[];
+  direct?: boolean; visible: boolean; query: string; onChange: (value: string) => void;
+  onAdvanced?: (seed: SearchSeed) => void;
+}) {
   const [kind, setKind] = useState<SearchKind | undefined>(seed?.kind);
   const [filters, setFilters] = useState<SearchFilters>(seed?.filters ?? {});
   const [saved, setSaved] = usePreference<SavedSearch[]>(preference + ':searches', []);
@@ -52,7 +142,8 @@ function SearchPanel({ input, seed, groups, onSelect, direct, preference, onAdva
     lookups.current = {};
   };
   useEffect(() => stopLookups, []);
-  const projects = useResource<Project[]>(`search-projects:${filters.group}`, publish => api.directProjects(filters.group ?? 0, publish), Boolean(seed));
+  const projects = useResource<Project[]>(`search-projects:${filters.group}`, publish => api.directProjects(filters.group ?? 0, publish), visible && Boolean(seed));
+  const pinnedProject = singleSelection(filters.projects, filters.project);
   const pinned = useResource<Project[]>(`pinned-projects:${pins.join(',')}`, async (_, signal) => {
     const checked = await mapLimit(pins, 3, async id => {
       try { return await api.directProject(id, signal); }
@@ -62,7 +153,7 @@ function SearchPanel({ input, seed, groups, onSelect, direct, preference, onAdva
       }
     });
     return checked.filter(project => project !== undefined);
-  }, Boolean(direct && pins.length && desktopIndexEnabled()));
+  }, Boolean(visible && direct && pins.length && desktopIndexEnabled()));
   const change = (patch: Partial<SearchFilters>) => { setFilters(current => ({...current, ...patch})); setPage(1); };
   const filterDescription = JSON.stringify(filters);
   const active = (q: string) => q.length >= 2 || Boolean(seed && (kind || Object.values(filters).some(value => value !== undefined)));
@@ -72,9 +163,9 @@ function SearchPanel({ input, seed, groups, onSelect, direct, preference, onAdva
     setSaved([...saved.filter(item => item.name !== name), { id: crypto.randomUUID(), name, q: query.trim(), kind, filters }]);
     setSaveName('');
   };
-  const openSaved = (item: SearchSeed) => {
+  const openSaved = (item: ContentSearch) => {
     if (onAdvanced) onAdvanced(item);
-    else { stopLookups(); setPersonError(''); setQuery(item.q); setKind(item.kind); setFilters(item.filters); setPage(1); }
+    else { stopLookups(); setPersonError(''); onChange(item.q); setKind(item.kind); setFilters(item.filters); setPage(1); }
   };
   const resolvePerson = async (field: 'author' | 'assignee', value: string) => {
     lookups.current[field]?.abort();
@@ -92,13 +183,15 @@ function SearchPanel({ input, seed, groups, onSelect, direct, preference, onAdva
       } else setPersonError('GitLab user not found.');
     } catch (error) { if (!controller.signal.aborted) setPersonError(errorMessage(error)); }
   };
-  const [page, setPage] = useState(1);
+  const [pagination, setPagination] = useState({ query, page: 1 });
+  const page = pagination.query === query ? pagination.page : 1;
+  const setPage = (next: number) => setPagination({ query, page: next });
   const [retry, setRetry] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState('');
   const [response, setResponse] = useState<{ key: string; data?: SearchPage; error?: string }>();
   const q = query.trim();
-  const enabled = active(q);
+  const enabled = visible && active(q);
   const key = JSON.stringify([q, kind, page, retry, filterDescription]);
   useEffect(() => {
     if (!enabled) return;
@@ -132,7 +225,7 @@ function SearchPanel({ input, seed, groups, onSelect, direct, preference, onAdva
   return <div className={seed ? "card advanced-search" : "modal-body"}>
     <div className="search-controls">
       <label className="search-input"><Search size={17} /><input ref={input} placeholder="Search GitLab content" aria-label="Search GitLab content" maxLength={200}
-        value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} /></label>
+        value={query} onChange={event => { onChange(event.target.value); setPage(1); }} /></label>
       <Dropdown label="Result type" value={kind ?? ''} options={resultTypes}
         onChange={value => { setKind(value || undefined); setPage(1); }} />
       {!isDemo && <button className="icon-button border" type="button" aria-label="Refresh search index" title="Refresh search index"
@@ -140,19 +233,20 @@ function SearchPanel({ input, seed, groups, onSelect, direct, preference, onAdva
     </div>
     {onAdvanced && desktopIndexEnabled() && <button className="text-link" type="button" onClick={() => onAdvanced({ q, kind, filters })}>Show all results</button>}
     {seed && <div className="search-filters">
-      <Dropdown searchable label="Group" value={filters.group ?? ''} options={[{ value: '', label: 'All groups' },
+      <Dropdown label="Group" value={filters.group ?? ''} options={[{ value: '', label: 'All groups' },
         ...(groups ?? []).filter(group => group.id !== 0).map(group => ({ value: group.id, label: group.name }))]}
-        onChange={value => change({ group: value || undefined, project: undefined })} />
-      <Dropdown searchable label="Project" value={filters.project ?? ''} options={[{ value: '', label: 'All projects' },
-        ...(projects.data ?? []).map(project => ({ value: project.id, label: project.path }))]}
-        onChange={value => change({ project: value || undefined })} />
-      {filters.project && <button type="button" className="button" onClick={() =>
-        setPins(pins.includes(filters.project!) ? pins.filter(id => id !== filters.project) : [...pins, filters.project!])}>
-        <Bookmark size={15} />{pins.includes(filters.project) ? 'Unpin project' : 'Pin project'}
+        onChange={value => change({ group: value || undefined, project: undefined, projects: undefined })} />
+      <FilterDropdown label="Project" placeholder="All projects" selected={filterSelection(filters.projects, filters.project)}
+        options={(projects.data ?? []).map(project => ({ value: project.id, label: project.path }))}
+        onChange={projects => change({ project: undefined, projects: projects.length ? projects : undefined })} />
+      {pinnedProject && <button type="button" className="button" onClick={() =>
+        setPins(pins.includes(pinnedProject) ? pins.filter(id => id !== pinnedProject) : [...pins, pinnedProject])}>
+        <Bookmark size={15} />{pins.includes(pinnedProject) ? 'Unpin project' : 'Pin project'}
       </button>}
-      <Dropdown label="Status" value={filters.state ?? ''} options={[{ value: '', label: 'All statuses' },
-        ...(['opened', 'closed', 'merged', 'locked'] as const).map(value => ({ value, label: value }))]}
-        onChange={value => change({ state: (value || undefined) as WorkState | undefined })} />
+      <FilterDropdown label="Status" placeholder="All statuses" selected={filterSelection(filters.states, filters.state)}
+        options={[{ value: 'opened', label: 'Open' }, { value: 'closed', label: 'Closed' },
+          { value: 'merged', label: 'Merged' }, { value: 'locked', label: 'Locked' }]}
+        onChange={states => change({ state: undefined, states: states.length ? states : undefined })} />
       <PersonFilter label="Author" id={filters.author} username={people.author?.id === filters.author ? people.author?.username : undefined} onResolve={value => void resolvePerson('author', value)} />
       <PersonFilter label="Assignee" id={filters.assignee} username={people.assignee?.id === filters.assignee ? people.assignee?.username : undefined} onResolve={value => void resolvePerson('assignee', value)} />
       <label>Label<input value={filters.label ?? ''} onChange={event => change({ label: event.target.value || undefined })} /></label>

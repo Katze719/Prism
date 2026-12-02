@@ -4,16 +4,16 @@ import type { ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { api, desktop } from './api.ts';
-import type { ActivitySnapshot } from './desktop-activity.ts';
+import type { ActivitySnapshot, FollowedIssueProjects } from './desktop-activity.ts';
 import { desktopEventKeys, desktopEvents, newDesktopTodos, subscribedEvent } from './desktop-notification-events.ts';
 import type { DesktopChoices, DesktopEvent } from './desktop-notification-events.ts';
 import { activityKey, todoPage } from './model.ts';
-import type { WorkRef, Todo } from './model.ts';
+import type { Project, WorkRef, Todo } from './model.ts';
 import { useCachedResource } from './resource.ts';
 import { Card, errorMessage, Notice } from './ui.tsx';
 import { usePreference } from './workspace-state.ts';
 
-type InboxItem = Pick<Todo, 'id' | 'createdAt' | 'noteId'> & { author?: Todo['author'] };
+type InboxItem = Pick<Todo, 'id' | 'createdAt' | 'noteId'> & Partial<Pick<Todo, 'author' | 'action'>>;
 type InboxReadState = { readThrough: number; opened: Record<string, true> };
 type Destination = { ref?: WorkRef; noteId?: number; todo?: InboxItem };
 type Settings = { enabled: boolean; choices: DesktopChoices };
@@ -22,6 +22,7 @@ type Controls = {
   settings: Settings; save: (settings: Settings) => void; error: string; unread: boolean; readInbox: () => void;
   isUnread: (todo: InboxItem) => boolean; readTodo: (todo: InboxItem) => void; readAllTodos: () => void;
   activity: ActivitySnapshot; refreshActivity: () => Promise<void>; direct: boolean;
+  followedIssueProjects: FollowedIssueProjects; followProjectIssues: (project: Project, enabled: boolean) => void;
 };
 const Context = createContext<Controls | undefined>(undefined);
 const defaults: Settings = { enabled: false, choices: { assignments: 0, mentions: 0, reviewRequests: 0 } };
@@ -39,6 +40,7 @@ export function DesktopNotificationProvider({ account, viewerId, direct, connect
   const [settings, saveSettings] = usePreference(key, defaults);
   const [notificationProgress, saveProgress] = usePreference<Progress>(key + ':progress', { checked: 0, seen: {} });
   const [inboxRead, saveInboxRead] = usePreference<InboxReadState>(account + ':inbox-read', { readThrough: Date.now(), opened: {} });
+  const [followedIssueProjects, saveFollowedIssueProjects] = usePreference<FollowedIssueProjects>(account + ':followed-issue-projects', {});
   const [error, setError] = useState('');
   const [activity, setActivity] = useState<ActivitySnapshot>({ loading: true });
   const activityItems = useRef(activity.data);
@@ -55,7 +57,7 @@ export function DesktopNotificationProvider({ account, viewerId, direct, connect
   storeInboxRead.current = saveInboxRead;
   const persistInbox = useCallback((value: InboxReadState) => { inbox.current = value; storeInboxRead.current(value); }, []);
   const isUnread = useCallback((todo: InboxItem) => Date.parse(todo.createdAt) > inbox.current.readThrough &&
-    !inbox.current.opened[todo.id] && (!direct || todo.author?.id !== viewerId && !inbox.current.opened[activityKey(todo)] &&
+    (todo.action === 'issue_created' || !inbox.current.opened[todo.id]) && (!direct || todo.author?.id !== viewerId && !inbox.current.opened[activityKey(todo)] &&
       !(todo.noteId && inbox.current.opened[-todo.noteId])), [direct, viewerId]);
   const readTodo = useCallback((todo: InboxItem) => {
     if (isUnread(todo)) persistInbox({ ...inbox.current, opened: { ...inbox.current.opened, [direct ? activityKey(todo) : todo.id]: true as const } });
@@ -94,7 +96,7 @@ export function DesktopNotificationProvider({ account, viewerId, direct, connect
       try {
         const unsubscribe = await api.observeDirectActivity(snapshot => {
           if (active) startTransition(() => setActivity(snapshot));
-        });
+        }, followedIssueProjects);
         if (active) stop = unsubscribe;
         else unsubscribe();
       } catch (value) {
@@ -107,7 +109,7 @@ export function DesktopNotificationProvider({ account, viewerId, direct, connect
     window.addEventListener('online', reconnect);
     void observe();
     return () => { active = false; stop?.(); clearTimeout(retry); window.removeEventListener('online', reconnect); };
-  }, [direct, connectionVersion, refreshActivity]);
+  }, [direct, connectionVersion, refreshActivity, followedIssueProjects]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -175,9 +177,15 @@ export function DesktopNotificationProvider({ account, viewerId, direct, connect
   }, [watching, direct, account, viewerId, connectionVersion, persist, isUnread]);
 
   const save = (value: Settings) => { current.current = value; saveSettings(value); setError(''); };
+  const followProjectIssues = ({ id, path }: Project, enabled: boolean) => {
+    const next = { ...followedIssueProjects };
+    if (enabled) next[id] ??= { since: Date.now(), path };
+    else delete next[id];
+    saveFollowedIssueProjects(next);
+  };
   const unread = direct ? activity.data?.some(isUnread) === true : notificationProgress.unread === true;
   return <Context.Provider value={{ settings, save, error, unread, readInbox, isUnread, readTodo, readAllTodos,
-    activity, refreshActivity, direct }}>{children}</Context.Provider>;
+    activity, refreshActivity, direct, followedIssueProjects, followProjectIssues }}>{children}</Context.Provider>;
 }
 
 export function useInboxActivity() {
@@ -192,7 +200,7 @@ export function useActivityFeed(state: Todo['state'] | 'all', page: number, quer
   const legacy = useCachedResource(`personal-inbox:${state}:${page}:${query}`, () => api.todos('inbox', state, page, query),
     { enabled: enabled && !direct, refreshInterval: 30_000, revision });
   const data = useMemo(() => enabled && activity.data ? todoPage(activity.data.filter(item =>
-    (state === 'all' || item.state === state) && (!visible || visible(item))), page, false, query) : undefined,
+    (state === 'all' || item.action !== 'issue_created' && item.state === state) && (!visible || visible(item))), page, false, query) : undefined,
     [activity.data, enabled, state, page, query, visible]);
   return direct ? { ...activity, data, reload: refreshActivity } : legacy;
 }

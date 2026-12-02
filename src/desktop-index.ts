@@ -7,7 +7,7 @@ import type { Candidates } from './local-search-index.ts';
 import { recentWeeks } from './metrics.ts';
 import type { Filters, Issue, ManagementOverview, Page, Project, SearchFilters, SearchKind, SearchParent, WorkRef } from './model.ts';
 import { normalizeSearchText, searchReference, searchTerms } from './search.ts';
-import type { WorkspacePlanning } from './workspace-tools.ts';
+import { filterSelection, type WorkspacePlanning } from './workspace-tools.ts';
 
 const changeInterval = 120_000;
 const idleInterval = 15 * 60_000;
@@ -131,7 +131,8 @@ export class DesktopIndex {
     const status = this.status(scoped);
     const { items, hasMore } = await this.query<Page<Issue>>({
       action: 'workspace', projects: ids(scoped), verified: this.verifiedIds(scoped), filters,
-      plan: plan && { ...plan.filters, mode: plan.mode, completedSince: plan.completedSince, recent: plan.recent, lane: plan.lane, includeEpics: plan.mode !== 'all' },
+      plan: plan && { ...plan.filters, team: plan.filters.teams ? undefined : plan.filters.team,
+        mode: plan.mode, completedSince: plan.completedSince, recent: plan.recent, lane: plan.lane, includeEpics: plan.mode !== 'all' },
       offset: (Math.max(1, page) - 1) * 25, size: 25,
     });
     return { page: { items, hasMore, total: null, partial: status.state !== 'ready' }, sync: status };
@@ -154,7 +155,8 @@ export class DesktopIndex {
   }
 
   private scope(projects: Project[], filters: Filters) {
-    return filters.project ? projects.filter(item => item.id === filters.project) : projects;
+    const selected = filterSelection(filters.projects, filters.project);
+    return selected.length ? projects.filter(project => selected.includes(project.id)) : projects;
   }
 
   private verifiedIds(projects: Project[]) {

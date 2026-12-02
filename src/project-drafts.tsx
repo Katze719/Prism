@@ -51,38 +51,39 @@ function DraftEditor({ initial, projects, epics, draftEpics, group, base, ai, cl
       {error && <Notice error>{error}</Notice>}
       {options.error && <Notice>{options.error}</Notice>}
       <div className="workspace-fields">
-        <label>Project<select value={draft.projectId} disabled={Boolean(draft.existing || draft.attempted)} onChange={event => set({
-          projectId: Number(event.target.value), assigneeIds: undefined, milestoneId: undefined, milestoneTitle: undefined, labels: undefined,
-        })}>{projects.map(project => <option key={project.id} value={project.id}>{projectTitle(project, projects)}</option>)}</select></label>
-        <label>Type<select value={draft.epic ? 'epic' : 'issue'} disabled={Boolean(draft.existing || draft.attempted)} onChange={event => set({ epic: event.target.value === 'epic', epicRef: null, epicDraftId: undefined, startDate: null })}>
-          <option value="issue">Issue</option><option value="epic">Epic</option></select></label>
+        <label>Project<Dropdown label="Project" value={draft.projectId} disabled={Boolean(draft.existing || draft.attempted)}
+          options={projects.map(project => ({ value: project.id, label: projectTitle(project, projects) }))}
+          onChange={projectId => set({ projectId, assigneeIds: undefined, milestoneId: undefined, milestoneTitle: undefined, labels: undefined })} /></label>
+        <label>Type<Dropdown label="Type" value={draft.epic ? 'epic' : 'issue'} disabled={Boolean(draft.existing || draft.attempted)}
+          options={[{ value: 'issue', label: 'Issue' }, { value: 'epic', label: 'Epic' }]}
+          onChange={type => set({ epic: type === 'epic', epicRef: null, epicDraftId: undefined, startDate: null })} /></label>
       </div>
       <label className="workspace-field">Title<input required maxLength={255} value={draft.title} onChange={event => set({ title: event.target.value })} /></label>
       <MarkdownEditor label="Description" value={draft.description} onChange={description => set({ description })} base={base} />
       <div className="workspace-fields">
-        <label>Assignee<select multiple size={3} value={(draft.assigneeIds ?? []).map(String)} onChange={event =>
-          set({ assigneeIds: [...event.currentTarget.selectedOptions].map(option => Number(option.value)) })}>
-          {options.data?.people.map(person => <option value={person.id} key={person.id}>{person.name}</option>)}
-        </select></label>
-        <label>Labels<select multiple size={3} value={draft.labels ?? []} onChange={event => set({ labels: [...event.currentTarget.selectedOptions].map(option => option.value) })}>
-          {options.data?.labels.map(label => <option key={label.name} value={label.name}>{label.name}</option>)}
-        </select></label>
-        <label>Milestone<select value={draft.milestoneId ?? ''} onChange={event => set({ milestoneId: Number(event.target.value) || null, milestoneTitle: undefined })}>
-          <option value="">No milestone</option>
-          {options.data?.milestones.map(milestone => <option key={milestone.id} value={milestone.id}>{milestone.title}</option>)}
-        </select></label>
+        <label>Assignees<Dropdown label="Assignees" selectedValues={draft.assigneeIds ?? []} value={undefined} placeholder="Select assignees…"
+          options={(options.data?.people ?? []).map(person => ({ value: person.id, label: person.name, detail: '@' + person.username }))}
+          onChange={id => set({ assigneeIds: draft.assigneeIds?.includes(id) ? draft.assigneeIds.filter(person => person !== id) :
+            [...(draft.assigneeIds ?? []), id] })} /></label>
+        <label>Labels<Dropdown label="Labels" selectedValues={draft.labels ?? []} value={undefined} placeholder="Select labels…"
+          options={(options.data?.labels ?? []).map(label => ({ value: label.name, label: label.name }))}
+          onChange={name => set({ labels: draft.labels?.includes(name) ? draft.labels.filter(label => label !== name) :
+            [...(draft.labels ?? []), name] })} /></label>
+        <label>Milestone<Dropdown label="Milestone" value={draft.milestoneId ?? ''}
+          options={[{ value: '', label: 'No milestone' }, ...(options.data?.milestones ?? []).map(item => ({ value: item.id, label: item.title }))]}
+          onChange={milestone => set({ milestoneId: milestone || null, milestoneTitle: undefined })} /></label>
         <label>Estimate<input value={estimate} placeholder="e.g. 3h" onChange={event => setEstimate(event.target.value)} /></label>
         {draft.epic && <label>Start date<input type="date" value={draft.startDate ?? ''} onChange={event => set({ startDate: event.target.value || null })} /></label>}
         <label>Due date<input type="date" value={draft.dueDate ?? ''} onChange={event => set({ dueDate: event.target.value || null })} /></label>
       </div>
-      {!draft.epic && <label className="workspace-field">Epic<select value={draft.epicDraftId ? 'draft:' + draft.epicDraftId : draft.epicRef ? issueKey(draft.epicRef) : ''} onChange={event => {
-        const value = event.target.value;
+      {!draft.epic && <label className="workspace-field">Epic<Dropdown label="Epic"
+        value={draft.epicDraftId ? 'draft:' + draft.epicDraftId : draft.epicRef ? issueKey(draft.epicRef) : ''}
+        options={[{ value: '', label: 'No epic selected' }, ...epics.filter(item => item.epic).map(epic =>
+          ({ value: issueKey(epic), label: `${epic.project} · ${epic.title}` })), ...draftEpics.filter(item => item.id !== draft.id).map(epic =>
+          ({ value: 'draft:' + epic.id, label: `${epic.title} · Draft` }))]} onChange={value => {
         const parent = epics.find(issue => issueKey(issue) === value);
         set({ epicRef: parent ? { projectId: parent.projectId, iid: parent.iid } : null, epicDraftId: value.startsWith('draft:') ? value.slice(6) : undefined });
-      }}><option value="">No epic selected</option>{epics.filter(item => item.epic).map(epic =>
-        <option key={issueKey(epic)} value={issueKey(epic)}>{epic.project} · {epic.title}</option>)}
-        {draftEpics.filter(item => item.id !== draft.id).map(epic => <option key={epic.id} value={'draft:' + epic.id}>{epic.title} · Draft</option>)}
-      </select></label>}
+      }} /></label>}
       {ai && <div className="workspace-inline">
         <button className="button" type="button" disabled={thinking || !draft.title && !draft.description} onClick={() => void useAI('title')}>Suggest title with AI</button>
         <button className="button" type="button" disabled={thinking || !draft.title && !draft.description} onClick={() => void useAI('duplicates')}>Check for duplicates with AI</button>

@@ -7,6 +7,7 @@ import { Recent } from '../src/recent.ts';
 import { mapLimit } from '../src/concurrency.ts';
 import { changeIssue, createDraftIssue } from '../src/workspace-writes.ts';
 import type { IssueDraft, IssueChange, IssueChangeResult } from '../src/workspace-tools.ts';
+import { filterSelection } from '../src/workspace-tools.ts';
 import { HttpError } from './config.ts';
 import type { Config } from './config.ts';
 import { GitLab, GitLabError, glKey } from './gitlab.ts';
@@ -137,7 +138,8 @@ export class Management {
 
   async issues(id: number, user: Person, gitlab: GitLab, filters: Filters, state: 'opened' | 'closed' | undefined, page: number) {
     const { scope, parts, sync } = await this.index(id, user, gitlab);
-    if (filters.project && filters.project > 0 && !scope.projects.some(project => project.id === filters.project)) {
+    const projects = filterSelection(filters.projects, filters.project);
+    if (projects.length && !scope.projects.some(project => projects.includes(project.id))) {
       return { ...pageOf<Issue>([], page), sync };
     }
     if (!parts.length && state === 'opened' && !Object.keys(filters).length) {

@@ -7,11 +7,14 @@ const WORKSET: &str = "WITH selected AS (
     WHERE issue IS NOT NULL
       AND project IN (SELECT value FROM json_each(?1))
       AND (json_extract(issue,'$.confidential')=0 OR project IN (SELECT value FROM json_each(?2)))
-      AND (?3 IS NULL OR project=?3)
+      AND (json_array_length(?3)=0 OR project IN (SELECT value FROM json_each(?3)))
       AND (?4 IS NULL OR json_extract(issue,'$.state')=?4)
-      AND (?5 IS NULL OR (?5=0 AND json_array_length(issue,'$.assignees')=0)
-           OR EXISTS(SELECT 1 FROM json_each(issue,'$.assignees') WHERE value->>'id'=?5))
-      AND (?6 IS NULL OR coalesce(json_extract(issue,'$.milestone.id'),0)=?6)
+      AND (json_array_length(?5,'$.ids')=0 OR (
+           SELECT count(*) FROM json_each(?5,'$.ids') AS requested
+           WHERE (requested.value=0 AND json_array_length(issue,'$.assignees')=0)
+               OR EXISTS(SELECT 1 FROM json_each(issue,'$.assignees') WHERE value->>'id'=requested.value)
+      ) >= CASE WHEN ?5->>'$.any' THEN 1 ELSE json_array_length(?5,'$.ids') END)
+      AND (json_array_length(?6)=0 OR coalesce(issue->>'$.milestone.id',0) IN (SELECT value FROM json_each(?6)))
       AND (?7 IS NULL OR EXISTS(SELECT 1 FROM json_each(issue,'$.labels') WHERE value=?7))
       AND (?8 IS NULL OR (?9 AND ('#'||iid)=?8) OR (NOT ?9 AND (
            instr(prism_lower(json_extract(issue,'$.title')),?8)>0
@@ -26,10 +29,14 @@ const PLANNING: &str = "
         OR (?15 AND EXISTS(SELECT 1 FROM json_each(issue,'$.labels') WHERE prism_lower(value) IN (SELECT value FROM json_each(?14))))
         OR (NOT ?15 AND NOT EXISTS(SELECT 1 FROM json_each(?14) AS requested
             WHERE NOT EXISTS(SELECT 1 FROM json_each(issue,'$.labels') WHERE prism_lower(value)=requested.value))))
+    AND (json_array_length(?22,'$.states')=0 OR issue->>'$.state' IN (SELECT value FROM json_each(?22,'$.states')))
+    AND (json_array_length(?22,'$.teams')=0 OR (instr(issue->>'$.milestone.title','|')>0
+        AND trim(substr(issue->>'$.milestone.title',1,instr(issue->>'$.milestone.title','|')-1)) IN (SELECT value FROM json_each(?22,'$.teams'))))
     AND CASE ?16
         WHEN 'assign' THEN issue->>'$.state'='opened' AND json_array_length(issue,'$.assignees')=0
         WHEN 'milestone' THEN issue->>'$.state'='opened' AND issue->>'$.milestone.id' IS NULL
-        WHEN 'time' THEN json_array_length(issue,'$.assignees')>0 AND (?4 IS NOT NULL OR issue->>'$.state'='opened')
+        WHEN 'time' THEN json_array_length(issue,'$.assignees')>0
+            AND (?4 IS NOT NULL OR json_array_length(?22,'$.states')>0 OR issue->>'$.state'='opened')
             AND coalesce(issue->>'$.time.estimate',0)=0
         WHEN 'complete' THEN issue->>'$.state'='closed' AND (
             NOT EXISTS(SELECT 1 FROM json_each(issue,'$.labels') WHERE prism_lower(value)='completed')
@@ -59,6 +66,27 @@ fn input(filters: &Filters) -> (Option<String>, bool) {
     (text, reference)
 }
 
+fn selections(filters: &Filters) -> (Value, Value, Value) {
+    (
+        json!(
+            filters
+                .projects
+                .as_deref()
+                .unwrap_or(filters.project.as_slice())
+        ),
+        json!({
+            "ids": filters.assignees.as_deref().unwrap_or(filters.assignee.as_slice()),
+            "any": filters.any_assignee,
+        }),
+        json!(
+            filters
+                .milestones
+                .as_deref()
+                .unwrap_or(filters.milestone.as_slice())
+        ),
+    )
+}
+
 impl Index {
     pub(super) fn workspace(
         &self,
@@ -73,6 +101,7 @@ impl Index {
             return Err("Invalid workspace page.".into());
         }
         let (q, reference) = input(filters);
+        let (project_ids, assignee_ids, milestone_ids) = selections(filters);
         let mut sql = self.db.prepare_cached(&format!(
             "{WORKSET} SELECT issue FROM selected WHERE TRUE {PLANNING}
             ORDER BY updated DESC, project, iid LIMIT ?19 OFFSET ?20"
@@ -89,15 +118,19 @@ impl Index {
         let recent = plan
             .map(|value| value.recent.as_slice())
             .unwrap_or_default();
+        let plan_choices = json!({
+            "teams": plan.map(|value| value.teams.as_slice()).unwrap_or_default(),
+            "states": plan.map(|value| value.states.as_slice()).unwrap_or_default(),
+        });
         let mut items = rows(
             &mut sql,
             params![
                 json!(projects),
                 json!(verified),
-                filters.project,
+                project_ids,
                 filters.state,
-                filters.assignee,
-                filters.milestone,
+                assignee_ids,
+                milestone_ids,
                 filters.label,
                 q,
                 reference,
@@ -112,7 +145,8 @@ impl Index {
                 plan.and_then(|value| value.completed_since.as_deref()),
                 u16::from(size).saturating_add(1),
                 offset,
-                plan.and_then(|value| value.lane.as_deref())
+                plan.and_then(|value| value.lane.as_deref()),
+                plan_choices
             ],
             |row| row.get::<_, Value>(0),
         )?;
@@ -131,15 +165,16 @@ impl Index {
         today: &str,
     ) -> StoreResult<Value> {
         let (q, reference) = input(filters);
+        let (project_ids, assignee_ids, milestone_ids) = selections(filters);
         let scope = json!(projects);
         let private = json!(verified);
         let args = params![
             scope,
             private,
-            filters.project,
+            project_ids,
             filters.state,
-            filters.assignee,
-            filters.milestone,
+            assignee_ids,
+            milestone_ids,
             filters.label,
             q,
             reference,
@@ -151,7 +186,7 @@ impl Index {
             count(*) FILTER (WHERE issue->>'$.state'='opened' AND issue->>'$.dueDate'<?12),
             count(*) FILTER (WHERE issue->>'$.state'='opened' AND json_array_length(issue,'$.assignees')=0),
             count(*) FILTER (WHERE issue->>'$.state'='closed') FROM selected"))?.query_row(
-            params![scope, private, filters.project, filters.state, filters.assignee, filters.milestone, filters.label, q, reference, false, false, today],
+            params![scope, private, project_ids, filters.state, assignee_ids, milestone_ids, filters.label, q, reference, false, false, today],
             |row| Ok(json!({"open": row.get::<_, u32>(0)?, "overdue": row.get::<_, u32>(1)?,
                 "unassigned": row.get::<_, u32>(2)?, "closed": row.get::<_, u32>(3)?})))?;
         let workload = rows(
@@ -165,10 +200,10 @@ impl Index {
             params![
                 scope,
                 private,
-                filters.project,
+                project_ids,
                 filters.state,
-                filters.assignee,
-                filters.milestone,
+                assignee_ids,
+                milestone_ids,
                 filters.label,
                 q,
                 reference,
@@ -199,14 +234,14 @@ impl Index {
             UNION ALL SELECT date(substr(issue->>'$.closedAt',1,10),'weekday 0','-6 days'),0,1 FROM selected
             WHERE issue->>'$.state'='closed' AND issue->>'$.closedAt'>=?12)
             SELECT week,sum(opened),sum(closed) FROM activity WHERE week IS NOT NULL GROUP BY week"))?,
-            params![scope, private, filters.project, filters.state, filters.assignee, filters.milestone, filters.label, q, reference, false, false, from],
+            params![scope, private, project_ids, filters.state, assignee_ids, milestone_ids, filters.label, q, reference, false, false, from],
             |row| Ok(json!({"week":row.get::<_, String>(0)?, "opened":row.get::<_, u32>(1)?, "closed":row.get::<_, u32>(2)?})))?;
         let median = self.db.prepare_cached(&format!("{WORKSET}, durations AS (
             SELECT julianday(issue->>'$.closedAt')-julianday(issue->>'$.createdAt') AS days FROM selected
             WHERE issue->>'$.state'='closed' AND issue->>'$.closedAt'>=?12),
             ranked AS (SELECT days,row_number() OVER (ORDER BY days) AS rank,count(*) OVER () AS n FROM durations)
             SELECT avg(days) FROM ranked WHERE rank IN ((n+1)/2,(n+2)/2)"))?.query_row(
-            params![scope, private, filters.project, filters.state, filters.assignee, filters.milestone, filters.label, q, reference, false, false, from],
+            params![scope, private, project_ids, filters.state, assignee_ids, milestone_ids, filters.label, q, reference, false, false, from],
             |row| row.get::<_, Option<f64>>(0)).optional()?.flatten();
         Ok(
             json!({"counts":counts,"workload":workload,"labels":labels,"milestones":milestones,"activity":activity,"medianDays":median}),

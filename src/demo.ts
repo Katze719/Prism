@@ -1,5 +1,5 @@
-import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
-import { isMention, isOverdue, issueKey, mergePage, pageOf, timeline, todoPage } from './model.ts';
+import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, IssueStateFilter, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
+import { isMention, isOverdue, issueKey, matchesTabQuery, mergePage, pageOf, timeline, todoPage } from './model.ts';
 import { summarizeEpic } from './epics.ts';
 import { mergeRequestTitle } from './gitlab.ts';
 import { readReviewChecklist, writeReviewChecklist } from './review-checklist.ts';
@@ -7,6 +7,7 @@ import { isFuzzyMatch, searchReference, searchSnippet, searchTerms } from './sea
 import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData } from './workspace-tools.ts';
 import type { NotificationEdit, NotificationSettings, NotificationSnapshot, WorkspaceAIAction, WorkspaceAIInput } from './workspace-integrations.ts';
 import { notificationFields, notificationVersion } from './workspace-integrations.ts';
+import { matchesIssueSelections } from './workspace-tools.ts';
 
 export const demoUser: Person = { id: 1, name: 'Alex Morgan', username: 'alex.morgan' };
 const sam: Person = { id: 2, name: 'Sam Rivera', username: 'sam.rivera' };
@@ -145,7 +146,8 @@ export const demo = {
     return person ? { ...person, avatarUrl: person.avatarUrl ?? '', webUrl: '' } : null;
   },
   notificationProjects: (search: string, page: number) => pageOf(projects.filter(project =>
-    `${project.path} ${project.id}`.includes(search.toLowerCase())).map(project => ({ ...project, url: '' })), page),
+    String(project.id) === search || matchesTabQuery(search, project.name, project.path, `#${project.id}`))
+    .map(project => ({ ...project, url: '' })), page),
   projectNotification: (id: number): NotificationSnapshot => {
     const own = demoNotifications.get(id) ?? { level: id === 13 ? 'watch' : 'global' };
     const effective = own.level === 'global' ? { level: 'participating' as const } : own;
@@ -154,9 +156,9 @@ export const demo = {
   },
   editProjectNotification: (id: number, edit: NotificationEdit): NotificationSnapshot => {
     const current = demo.projectNotification(id);
-    if (current.version !== edit.expectedVersion) throw new Error('Sync this project before editing again.');
+    if (current.version !== edit.expectedVersion) throw new Error('Refresh the notification settings and try again.');
     const { level, ...events } = notificationFields(current, edit);
-    demoNotifications.set(id, { level: 'custom', events: { ...current.own.events, ...events } as Record<string, boolean> });
+    demoNotifications.set(id, level === 'global' ? { level } : { level, events: { ...current.own.events, ...events } });
     return demo.projectNotification(id);
   },
   workspaceGantt: async () => {
@@ -327,8 +329,11 @@ export const demo = {
   },
   setPersonalToken: (token: boolean) => { demoToken = token; },
   setGroupToken: (indexed: boolean) => { group.indexed = indexed; },
+  assignedIssues: (state: IssueStateFilter, q = '') => issues.filter(issue =>
+    (state === 'all' || issue.state === state) && issue.assignees.some(user => user.id === demoUser.id) &&
+    matchesTabQuery(q, issue.title, issue.project, `#${issue.iid}`, issueDescription(issue))),
   personal: (): PersonalOverview => {
-    const assigned = issues.filter(issue => issue.state === 'opened' && issue.assignees.some(user => user.id === demoUser.id));
+    const assigned = demo.assignedIssues('opened');
     const pending = mentions.filter(todo => todo.state === 'pending' && isMention(todo));
     const relatedMerges = personalMerges();
     const reviews = relatedMerges.filter(mr => mr.roles.includes('Review requested'));
@@ -343,9 +348,7 @@ export const demo = {
   merges: (page: number, state: MergeState, role?: MergeRole, query = '') => mergePage(personalMerges(state), page, role, query),
   management: (filters: Filters) => {
     const matches = issues.filter(issue =>
-      (!filters.project || issue.projectId === filters.project) &&
-      (filters.assignee === undefined || (filters.assignee === 0 ? !issue.assignees.length : issue.assignees.some(person => person.id === filters.assignee))) &&
-      (filters.milestone === undefined || (issue.milestone?.id ?? 0) === filters.milestone) &&
+      matchesIssueSelections(issue, filters) &&
       (!filters.label || issue.labels.includes(filters.label)) &&
       (!filters.q || issue.title.toLowerCase().includes(filters.q.toLowerCase()) || `#${issue.iid}` === filters.q));
     return { issues: matches, projects, milestones, group };

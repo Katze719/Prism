@@ -1,10 +1,11 @@
 import type { DiffPosition, DiffVersion, JobTrace, MergeDiff, PipelineJob, PipelineSummary } from './model.ts';
-import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueRef, MergeRequest, MergeState, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchFilters, SearchParent, Todo, UserProfile, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
+import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueDateOrder, IssueRef, IssueStateFilter, MergeRequest, MergeState, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchFilters, SearchParent, Todo, UserProfile, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
 import { canEditMetadata } from './model.ts';
 import { epicDescription, epicMarker, epicMetadata, visibleEpicDescription } from './epics.ts';
 import { readReviewChecklist, reviewUsername, writeReviewChecklist } from './review-checklist.ts';
 import { notificationFields, notificationVersion, packagePart } from './workspace-integrations.ts';
 import type { GanttSource, NotificationEdit, NotificationSettings, NotificationSnapshot } from './workspace-integrations.ts';
+import { singleSelection } from './workspace-tools.ts';
 
 export class HttpError extends Error {
   readonly status: number;
@@ -403,10 +404,10 @@ export abstract class GitLabReader {
   }
 
   async personalIssues(options: { all: true }): Promise<Issue[]>;
-  async personalIssues(options?: { q?: string; page?: number; size?: number }): Promise<Page<Issue>>;
-  async personalIssues(options: { q?: string; page?: number; size?: number; all?: boolean } = {}) {
+  async personalIssues(options?: { q?: string; page?: number; size?: number; state?: IssueStateFilter; orderBy?: IssueDateOrder }): Promise<Page<Issue>>;
+  async personalIssues(options: { q?: string; page?: number; size?: number; state?: IssueStateFilter; orderBy?: IssueDateOrder; all?: boolean } = {}) {
     const iid = options.q?.match(/^#(\d+)$/)?.[1];
-    const query: Query = { scope: 'assigned_to_me', state: 'opened', non_archived: false, order_by: 'updated_at', sort: 'desc',
+    const query: Query = { scope: 'assigned_to_me', state: options.state ?? 'opened', non_archived: false, order_by: options.orderBy ?? 'updated_at', sort: 'desc',
       search: iid ? undefined : options.q || undefined, 'iids[]': iid };
     if (options.all) return (await this.all<RawIssue>('issues', query)).map(raw => this.normalizeIssue(raw));
     const page = await this.page<RawIssue>('issues', query, options.page ?? 1, options.size);
@@ -553,11 +554,11 @@ export abstract class GitLabReader {
     return projects;
   }
 
-  async notificationProjects(search: string, page: number): Promise<Page<Project & { url: string }>> {
+  async findProjects(search: string, page: number): Promise<Page<Project & { url: string }>> {
     const item = (project: RawProject) => ({ ...asProject(project), url: this.link(project.web_url ?? '') });
-    const number = /^#?(\d+)$/.exec(search)?.[1];
-    if (number && Number.isSafeInteger(Number(number)) && Number(number) > 0 && page === 1) {
-      try { return { items: [item(await this.rest<RawProject>(`projects/${Number(number)}`))], total: 1, hasMore: false }; }
+    const id = Number(/^#?(\d+)$/.exec(search)?.[1]);
+    if (Number.isSafeInteger(id) && id > 0 && page === 1) {
+      try { return { items: [item(await this.rest<RawProject>(`projects/${id}`))], total: 1, hasMore: false }; }
       catch (error) { if (!(error instanceof GitLabError) || ![403, 404].includes(error.status)) throw error; }
     }
     const result = await this.page<RawProject>('projects', { search: search || undefined, order_by: 'path', sort: 'asc' }, page);
@@ -565,16 +566,20 @@ export abstract class GitLabReader {
   }
 
   async projectNotification(projectId: number): Promise<NotificationSnapshot> {
+    const own = await this.rest<NotificationSettings>(`projects/${projectId}/notification_settings`);
+    return this.resolveProjectNotification(projectId, own);
+  }
+
+  private async resolveProjectNotification(projectId: number, own: NotificationSettings): Promise<NotificationSnapshot> {
     const valid = (settings: NotificationSettings) => {
       if (!['global','custom','disabled','watch','participating','mention'].includes(settings?.level)) {
         throw new HttpError(502, 'GitLab returned an unsupported notification level.');
       }
       return settings;
     };
-    const own = valid(await this.rest<NotificationSettings>(`projects/${projectId}/notification_settings`));
     const resolved = (effective: NotificationSettings, source: string) =>
       ({ own, effective, source, version: notificationVersion(own, effective, source) });
-    if (own.level !== 'global') return resolved(own, 'Project');
+    if (valid(own).level !== 'global') return resolved(own, 'Project');
     const project = await this.rest<RawProject>(`projects/${projectId}`);
     if (!project.namespace || project.namespace.kind === 'group' && !project.namespace.id) throw new HttpError(502, 'GitLab did not return the project namespace.');
     let group = project.namespace.kind === 'group' ? project.namespace.id : null;
@@ -597,14 +602,15 @@ export abstract class GitLabReader {
 
   async editProjectNotification(project: number, edit: NotificationEdit): Promise<NotificationSnapshot> {
     const current = await this.projectNotification(project);
-    if (current.version !== edit.expectedVersion) throw new HttpError(409, 'Notification settings changed in GitLab. Sync before editing again.');
+    if (current.version !== edit.expectedVersion) throw new HttpError(409, 'Notification settings changed in GitLab. Refresh the settings and try again.');
+    if (edit.inherit && current.own.level === 'global') return current;
     if (edit.event && !['custom', 'global'].includes(current.own.level)) throw new HttpError(422, 'Switch the project to Custom before editing events.');
-    const fields = notificationFields(current, edit);
+    const fields: Record<string, boolean | 'custom' | 'global'> = notificationFields(current, edit);
     const own = await this.rest<NotificationSettings>(`projects/${project}/notification_settings`, {}, 'PUT', fields);
-    if (own.level !== 'custom' || Object.entries(fields).some(([key, value]) => key !== 'level' && own.events?.[key] !== value)) {
-      throw new HttpError(409, 'GitLab did not confirm the notification changes. Sync before editing again.');
+    if (own?.level !== fields.level || Object.entries(fields).some(([key, value]) => key !== 'level' && own.events?.[key] !== value)) {
+      throw new HttpError(409, 'GitLab did not confirm the notification changes. Refresh the settings and try again.');
     }
-    return { own, effective: own, source: 'Project', version: notificationVersion(own, own, 'Project') };
+    return this.resolveProjectNotification(project, own);
   }
 
   async workspaceGantt(source: GanttSource) {
@@ -704,7 +710,7 @@ export abstract class GitLabReader {
   projectSearchPreview(project: number, parent: SearchParent, query: string, filters: SearchFilters) {
     return this.page<SearchItem & { project_id: number }>(itemPath(project, parent), {
       scope: 'all', order_by: 'updated_at', sort: 'desc', search: query || undefined,
-      state: filters.state, author_id: filters.author, assignee_id: filters.assignee,
+      state: singleSelection(filters.states, filters.state), author_id: filters.author, assignee_id: filters.assignee,
       labels: filters.label?.includes(',') ? undefined : filters.label,
       updated_after: filters.updatedFrom, updated_before: filters.updatedTo,
       issue_type: parent === 'issue' ? 'issue' : undefined,
@@ -924,6 +930,27 @@ export abstract class GitLabReader {
       scope: 'all', issue_type: 'issue', order_by: 'created_at', sort: 'asc',
       updated_after: options.after, updated_before: options.before, state: options.state, 'iids[]': options.iids,
     }, true)) yield batch.map(raw => ({ issue: this.normalizeIssue(raw, project.name), moved: Boolean(raw.moved_to_id) }));
+  }
+
+  async *projectIssueActivity(projectId: number, project: string, since: number, until: number) {
+    const path = `projects/${projectId}/issues`;
+    for await (const batch of this.batches<RawIssue>(path, {
+      scope: 'all', issue_type: 'issue', order_by: 'created_at', sort: 'desc',
+      created_after: new Date(since).toISOString(), created_before: new Date(until).toISOString(),
+    }, true)) {
+      const items: Todo[] = [];
+      for (const raw of batch) {
+        const url = this.link(raw.web_url);
+        const created = Date.parse(raw.created_at);
+        if (!url || raw.project_id !== projectId || raw.moved_to_id || !(created >= since && created <= until)) continue;
+        items.push({
+          id: raw.id, title: raw.title, project, url, author: raw.author ? this.person(raw.author) : { id: 0, name: 'GitLab', username: 'gitlab' },
+          action: 'issue_created', state: 'pending', createdAt: raw.created_at, targetType: 'Issue',
+          ref: { kind: 'issue', projectId, iid: raw.iid },
+        });
+      }
+      yield items;
+    }
   }
 
   async *groupIssues(group: number, projects: Project[], after: string | undefined, before: string) {

@@ -12,6 +12,10 @@ export type Milestone = {
 };
 export type MilestoneScope = { namespace: 'project' | 'group'; ownerId: number };
 export type IssueRef = { projectId: number; iid: number };
+export const issueStates = ['opened', 'closed', 'all'] as const;
+export type IssueStateFilter = typeof issueStates[number];
+export const issueDateOrders = ['created_at', 'updated_at'] as const;
+export type IssueDateOrder = typeof issueDateOrders[number];
 export type EpicMetadata = { startDate: string | null };
 export type Issue = IssueRef & {
   id: number;
@@ -61,8 +65,8 @@ export type Todo = {
   commentAction?: 'commented' | 'comment_reply';
 };
 
-export const activityKey = ({ id, noteId }: Pick<Todo, 'id' | 'noteId'>) =>
-  noteId ? `note:${noteId}` : `todo:${id}`;
+export const activityKey = ({ id, noteId, action }: Pick<Todo, 'id' | 'noteId'> & Partial<Pick<Todo, 'action'>>) =>
+  noteId ? `note:${noteId}` : action === 'issue_created' ? `issue-created:${id}` : `todo:${id}`;
 
 const todoTargetLabels = new Map([
   ['Issue', 'Issue'], ['MergeRequest', 'Merge Request'], ['WorkItem', 'Work Item'], ['Epic', 'Epic'],
@@ -147,7 +151,11 @@ export type Dependency = {
   local: boolean;
 };
 export type IssueDetail = { issue: Issue; editable: boolean; assignees: Person[]; milestones: Milestone[] };
-export type Filters = { project?: number; assignee?: number; milestone?: number; label?: string; q?: string };
+export type IssueSelections = {
+  project?: number; assignee?: number; milestone?: number;
+  projects?: number[]; assignees?: number[]; milestones?: number[]; anyAssignee?: boolean;
+};
+export type Filters = IssueSelections & { label?: string; q?: string };
 
 export type SearchParent = 'issue' | 'merge_request';
 export type WorkRef = IssueRef & { kind: SearchParent };
@@ -188,7 +196,8 @@ export type MilestoneEdit = { title: string; description: string; startDate: str
   state: 'active' | 'closed'; expectedUpdatedAt: string };
 export type SearchKind = SearchParent | 'comment' | 'epic';
 export type SearchFilters = {
-  group?: number; project?: number; state?: WorkState; author?: number; assignee?: number;
+  group?: number; project?: number; projects?: number[]; state?: WorkState; states?: WorkState[];
+  author?: number; assignee?: number;
   label?: string; updatedFrom?: string; updatedTo?: string;
 };
 export type SavedSearch = { id: string; name: string; q: string; kind?: SearchKind; filters: SearchFilters };
@@ -251,6 +260,11 @@ export function personalOverview(issues: Issue[], todos: Todo[], merges: MergeRe
 
 export function pageOf<T>(items: T[], page = 1, size = 25): Page<T> {
   return { items: items.slice((page - 1) * size, page * size), total: items.length, hasMore: items.length > page * size };
+}
+
+export function sortIssuesByDate(issues: Issue[], order: IssueDateOrder) {
+  const field = order === 'created_at' ? 'createdAt' : 'updatedAt';
+  return issues.toSorted((a, b) => Date.parse(b[field]) - Date.parse(a[field]) || b.id - a.id);
 }
 
 export function matchesTabQuery(query: string, ...fields: (string | undefined)[]) {

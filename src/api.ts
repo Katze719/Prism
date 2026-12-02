@@ -1,10 +1,10 @@
 import type { DiffPosition } from './model.ts';
 import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Project, SearchFilters, SearchKind, SearchPage, Todo, UserProfile, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
-import { issueKey, mergePage, pageOf, todoPage } from './model.ts';
-import type { Group, MergeRole, MergeState } from './model.ts';
+import { issueKey, mergePage, pageOf, sortIssuesByDate, todoPage } from './model.ts';
+import type { Group, IssueDateOrder, IssueStateFilter, MergeRole, MergeState } from './model.ts';
 import type { SearchUpdates } from './local-search.ts';
 import type { DirectReader } from './standalone.ts';
-import type { ActivitySnapshot } from './desktop-activity.ts';
+import type { ActivitySnapshot, FollowedIssueProjects } from './desktop-activity.ts';
 import type { IssueChange, IssueChangeResult, IssueDraft, WorkspaceData, WorkspacePage, WorkspacePlanning } from './workspace-tools.ts';
 import type { GanttSource, NotificationEdit, NotificationSnapshot, WorkspaceAIAction, WorkspaceAIInput } from './workspace-integrations.ts';
 import { workspaceAIPrompt } from './workspace-integrations.ts';
@@ -53,7 +53,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
 const params = (values: object) => {
   const search = new URLSearchParams();
   for (const [name, value] of Object.entries(values)) {
-    if (value !== undefined && value !== '') search.set(name, String(value));
+    if (value !== undefined && value !== '' && (!Array.isArray(value) || value.length)) search.set(name, String(value));
   }
   const query = search.toString();
   return query ? `?${query}` : '';
@@ -71,6 +71,20 @@ async function directRead<T>(read: (client: DirectReader) => Promise<T>) {
     if (error.status === 401 && direct()) window.dispatchEvent(new Event('prism-session-expired'));
     throw new ApiError(error.message, error.status);
   }
+}
+
+async function collectIssuePages(load: (page: number) => Promise<Page<Issue> | Issue[]>, publish?: (issues: Issue[]) => void) {
+  const records = new Map<string, Issue>();
+  let more = true;
+  for (let page = 1; more; page++) {
+    const result = await load(page);
+    if (Array.isArray(result)) return result;
+    const first = !records.size && result.items.length > 0;
+    for (const issue of result.items) records.set(issueKey(issue), issue);
+    if (first && result.hasMore) publish?.([...records.values()]);
+    more = result.hasMore;
+  }
+  return [...records.values()];
 }
 
 export const api = {
@@ -137,9 +151,20 @@ export const api = {
     return isDemo ? (await sample()).personal() : request<PersonalOverview>('/api/personal' + params({ refresh: refresh || undefined }));
   },
   personalIssues: async (page: number, q: string, signal?: AbortSignal) => {
-    if (direct()) return directRead(client => client.personalPage(page, q, signal));
-    if (!isDemo) return request<Page<Issue>>('/api/personal/issues' + params({ page, q }));
-    return pageOf((await sample()).personal().issues.filter(issue => `${issue.title} ${issue.project} #${issue.iid}`.toLowerCase().includes(q.toLowerCase())), page);
+    if (direct()) return directRead(client => client.scopedReader(signal).personalIssues({ page, q }));
+    if (!isDemo) return request<Page<Issue>>('/api/personal/issues' + params({ page, q }), 'GET', undefined, signal);
+    return pageOf((await sample()).assignedIssues('opened', q), page);
+  },
+  personalIssueList: async (state: IssueStateFilter, q: string, orderBy: IssueDateOrder, publish: (issues: Issue[]) => void, signal: AbortSignal) => {
+    if (isDemo) return sortIssuesByDate((await sample()).assignedIssues(state, q), orderBy);
+    const options = { state, q, size: 100, orderBy };
+    const preview = (items: Issue[]) => publish(sortIssuesByDate(items, orderBy));
+    const issues = direct() ? await directRead(client => {
+      const reader = client.scopedReader(signal);
+      return collectIssuePages(page => reader.personalIssues({ ...options, page }), preview);
+    }) : await collectIssuePages(
+      page => request<Page<Issue>>('/api/personal/issues' + params({ ...options, page }), 'GET', undefined, signal), preview);
+    return sortIssuesByDate(issues, orderBy);
   },
   directProject: (id: number, signal?: AbortSignal) => directRead(client => client.scopedReader(signal).project(id)),
   directGroups: (publish?: (groups: Group[]) => void) => directRead(client => client.groups(publish)),
@@ -178,7 +203,8 @@ export const api = {
       request('/api/users/profile' + params({ username })),
   desktopTodos: (since: number) => direct() ? directRead(client => client.desktopTodos(since)) :
     request<Todo[]>('/api/personal/desktop-notifications' + params({ since })),
-  observeDirectActivity: (listener: (snapshot: ActivitySnapshot) => void) => directRead(client => client.observeActivity(listener)),
+  observeDirectActivity: (listener: (snapshot: ActivitySnapshot) => void, follows: FollowedIssueProjects) =>
+    directRead(client => client.observeActivity(listener, follows)),
   refreshDirectActivity: () => directRead(async client => { await client.refreshActivity(); }),
   management: async (group: number, filters: Filters, refresh = false, publish?: (value: ManagementOverview) => void): Promise<ManagementOverview> => {
     if (direct()) return directRead(client => client.management(group, filters, refresh, publish));
@@ -224,17 +250,10 @@ export const api = {
           .personalBoardIssues(publish && (first => publish(data(first, false)))));
         return data(issues, true);
       }
-      const records = new Map<string, Issue>();
-      let more = true;
-      for (let page = 1; more; page++) {
-        const result = await request<Page<Issue> | Issue[]>('/api/personal/board' + params({ page }), 'GET', undefined, signal);
-        if (Array.isArray(result)) return data(result, true);
-        const firstItems = !records.size && result.items.length > 0;
-        for (const issue of result.items) records.set(issueKey(issue), issue);
-        if (firstItems && result.hasMore) publish?.(data([...records.values()], false));
-        more = result.hasMore;
-      }
-      return data([...records.values()], true);
+      const issues = await collectIssuePages(
+        page => request<Page<Issue> | Issue[]>('/api/personal/board' + params({ page }), 'GET', undefined, signal),
+        publish && (first => publish(data(first, false))));
+      return data(issues, true);
     }
     if (direct()) return directRead(client => client.workbench(group, publish, preview ? { signal } : undefined));
     const path = `/api/groups/${group}/workspace`;
@@ -270,9 +289,9 @@ export const api = {
     if (direct()) await directRead(client => client.refreshWorkbench(group, full));
     else await request(`/api/groups/${group}/refresh`, 'POST', { full });
   },
-  notificationProjects: async (q: string, page: number): Promise<Page<Project & { url: string }>> =>
-    direct() ? directRead(client => client.notificationProjects(q, page)) : isDemo ? (await sample()).notificationProjects(q, page) :
-      request('/api/personal/notification-projects' + params({ q, page })),
+  findProjects: async (q: string, page: number, signal?: AbortSignal): Promise<Page<Project & { url: string }>> =>
+    direct() ? directRead(client => client.scopedReader(signal).findProjects(q, page)) : isDemo ? (await sample()).notificationProjects(q, page) :
+      request('/api/personal/notification-projects' + params({ q, page }), 'GET', undefined, signal),
   projectNotification: async (id: number): Promise<NotificationSnapshot> =>
     direct() ? directRead(client => client.projectNotification(id)) : isDemo ? (await sample()).projectNotification(id) :
       request(`/api/personal/notification-projects/${id}`),

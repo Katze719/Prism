@@ -5,7 +5,9 @@ export const notificationEvents = {
 } as const;
 export type NotificationEvent = keyof typeof notificationEvents;
 export const notificationLabels: Record<NotificationEvent, string> = {
-  merged: 'Merged merge requests', pipelines: 'My pipelines · failed or fixed', releases: 'New releases',
+  merged: 'A merge request is merged',
+  pipelines: 'A pipeline I started fails or recovers',
+  releases: 'A new release is published',
 };
 export const knownEvents = [
   'approver','change_reviewer_merge_request','close_issue','close_merge_request','failed_pipeline','fixed_pipeline',
@@ -15,7 +17,8 @@ export const knownEvents = [
 export type NotificationLevel = 'global' | 'custom' | 'disabled' | 'watch' | 'participating' | 'mention';
 export type NotificationSettings = { level: NotificationLevel; events?: Record<string, boolean | null> };
 export type NotificationSnapshot = { own: NotificationSettings; effective: NotificationSettings; source: string; version: string };
-export type NotificationEdit = { expectedVersion: string; event?: NotificationEvent; enabled?: boolean };
+export type NotificationChange = { event?: NotificationEvent; enabled?: boolean; inherit?: true };
+export type NotificationEdit = NotificationChange & { expectedVersion: string };
 
 export const eventEnabled = (settings: NotificationSettings, event: string) =>
   settings.events?.[event] ?? (event === 'failed_pipeline' || event === 'fixed_pipeline');
@@ -29,7 +32,8 @@ export function notificationVersion(own: NotificationSettings, effective: Notifi
 }
 
 export function notificationFields(snapshot: NotificationSnapshot, edit: NotificationEdit) {
-  const values: Record<string, boolean | 'custom'> = { level: 'custom' };
+  if (edit.inherit) return { level: 'global' as const };
+  const values: Record<string, boolean> = {};
   const settings = checkboxSettings(snapshot);
   if (snapshot.own.level === 'global') {
     for (const name of knownEvents) if (typeof settings.events?.[name] === 'boolean') values[name] = settings.events[name]!;
@@ -40,7 +44,7 @@ export function notificationFields(snapshot: NotificationSnapshot, edit: Notific
     }
   }
   if (edit.event) for (const name of notificationEvents[edit.event]) values[name] = Boolean(edit.enabled);
-  return values;
+  return { level: 'custom' as const, ...values };
 }
 
 export type GanttSource = { project: number; packageName: string; filename: string; directory: string };

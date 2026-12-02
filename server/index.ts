@@ -5,7 +5,7 @@ import fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Issue, MergeRequest, MergeState, Person, Todo, Viewer } from '../src/model.ts';
-import { canEditMetadata, issueKey, mergePage, mergeRoles, mergeStates, pageOf, personalOverview, todoPage } from '../src/model.ts';
+import { canEditMetadata, issueDateOrders, issueKey, issueStates, mergePage, mergeRoles, mergeStates, pageOf, personalOverview, todoPage } from '../src/model.ts';
 import { avatarOrigins } from '../src/gitlab.ts';
 import { CommentInbox } from '../src/comment-inbox.ts';
 import { configuration, HttpError } from './config.ts';
@@ -23,8 +23,12 @@ const id = z.coerce.number().int().positive().safe();
 const optionalId = z.coerce.number().int().nonnegative().safe().optional();
 const pageNumber = z.coerce.number().int().min(1).max(100_000);
 const pagination = pageNumber.default(1);
+const filterIds = z.string().regex(/^\d+(?:,\d+)*$/).transform(value => value.split(',').map(Number))
+  .pipe(z.array(z.number().int().nonnegative().safe())).optional();
 const filters = z.object({
   project: id.optional(), assignee: optionalId, milestone: optionalId,
+  projects: filterIds, assignees: filterIds, milestones: filterIds,
+  anyAssignee: z.enum(['true', 'false']).transform(value => value === 'true').optional(),
   label: z.string().trim().min(1).max(255).optional(), q: z.string().trim().max(200).optional(),
 });
 const scopeParams = z.object({ group: id });
@@ -325,8 +329,11 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
 
   app.get('/api/personal/issues', async request => {
     const { user, gitlab } = await authed(request);
-    const { page, q } = z.object({ page: pagination, q: filters.shape.q }).parse(request.query);
-    if (q) return gitlab.personalIssues({ q, page });
+    const { page, q, state, size, orderBy } = z.object({
+      page: pagination, q: filters.shape.q, state: z.enum(issueStates).default('opened'),
+      size: z.coerce.number().int().min(1).max(100).optional(), orderBy: z.enum(issueDateOrders).optional(),
+    }).parse(request.query);
+    if (q || state !== 'opened' || size !== undefined || orderBy) return gitlab.personalIssues({ q, page, state, size, orderBy });
     return pageOf(await myIssues(user, gitlab), page);
   });
 
@@ -406,7 +413,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
   app.get('/api/personal/notification-projects', async request => {
     const { gitlab } = await authed(request);
     const { q, page } = z.object({ q: z.string().trim().max(200).default(''), page: pagination }).parse(request.query);
-    return gitlab.notificationProjects(q, page);
+    return gitlab.findProjects(q, page);
   });
 
   app.get('/api/personal/board', async request => {
@@ -425,7 +432,9 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     const { project } = z.object({ project: id }).parse(request.params);
     const edit = z.object({ expectedVersion: z.string().min(1).max(10_000),
       event: z.enum(['merged', 'pipelines', 'releases']).optional(), enabled: z.boolean().optional(),
-    }).refine(value => Boolean(value.event) === (value.enabled !== undefined)).parse(request.body);
+      inherit: z.literal(true).optional(),
+    }).refine(({ event, enabled, inherit }) => Boolean(event) === (enabled !== undefined) && (!inherit || !event))
+      .parse(request.body);
     return store.lock(`notification:${user.id}:${project}`, () => gitlab.editProjectNotification(project, edit));
   });
 

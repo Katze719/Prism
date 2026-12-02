@@ -54,7 +54,7 @@ export function LocalRepositorySettings({ preference }: { preference: string }) 
     {!showProjects ? <button className="button" type="button" onClick={() => setShowProjects(true)}>Manage project mappings</button> : <>
       {projects.error && <Notice error action={<button className="text-link" type="button" onClick={projects.reload}>Retry</button>}>{projects.error}</Notice>}
       {!projects.data && !projects.error && <p role="status">Loading GitLab projects…</p>}
-      {projects.data && <Dropdown searchable label="GitLab project" value={selected ?? 0} disabled={busy}
+      {projects.data && <Dropdown label="GitLab project" value={selected ?? 0} disabled={busy}
         options={[{ value: 0, label: 'Choose a project' }, ...projects.data.map(entry => ({ value: entry.id, label: entry.path }))]}
         onChange={setSelected} />}
       {project && <>

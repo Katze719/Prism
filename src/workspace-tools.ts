@@ -1,5 +1,5 @@
-import type { Issue, IssueRef, ManagementOverview, Milestone, Page, Project } from './model.ts';
-import { issueKey, matchesTabQuery } from './model.ts';
+import type { Issue, IssueRef, IssueSelections, ManagementOverview, Milestone, Page, Project } from './model.ts';
+import { isOverdue, issueKey, matchesTabQuery } from './model.ts';
 
 export type WorkspaceData = { issues: Issue[]; projects: Project[]; sync: ManagementOverview['sync']; page?: Page<Issue> };
 export type WorkspacePage = Omit<WorkspaceData, 'issues'> & { issues: Issue[]; hasMore: boolean };
@@ -41,12 +41,16 @@ export type IssueDraft = {
   attempted?: boolean;
 };
 
-export type WorkspaceFilters = {
-  project?: number; assignee?: number; milestone?: number; team?: string; state?: Issue['state'];
+export type WorkspaceFilters = IssueSelections & {
+  team?: string; state?: Issue['state']; teams?: string[]; states?: Issue['state'][];
   labels: string[]; anyLabel: boolean; q: string;
 };
 
 export const initialWorkspaceFilters: WorkspaceFilters = { labels: [], anyLabel: false, q: '' };
+export const filterSelection = <T>(values?: readonly T[], legacyValue?: T): readonly T[] =>
+  values ?? (legacyValue === undefined ? [] : [legacyValue]);
+export const singleSelection = <T>(values?: readonly T[], legacyValue?: T) =>
+  values ? values.length === 1 ? values[0] : undefined : legacyValue;
 export const durationLimit = 365 * 24 * 3600;
 export const hasLabel = (issue: Issue, label: string) => issue.labels.some(value => value.toLowerCase() === label.toLowerCase());
 export function milestoneTeam(milestone: Milestone | null) {
@@ -54,15 +58,53 @@ export function milestoneTeam(milestone: Milestone | null) {
   return title.includes('|') ? title.split('|', 1)[0].trim() : '';
 }
 
+export function matchesIssueSelections(issue: Issue, filters: IssueSelections) {
+  const projects = filterSelection(filters.projects, filters.project);
+  const assignees = filterSelection(filters.assignees, filters.assignee);
+  const milestones = filterSelection(filters.milestones, filters.milestone);
+  const assignedTo = (id: number) => id === 0 ? !issue.assignees.length : issue.assignees.some(person => person.id === id);
+  return (!projects.length || projects.includes(issue.projectId)) &&
+    (!assignees.length || (filters.anyAssignee ? assignees.some(assignedTo) : assignees.every(assignedTo))) &&
+    (!milestones.length || milestones.includes(issue.milestone?.id ?? 0));
+}
+
 export function matchesWorkspace(issue: Issue, filters: WorkspaceFilters) {
-  return (filters.project === undefined || filters.project === issue.projectId) &&
-    (filters.assignee === undefined || (filters.assignee === 0 ? !issue.assignees.length : issue.assignees.some(person => person.id === filters.assignee))) &&
-    (filters.milestone === undefined || (issue.milestone?.id ?? 0) === filters.milestone) &&
-    (!filters.team || milestoneTeam(issue.milestone) === filters.team) &&
-    (!filters.state || issue.state === filters.state) &&
+  const teams = filterSelection(filters.teams, filters.team);
+  const states = filterSelection(filters.states, filters.state);
+  return matchesIssueSelections(issue, filters) &&
+    (!teams.length || teams.includes(milestoneTeam(issue.milestone))) &&
+    (!states.length || states.includes(issue.state)) &&
     matchesTabQuery(filters.q, issue.title, issue.project, `#${issue.iid}`) &&
     (!filters.labels.length || (filters.anyLabel ? filters.labels.some(label => hasLabel(issue, label)) :
       filters.labels.every(label => hasLabel(issue, label))));
+}
+
+export type PersonalIssueFilters = WorkspaceFilters & {
+  author?: number; authors?: number[];
+  due?: 'overdue' | 'today' | 'week' | 'dated' | 'undated';
+  updatedDays?: 7 | 30 | 90;
+  visibility?: 'confidential' | 'standard';
+};
+
+export function filterPersonalIssues(issues: Issue[], filters: PersonalIssueFilters, now = Date.now()) {
+  const day = 86_400_000;
+  const today = new Date(now).toISOString().slice(0, 10);
+  const nextWeek = new Date(now + 7 * day).toISOString().slice(0, 10);
+  const cutoff = filters.updatedDays && now - filters.updatedDays * day;
+  const authors = filterSelection(filters.authors, filters.author);
+  return issues.filter(issue => {
+    if (!matchesWorkspace(issue, filters) || authors.length && (!issue.author || !authors.includes(issue.author.id)) ||
+      cutoff !== undefined && !(Date.parse(issue.updatedAt) >= cutoff) ||
+      filters.visibility && issue.confidential !== (filters.visibility === 'confidential')) return false;
+    switch (filters.due) {
+      case 'overdue': return isOverdue(issue, today);
+      case 'today': return issue.dueDate === today;
+      case 'week': return issue.dueDate !== null && issue.dueDate > today && issue.dueDate <= nextWeek;
+      case 'dated': return issue.dueDate !== null;
+      case 'undated': return issue.dueDate === null;
+      default: return true;
+    }
+  });
 }
 
 export type WorkspacePlanning = {
@@ -82,7 +124,7 @@ export function matchesPlanning(issue: Issue, plan: WorkspacePlanning) {
   switch (plan.mode) {
     case 'assign': return open && !issue.assignees.length;
     case 'milestone': return open && !issue.milestone;
-    case 'time': return Boolean(issue.assignees.length) && (Boolean(plan.filters.state) || open) && !issue.time?.estimate;
+    case 'time': return Boolean(issue.assignees.length) && (filterSelection(plan.filters.states, plan.filters.state).length > 0 || open) && !issue.time?.estimate;
     case 'complete': return !open && (!hasLabel(issue, 'Completed') || plan.recent.includes(issueKey(issue)) ||
       Boolean(plan.completedSince && issue.closedAt && issue.closedAt >= plan.completedSince));
     case 'feedback': return hasLabel(issue, 'Feedback');

@@ -9,7 +9,7 @@ import type { Issue } from './model.ts';
 import { issueKey, pageOf } from './model.ts';
 import { Card, dateLabel, Empty, errorMessage, IssueTable, Notice, Pager, TextLink } from './ui.tsx';
 import type { WorkspaceFilters } from './workspace-tools.ts';
-import { displayDuration, hasLabel, initialWorkspaceFilters, matchesWorkspace, milestoneTeam, workspaceCSV } from './workspace-tools.ts';
+import { displayDuration, filterSelection, hasLabel, initialWorkspaceFilters, matchesWorkspace, milestoneTeam, workspaceCSV } from './workspace-tools.ts';
 import type { CapacityEntry, TeamGroups } from './workspace-reports.ts';
 import { capacityForecast, localDay, readCapacity, reportTrends, teamProgress, totalProgress } from './workspace-reports.ts';
 import { downloadFile, projectTitle, useWorkspace, WorkspaceFilterBar, WorkspaceRefresh, WorkspaceStatus } from './workspace-views.tsx';
@@ -178,7 +178,8 @@ export function WorkspaceReports({ group, revision, preference, initial, ai, bas
     .sort((a,b) => mode === 'assignee' ? (a.person?.name ?? '').localeCompare(b.person?.name ?? '') || a.team.localeCompare(b.team) :
       a.team.localeCompare(b.team) || (a.person?.name ?? '').localeCompare(b.person?.name ?? '')) : [];
   const allocations = new Map<string, { name: string; total: number }>();
-  if (mode === 'team' && !filters.team && !teamGroup && filters.milestone === undefined) {
+  if (mode === 'team' && !filterSelection(filters.teams, filters.team).length && !teamGroup &&
+    !filterSelection(filters.milestones, filters.milestone).length) {
     for (const row of grouped) {
       if (!row.person || allocations.has(row.person.username)) continue;
       const values = capacity.filter(item => item.username === row.person!.username.toLowerCase() && item.allocation !== null);
@@ -195,7 +196,7 @@ export function WorkspaceReports({ group, revision, preference, initial, ai, bas
     {error && <Notice error>{error}</Notice>}
     {data && <WorkspaceFilterBar data={data} value={filters} onChange={next => { setFilters(next); setClosedPage(1); }} />}
     <div className="workspace-inline">
-      {Object.keys(teamGroups).length > 0 && <Dropdown searchable label="Team group" value={teamGroup} options={[{ value: '', label: 'All team groups' },
+      {Object.keys(teamGroups).length > 0 && <Dropdown label="Team group" value={teamGroup} options={[{ value: '', label: 'All team groups' },
         ...Object.keys(teamGroups).sort().map(name => ({ value: name, label: name }))]} onChange={setTeamGroup} />}
       <label className="checkbox"><input type="checkbox" checked={scheduled} onChange={event => { setScheduled(event.target.checked); setClosedPage(1); }} /> Scheduled milestones only</label>
       {mode !== 'closed' && <label className="checkbox"><input type="checkbox" checked={showClosed} onChange={event => setShowClosed(event.target.checked)} /> Show closed</label>}
@@ -295,7 +296,7 @@ export function WorkspaceReports({ group, revision, preference, initial, ai, bas
       </div>}
       <div className="workspace-fields">
         <label>Team group name<input value={groupName} maxLength={80} onChange={event => setGroupName(event.target.value)} /></label>
-        <label>Teams<Dropdown searchable label="Teams" value={undefined} selectedValues={groupTeams}
+        <label>Teams<Dropdown label="Teams" value={undefined} selectedValues={groupTeams}
           options={teams.map(team => ({ value: team, label: team }))}
           onChange={team => setGroupTeams(current => current.includes(team) ? current.filter(item => item !== team) : [...current, team])} /></label>
       </div>

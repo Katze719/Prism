@@ -4,19 +4,22 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, desktop, desktopIndexEnabled, isDemo } from './api.ts';
 import type { DesktopMode } from './api.ts';
-import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, MergeState, Page, Person, Project, SavedSearch, TimelineKind, Todo, Viewer } from './model.ts';
+import type { DetailRef, Epic, Filters, Group, Issue, IssueRef, ManagementOverview, MergeRequest, MergeRole, MergeState, Page, Person, Project, TimelineKind, Todo, Viewer } from './model.ts';
+import type { SearchSeed } from './search-dialog.tsx';
 import { isOverdue, issueKey, matchesTabQuery, mergeRoles, mergeStates, timelinePage } from './model.ts';
-import { Dropdown } from './dropdown.tsx';
+import { Dropdown, FilterDropdown } from './dropdown.tsx';
 import { Modal } from './modal.tsx';
 import { useCachedResource, useResource, WorkspaceResourceCache } from './resource.ts';
 import { ActivityChart, Avatar, Brand, Card, Empty, EpicList, errorMessage, IssueTable, MRList, Notice, Pager, Stat, SyncStatus, TabSearch, TextLink, Timeline, TodoList, WorkloadList } from './ui.tsx';
 import { usePreference, useRefreshShortcut } from './workspace-state.ts';
+import { filterSelection } from './workspace-tools.ts';
 import { NotificationProvider } from './notification-state.tsx';
 import { DesktopNotificationProvider, DesktopNotificationSettings, useActivityFeed, useInboxActivity } from './desktop-notifications.tsx';
 import { MentionProvider } from './mentions.tsx';
 import { defaultShortcuts, preferenceKey, shortcutChord, tableScale } from './workspace-shortcuts.ts';
 
 const PersonalBoard = lazy(() => import('./workspace-views.tsx').then(module => ({ default: module.PersonalBoard })));
+const MyIssues = lazy(() => import('./my-issues.tsx').then(module => ({ default: module.MyIssues })));
 const WorkPlanning = lazy(() => import('./workspace-views.tsx').then(module => ({ default: module.WorkPlanning })));
 const ProjectDrafts = lazy(() => import('./project-drafts.tsx').then(module => ({ default: module.ProjectDrafts })));
 const WorkspaceReports = lazy(() => import('./workspace-report-view.tsx').then(module => ({ default: module.WorkspaceReports })));
@@ -175,29 +178,23 @@ function DirectLogin({ onLogin, gitlabUrl, switchMode, connectionError }: {
 }
 
 const fullDate = new Intl.DateTimeFormat('en', { weekday: 'long', month: 'long', day: 'numeric' });
+const workspaceOptions = [
+  { value: 'personal', label: 'Personal', detail: 'Developer view', icon: <Code2 size={16} aria-hidden="true" /> },
+  { value: 'management', label: 'Management', detail: 'Team planning', icon: <LayoutGrid size={16} aria-hidden="true" /> },
+] as const;
 
 function Sidebar({ current, user, go, settings, mobile, close, connected }: {
   current: Location; user: Person; go: (view: View, space?: Space) => void; settings: () => void; mobile: boolean; close: () => void; connected: boolean;
 }) {
-  const [spaceMenu, setSpaceMenu] = useState(false);
   const ModeIcon = current.space === 'personal' ? Code2 : LayoutGrid;
   return <>
     {mobile && <button className="sidebar-shade" type="button" aria-label="Close navigation" onClick={close} />}
     <aside className={`sidebar ${mobile ? 'sidebar-open' : ''}`}>
       <button className="brand-button" type="button" onClick={() => go('overview')} aria-label="Prism overview"><Brand /></button>
       <div className="workspace-switch">
-        <button className="mode-button" type="button" onClick={() => setSpaceMenu(value => !value)}
-          aria-label={`${spaceTitle(current.space)} Workspace`} aria-expanded={spaceMenu}>
-          <span className="workspace-icon" aria-hidden="true"><ModeIcon size={18} /></span>
-          <span><strong>{spaceTitle(current.space)}</strong><small>{current.space === 'personal' ? 'Developer view' : 'Team planning'}</small></span>
-          <ChevronDown size={14} className="workspace-chevron" aria-hidden="true" />
-        </button>
-        {spaceMenu && <div className="workspace-menu">
-          {(['personal', 'management'] as const).map(space => {
-            const Icon = space === 'personal' ? Code2 : LayoutGrid;
-            return <button key={space} type="button" onClick={() => { setSpaceMenu(false); go('overview', space); }} className={space === current.space ? 'chosen' : ''}><Icon size={17} />{spaceTitle(space)} Workspace</button>;
-          })}
-        </div>}
+        <Dropdown label="Workspace" value={current.space} options={workspaceOptions}
+          icon={<span className="workspace-icon" aria-hidden="true"><ModeIcon size={18} /></span>}
+          onChange={space => go('overview', space)} onReselect={() => go('overview', current.space)} />
       </div>
       <nav aria-label={spaceTitle(current.space) + ' navigation'}>
         {navigation(current.space).map(({ id, title, icon: Icon }) =>
@@ -269,8 +266,6 @@ function Personal({ view, user, go, mergeState = 'opened', mergeRole, failedCi =
   const reviews = useCachedResource('overview-reviews', api.directReviews, { enabled: direct && overview, revision, keepComplete: true });
   const activity = useCachedResource(overview ? 'overview-timeline' : `personal-timeline:${timelineKind}:${page}:${query}`,
     () => api.directTimeline(overview ? 'all' : timelineKind, overview ? 1 : page, overview ? 3 : 25, query), { enabled: direct && (overview || view === 'timeline'), revision });
-  const issues = useCachedResource<Page<Issue>>(`personal-issues:${page}:${query}`, (_, signal) => api.personalIssues(page, query, signal),
-    { enabled: view === 'issues', revision });
   const todos = useCachedResource(`personal-mentions:${state}:${page}:${query}`,
     () => api.todos('mentions', state, page, query), { enabled: view === 'mentions', revision });
   const merges = useCachedResource<Page<MergeRequest>>(`personal-merges:${mergeState}:${mergeRole ?? ''}:${Boolean(failedCi)}:${page}:${query}`,
@@ -282,7 +277,7 @@ function Personal({ view, user, go, mergeState = 'opened', mergeRole, failedCi =
   const overviewReviews = direct ? reviews.data : data?.reviews;
   const overviewTimeline = direct ? activity.data?.items : data?.timeline;
   const sync = syncFor(overview ? direct ? [assigned, mentions, inbox, reviews, activity] : [personal, inbox] :
-    [view === 'issues' ? issues : view === 'mentions' ? todos : view === 'merges' ? merges : direct ? activity : personal], refreshing);
+    [view === 'mentions' ? todos : view === 'merges' ? merges : direct ? activity : personal], refreshing);
   const status = <SyncStatus {...sync} error={refreshError || sync.error} />;
   const refresh = async () => {
     setRefreshing(true); setRefreshError('');
@@ -290,7 +285,7 @@ function Personal({ view, user, go, mergeState = 'opened', mergeRole, failedCi =
       if (direct) { await api.refreshPersonal(); assigned.reload(); mentions.reload(); reviews.reload(); activity.reload(); }
       else { await api.personal(true); personal.reload(); }
       if (overview) await inbox.reload();
-      issues.reload(); todos.reload(); merges.reload();
+      todos.reload(); merges.reload();
     }
     catch (error) { setRefreshError(errorMessage(error)); }
     finally { setRefreshing(false); }
@@ -335,12 +330,6 @@ function Personal({ view, user, go, mergeState = 'opened', mergeRole, failedCi =
       </div>
     </>}
   </>;
-
-  if (view === 'issues') return <><Title title="My Issues" detail="Open issues assigned to you across GitLab.">{status}</Title>
-    <ErrorNotice error={refreshError || issues.error} retry={refreshError ? () => void refresh() : issues.reload} /><Card title="Assigned to me" icon={CircleDot}
-      action={<TabSearch label="Search my issues" value={draft} onChange={setDraft} />}>
-      {issues.data ? <><IssueTable issues={issues.data.items} onIssue={onIssue} /><Pager page={page} data={issues.data} onPage={setPage} /></> : !issues.error && <Pending />}
-    </Card></>;
 
   if (view === 'mentions') {
     return <><Title title="My Mentions" detail="Mentions available in your GitLab To-do history.">{status}</Title>
@@ -439,7 +428,11 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
     return () => clearTimeout(timer);
   }, [draft, filters.q, searchesIssues, view]);
 
-  const key = JSON.stringify([group.id, filters.project, filters.assignee, filters.milestone, filters.label, filters.q]);
+  const key = JSON.stringify([group.id, filters]);
+  const selectedProjects = filterSelection(filters.projects, filters.project);
+  const selectedAssignees = filterSelection(filters.assignees, filters.assignee);
+  const selectedMilestones = filterSelection(filters.milestones, filters.milestone);
+  const usingFilters = Boolean(selectedProjects.length || selectedAssignees.length || selectedMilestones.length || filters.label || filters.q);
   const needsOverview = view !== 'milestones' && !(direct && view === 'roadmap');
   const refreshInterval = direct ? 60_000 : 30_000;
   const data = useCachedResource<ManagementOverview>(`management:${key}`, publish => api.management(group.id, filters, false, publish),
@@ -447,14 +440,13 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
   const needsProjects = Boolean(direct) && view !== 'milestones';
   const projectOptions = useCachedResource<Project[]>(`projects:${group.id}`, publish => api.directProjects(group.id, publish),
     { enabled: needsProjects, revision });
-  const projectsPending = !projectOptions.data && !projectOptions.error;
   const milestoneVersion = `${group.id}:${revision}:${milestoneRefresh}`;
   const catalog = useCachedResource(`milestones:${group.id}`, () => api.milestones(group.id, milestoneRefresh > 0),
     { enabled: view === 'milestones', revision: milestoneVersion });
   const epics = useCachedResource(`epics:${group.id}`, () => api.epics(group.id), { enabled: view === 'overview' || view === 'roadmap', revision, refreshInterval });
   const epic = useResource(`epic:${selectedEpic && issueKey(selectedEpic)}:${revision}`, () => api.epic(group.id, selectedEpic!), view === 'roadmap' && Boolean(selectedEpic),
     direct ? 0 : refreshInterval);
-  const hasTable = view === 'sprints' || view === 'dependencies' || view === 'workload' && (filters.assignee !== undefined || Boolean(filters.q));
+  const hasTable = view === 'sprints' || view === 'dependencies' || view === 'workload' && Boolean(selectedAssignees.length || filters.q);
   const issues = useCachedResource<Page<Issue>>(`management-issues:${key}:${page}:${showClosed}:${view}`, (publish, signal) => api.managementIssues(group.id,
     { ...filters, state: hasTable && !showClosed && ['sprints', 'workload'].includes(view) ? 'opened' : undefined }, page, publish, signal),
     { enabled: hasTable, revision, refreshInterval });
@@ -472,7 +464,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
     }, 3500);
     return () => clearTimeout(timer);
   }, [loadingIndex, indexingOverview, indexingIssues, requestData, requestIssues]);
-  useEffect(() => { if (data.data && !filters.project && filters.assignee === undefined && filters.milestone === undefined && !filters.label && !filters.q) setPool(data.data); }, [data.data, filters]);
+  useEffect(() => { if (data.data && !usingFilters) setPool(data.data); }, [data.data, usingFilters]);
   useEffect(() => { if (data.denied) { setPool(undefined); setSelected(undefined); } }, [data.denied]);
 
   const refresh = async () => {
@@ -512,15 +504,16 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
     </Title>
     {tabs}
     {view !== 'roadmap' && view !== 'milestones' && <div className="filter-bar">
-      <Dropdown label="Filter by project" caption="Project" value={filters.project ?? ''} disabled={Boolean(direct) && projectsPending && !projects.length}
-        options={[{ value: '', label: 'All projects' }, ...projects.map(project => ({ value: project.id, label: project.path }))]}
-        onChange={project => filter({ project: project || undefined })} />
-      <Dropdown label="Filter by assignee" caption="Assignee" value={filters.assignee ?? ''}
-        options={[{ value: '', label: 'Everyone' }, { value: 0, label: 'Unassigned' }, ...people.map(person => ({ value: person.id, label: person.name }))]}
-        onChange={assignee => filter({ assignee: assignee === '' ? undefined : assignee })} />
-      <Dropdown label="Filter by milestone" caption="Milestone" value={filters.milestone ?? ''}
-        options={[{ value: '', label: 'All milestones' }, { value: 0, label: 'No milestone' }, ...milestones.map(item => ({ value: item.id, label: item.title }))]}
-        onChange={milestone => filter({ milestone: milestone === '' ? undefined : milestone })} />
+      <FilterDropdown label="Project" placeholder="All projects" selected={selectedProjects}
+        options={projects.map(project => ({ value: project.id, label: project.path }))}
+        onChange={projects => filter({ project: undefined, projects })} />
+      <FilterDropdown label="Assignee" placeholder="All assignees" selected={selectedAssignees}
+        options={[{ value: 0, label: 'Unassigned' }, ...people.map(person => ({ value: person.id, label: person.name, detail: '@' + person.username }))]}
+        onChange={assignees => filter({ assignee: undefined, assignees })}
+        match={{ any: Boolean(filters.anyAssignee), onChange: anyAssignee => filter({ anyAssignee }) }} />
+      <FilterDropdown label="Milestone" placeholder="All milestones" selected={selectedMilestones}
+        options={[{ value: 0, label: 'No milestone' }, ...milestones.map(item => ({ value: item.id, label: item.title }))]}
+        onChange={milestones => filter({ milestone: undefined, milestones })} />
       {searchesIssues && <TabSearch label="Search group issues" value={draft} onChange={setDraft} />}
     </div>}
     <ErrorNotice error={data.error ?? refreshError} retry={() => void refresh()} />
@@ -538,7 +531,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
           {epics.data && <EpicList epics={epics.data.slice(0, 5)} onEpic={onEpic} />}
         </Card>
         <Card title="Team Workload" icon={Users} action={<TextLink onClick={() => go('workload')}>View team</TextLink>}>
-          <WorkloadList workload={overview.workload.slice(0, 6)} onPerson={id => filter({ assignee: id })} />
+          <WorkloadList workload={overview.workload.slice(0, 6)} onPerson={id => filter({ assignee: id, assignees: undefined })} />
         </Card>
       </div>
       <Card title="Project Analytics" icon={Activity} action={<TextLink onClick={() => go('analytics')}>View analytics</TextLink>}>
@@ -562,7 +555,7 @@ function Management({ view, group, groups, onGroup, go, onIssue, onRecord, revis
       }} />}
     </>}
     {overview && view === 'workload' && <Card title="Open issues by assignee" icon={Users}>
-      <WorkloadList workload={overview.workload} onPerson={id => filter({ assignee: id })} />
+      <WorkloadList workload={overview.workload} onPerson={id => filter({ assignee: id, assignees: undefined })} />
     </Card>}
     {overview && view === 'analytics' && <Card title="Issue activity" icon={Activity}><ActivityChart weeks={overview.activity} medianDays={overview.medianDays} /></Card>}
     {view === 'milestones' && <MilestoneSchedule milestones={catalog.data} version={milestoneVersion} error={catalog.error} retry={catalog.reload} onOpen={onRecord} />}
@@ -628,7 +621,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
   const [epicSelection, setEpicSelection] = useState<{ group: number; ref: IssueRef }>();
   const [mobile, setMobile] = useState(false);
   const [dialog, setDialog] = useState<'search' | 'settings'>();
-  const [search, setSearch] = useState<{ seed: Pick<SavedSearch, 'q' | 'kind' | 'filters'>; revision: number }>({ seed: { q: '', filters: {} }, revision: 0 });
+  const [search, setSearch] = useState<{ seed: SearchSeed; revision: number }>({ seed: { q: '', filters: {} }, revision: 0 });
   const [history, setHistory] = useState<{ target: DetailRef; noteId?: number; group?: Group }[]>([]);
   const [item, setItem] = useState<Todo | MergeRequest>();
   const [revision, setRevision] = useState(0);
@@ -698,7 +691,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     setCurrent({ space, view, mergeState, mergeRole, failedCi }); setMobile(false); setDialog(undefined);
     window.scrollTo(0, 0);
   };
-  const showAdvanced = (seed: Pick<SavedSearch, 'q' | 'kind' | 'filters'>) => {
+  const showAdvanced = (seed: SearchSeed) => {
     setSearch(previous => ({ seed, revision: previous.revision + 1 }));
     go('search', 'personal');
   };
@@ -757,17 +750,21 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
         <WorkspaceResourceCache key={`${personalPreference}:${cacheEpoch}`}>
         <Suspense fallback={<Pending />}>
         {current.space === 'personal' ? current.view === 'search' && desktopIndexEnabled() ? <>
-          <Title title="Search GitLab" detail="Find work and discussions across your projects." />
+          <Title title="Search GitLab" detail="Find projects, work items, and discussions across GitLab." />
           <SearchView key={personalPreference + ':' + search.revision} seed={search.seed} groups={groups} preference={personalPreference}
             onFailedReviews={failedReviews} onSelect={hit => openRecord({ kind: hit.parent, projectId: hit.projectId, iid: hit.iid }, hit.noteId ?? undefined)} />
+        </> : current.view === 'issues' ? <>
+          <Title title="My Issues" detail="Issues assigned to you across GitLab." />
+          <MyIssues key={personalPreference} preference={personalPreference + ':issues'} revision={revision} onIssue={showIssue} />
         </> : current.view === 'board' ? <>
           <Title title="Work Item Board" detail="Browse and filter GitLab issues by status." />
           <PersonalBoard key={personalPreference} groups={groups} preference={personalPreference + ':board'} revision={revision} open={showIssue} />
         </> : current.view === 'inbox' ? <>
-          <Title title="Activity Inbox" detail={direct ? 'Your GitLab to-dos and discussions.' : 'GitLab To-dos that need your attention.'} />
+          <Title title="Activity Inbox" detail={direct ? 'GitLab to-dos, discussions, and new issues in followed projects.' : 'GitLab To-dos that need your attention.'} />
           <ActivityInbox preference={personalPreference} revision={revision} direct={direct} onTodo={showItem} />
         </> : current.view === 'notifications' ? <>
-          <Title title="GitLab Notifications" detail={desktop ? 'Manage desktop alerts and GitLab project email settings.' : 'Manage GitLab project email settings.'} />
+          <Title title="GitLab Notifications" detail={direct ? 'Follow new project issues and manage desktop alerts and GitLab emails.' :
+            desktop ? 'Manage desktop alerts and GitLab project email settings.' : 'Manage GitLab project email settings.'} />
           <DesktopNotificationSettings account={personalPreference} />
           <NotificationProjects writable={viewer.direct?.writable ?? true} />
         </> : <Personal key={`${viewer.gitlabUrl}:${viewer.user.id}:${current.view}`} view={current.view} user={viewer.user} go={go}

@@ -6,7 +6,7 @@ import { readGantt } from '../src/workspace-gantt.ts';
 import { defaultGantt, notificationFields, notificationVersion } from '../src/workspace-integrations.ts';
 import type { NotificationSettings } from '../src/workspace-integrations.ts';
 import { capacityRows, capacityForecast, estimateFactor, totalProgress } from '../src/workspace-reports.ts';
-import { gitlabDuration, initialWorkspaceFilters, matchesWorkspace, parseDuration, readDrafts, readWorkspaceSnapshot, workspaceCSV } from '../src/workspace-tools.ts';
+import { filterPersonalIssues, gitlabDuration, initialWorkspaceFilters, matchesWorkspace, parseDuration, readDrafts, readWorkspaceSnapshot, workspaceCSV } from '../src/workspace-tools.ts';
 
 const alice = { id: 1, name: 'Alice', username: 'alice' };
 const date = '2025-08-10T00:00:00Z';
@@ -26,6 +26,38 @@ test('workspace filters combine labels, status, member identity and milestone te
   assert.equal(gitlabDuration(-3720), '-62m');
   assert.throws(() => parseDuration('-2h'));
   assert.equal(workspaceCSV([['=1+1', 'line "one"']]), '\uFEFF"\'=1+1";"line ""one"""');
+});
+
+test('workspace multi-selection matches all or any assignees and unions single-value choices', () => {
+  const bob = { id: 2, name: 'Bob', username: 'bob' };
+  const onlyAlice = example();
+  const both = example({ projectId: 11, assignees: [alice, bob], state: 'closed', milestone: null });
+  const filters = { ...initialWorkspaceFilters, projects: [10, 11], assignees: [1, 2],
+    milestones: [0, 9], states: ['opened', 'closed'] as Issue['state'][] };
+  assert.equal(matchesWorkspace(onlyAlice, filters), false);
+  assert.equal(matchesWorkspace(both, filters), true);
+  assert.equal(matchesWorkspace(onlyAlice, { ...filters, anyAssignee: true, teams: ['Red', 'Blue'] }), true);
+  assert.equal(matchesWorkspace(both, { ...filters, teams: ['Blue'] }), false);
+  assert.equal(matchesWorkspace(example({ assignees: [] }), { ...filters, assignees: [0, 2], anyAssignee: true }), true);
+});
+
+test('personal issue filters combine project and labels with author, deadlines, updates, and confidentiality', () => {
+  const recent = example({ iid: 1, author: alice, dueDate: '2025-08-09', confidential: true });
+  const issues = [
+    recent,
+    { ...recent, iid: 2, updatedAt: '2025-08-01T00:00:00Z' },
+    { ...recent, iid: 3, state: 'closed' as const },
+    { ...recent, iid: 4, author: null, dueDate: null },
+    { ...recent, iid: 5, dueDate: '2025-08-17' },
+    { ...recent, iid: 6, dueDate: '2025-08-18', confidential: false },
+  ];
+  const now = Date.parse(date);
+  assert.deepEqual(filterPersonalIssues(issues, {
+    ...initialWorkspaceFilters, project: 10, labels: ['feedback'], author: alice.id, due: 'overdue',
+    updatedDays: 7, visibility: 'confidential',
+  }, now).map(issue => issue.iid), [1]);
+  assert.deepEqual(filterPersonalIssues(issues, { ...initialWorkspaceFilters, due: 'week' }, now).map(issue => issue.iid), [5]);
+  assert.deepEqual(filterPersonalIssues(issues, { ...initialWorkspaceFilters, due: 'undated' }, now).map(issue => issue.iid), [4]);
 });
 
 test('legacy draft imports retain scope, estimate and parent draft references', () => {

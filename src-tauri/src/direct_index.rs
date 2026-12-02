@@ -71,11 +71,17 @@ pub struct Note {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct Filters {
     project: Option<i64>,
+    projects: Option<Vec<i64>>,
     state: Option<String>,
     assignee: Option<i64>,
+    assignees: Option<Vec<i64>>,
+    #[serde(default)]
+    any_assignee: bool,
     milestone: Option<i64>,
+    milestones: Option<Vec<i64>>,
     label: Option<String>,
     q: Option<String>,
 }
@@ -89,6 +95,10 @@ pub struct PlanFilters {
     recent: Vec<String>,
     team: Option<String>,
     author: Option<i64>,
+    #[serde(default)]
+    teams: Vec<String>,
+    #[serde(default)]
+    states: Vec<String>,
     #[serde(default)]
     labels: Vec<String>,
     #[serde(default)]
@@ -748,7 +758,7 @@ fn filtered_search(
     } else {
         "hit.project IN (SELECT value FROM json_each(?1))"
     };
-    let has_parent_filters = ["state", "assignee", "label"]
+    let has_parent_filters = ["state", "states", "assignee", "label"]
         .into_iter()
         .any(|key| filters.get(key).is_some_and(|value| !value.is_null()));
     let include_comments = kind.is_none() || kind == Some("comment");
@@ -773,7 +783,10 @@ fn filtered_search(
         {rank} AS rank,hit.thread
         FROM {prefix} {join}
         WHERE {project_clause} {kind_clause} {reference_clause} {author_clause}
-        AND (?8->>'$.state' IS NULL OR {metadata}->>'$.state'=?8->>'$.state')
+        AND CASE WHEN json_type(?8,'$.states')='array'
+            THEN json_array_length(?8,'$.states')=0 OR {metadata}->>'$.state' IN (SELECT value FROM json_each(?8,'$.states'))
+            ELSE ?8->>'$.state' IS NULL OR {metadata}->>'$.state'=?8->>'$.state'
+        END
         AND (?8->>'$.assignee' IS NULL OR EXISTS (SELECT 1 FROM json_each({metadata},'$.assignees') WHERE value=?8->>'$.assignee'))
         AND (?8->>'$.label' IS NULL OR EXISTS (SELECT 1 FROM json_each({metadata},'$.labels') WHERE value=?8->>'$.label'))
         AND (?8->>'$.updatedFrom' IS NULL OR julianday(hit.updated)>=julianday(?8->>'$.updatedFrom'))
@@ -976,6 +989,7 @@ mod tests {
         };
         let filtered = index.workspace(&[7], &[7], &filters, None, 0, 25)?;
         assert_eq!(filtered.pointer("/items/0/iid"), Some(&json!(5)));
+
         let stats = index.overview(&[7], &[], &Filters::default(), "2024-12-30", "2025-01-06")?;
         assert_eq!(stats.pointer("/counts/overdue"), Some(&json!(1)));
         assert_eq!(
@@ -1030,6 +1044,40 @@ mod tests {
     }
 
     #[test]
+    fn workspace_combines_multi_selection_before_paging() -> StoreResult<()> {
+        let mut index = fixture()?;
+        index.batch(
+            7,
+            Parent::Issue,
+            &[doc(4, false), doc(5, true)],
+            &json!({ "updatedAt": "2025-01-06T00:00:00Z" }),
+            None,
+        )?;
+        let plan: PlanFilters = serde_json::from_value(json!({
+            "mode": "all",
+            "teams": ["Other", "Platform"],
+            "states": ["opened", "closed"],
+            "labels": ["Review", "In progress"],
+            "anyLabel": true,
+        }))?;
+        let mut selections = Filters {
+            projects: Some(vec![7, 8]),
+            assignees: Some(vec![23, 81]),
+            milestones: Some(vec![16, 17]),
+            ..Filters::default()
+        };
+        let all = index.workspace(&[7], &[], &selections, Some(&plan), 0, 25)?;
+        assert_eq!(all.pointer("/items"), Some(&json!([])));
+        selections.any_assignee = true;
+        let either = index.workspace(&[7], &[], &selections, Some(&plan), 0, 1)?;
+        assert_eq!(either.pointer("/items/0/iid"), Some(&json!(4)));
+        assert_eq!(either.pointer("/hasMore"), Some(&json!(false)));
+        let stats = index.overview(&[7], &[], &selections, "2024-12-30", "2025-01-06")?;
+        assert_eq!(stats.pointer("/counts/open"), Some(&json!(1)));
+        Ok(())
+    }
+
+    #[test]
     fn advanced_search_filters_parents_and_comments_before_paging() -> StoreResult<()> {
         let mut index = fixture()?;
         let date = "2025-01-06T00:00:00Z";
@@ -1068,6 +1116,19 @@ mod tests {
         assert_eq!(next.pointer("/items/0/doc/iid"), Some(&json!(4)));
         assert_eq!(next.pointer("/items/0/doc/noteId"), Some(&Value::Null));
         assert_eq!(next.pointer("/hasMore"), Some(&json!(false)));
+        let combined = filtered_search(
+            &index.db,
+            &[7],
+            Some("issue"),
+            None,
+            &[],
+            "",
+            0,
+            10,
+            &json!({ "states": ["opened", "closed"] }),
+        )?;
+        assert_eq!(combined.pointer("/items/0/doc/iid"), Some(&json!(5)));
+        assert_eq!(combined.pointer("/items/1/doc/iid"), Some(&json!(4)));
         let comment = filtered_search(
             &index.db,
             &[7],

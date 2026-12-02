@@ -1,9 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { DesktopActivity } from './desktop-activity.ts';
+import type { FollowedIssueProjects } from './desktop-activity.ts';
 import type { ActivitySnapshot } from './desktop-activity.ts';
 import { mapLimit } from './concurrency.ts';
 import { changeIssue, createDraftIssue } from './workspace-writes.ts';
-import { matchesPlanning, type IssueChange, type IssueChangeResult, type IssueDraft, type WorkspaceData, type WorkspacePlanning } from './workspace-tools.ts';
+import { filterSelection, matchesIssueSelections, matchesPlanning, singleSelection, type IssueChange, type IssueChangeResult, type IssueDraft, type WorkspaceData, type WorkspacePlanning } from './workspace-tools.ts';
 import type { NotificationEdit } from './workspace-integrations.ts';
 import { directCache, type DirectCache } from './direct-cache.ts';
 import { DesktopIndex } from './desktop-index.ts';
@@ -29,9 +30,7 @@ const sameTime = (actual: string, expected: string) => {
 
 function matches(issue: Issue, filters: Filters) {
   const q = filters.q?.trim().toLowerCase();
-  return (!filters.project || filters.project === issue.projectId) &&
-    (filters.assignee === undefined || (filters.assignee === 0 ? !issue.assignees.length : issue.assignees.some(person => person.id === filters.assignee))) &&
-    (filters.milestone === undefined || (issue.milestone?.id ?? 0) === filters.milestone) &&
+  return matchesIssueSelections(issue, filters) &&
     (!filters.label || issue.labels.includes(filters.label)) &&
     (!q || (/^#\d+$/.test(q) ? q === '#' + issue.iid : issue.title.toLowerCase().includes(q)));
 }
@@ -135,8 +134,8 @@ export class DirectReader extends GitLabReader {
     return this.activity ??= new DesktopActivity(this.background, id, this.info.persisted ? this.cache : undefined);
   }
 
-  async observeActivity(listener: (snapshot: ActivitySnapshot) => void) {
-    return (await this.activityForViewer()).observe(listener);
+  async observeActivity(listener: (snapshot: ActivitySnapshot) => void, follows: FollowedIssueProjects) {
+    return (await this.activityForViewer()).observe(listener, follows);
   }
 
   async refreshActivity() { await (await this.activityForViewer()).refresh(true); }
@@ -227,8 +226,6 @@ export class DirectReader extends GitLabReader {
     const result = pageOf([...upcoming, ...timeline([], merges, todos)], page, size);
     return { ...result, total: more ? null : result.total, hasMore: more || result.hasMore };
   }
-  personalPage(page: number, q: string, signal?: AbortSignal) { return this.scopedReader(signal).personalIssues({ page, q }); }
-
   myProjects() {
     return this.projectsList.get('membership', async () => {
       const discovery = ++this.projectDiscovery;
@@ -331,10 +328,12 @@ export class DirectReader extends GitLabReader {
 
   async previewManagementIssues(group: number, filters: Filters & { state?: Issue['state'] }, signal?: AbortSignal): Promise<Page<Issue>> {
     const live = this.scopedReader(signal);
-    const preview = live.managementPreview(group, filters.project, filters.state, filters.q, filters.assignee);
-    const scope = group && !filters.project ? this.workspaceGroup(group) : new Promise<Project[]>((resolve, reject) => {
+    const project = singleSelection(filters.projects, filters.project);
+    const assignee = singleSelection(filters.assignees, filters.assignee);
+    const preview = live.managementPreview(group, project, filters.state, filters.q, assignee);
+    const scope = group && !project ? this.workspaceGroup(group) : new Promise<Project[]>((resolve, reject) => {
       void this.workspaceProjects(group, projects => {
-        if (filters.project ? projects.some(project => project.id === filters.project) : projects.length > 0) resolve(projects);
+        if (project ? projects.some(item => item.id === project) : projects.length > 0) resolve(projects);
       }).then(resolve, reject);
     });
     const [response, authorized] = await Promise.all([preview, scope]);
@@ -374,8 +373,8 @@ export class DirectReader extends GitLabReader {
     if (this.index) {
       const projects = await this.scope(group);
       this.searchIndex.prioritize(projects);
-      const selected = filters.project ? projects.filter(project => project.id === filters.project) : projects;
-      await this.index.schedule(selected, ['issue'], refresh);
+      const selected = filterSelection(filters.projects, filters.project);
+      await this.index.schedule(selected.length ? projects.filter(project => selected.includes(project.id)) : projects, ['issue'], refresh);
       return this.index.overview(projects, filters);
     }
     const snapshot = await this.workspace.get(group, refresh, publish && (value => publish(this.overview(value, filters))));
@@ -395,7 +394,8 @@ export class DirectReader extends GitLabReader {
         }).catch(() => undefined) : undefined;
       const projects = await this.scope(group);
       signal?.throwIfAborted();
-      await this.index.schedule(filters.project ? projects.filter(project => project.id === filters.project) : projects, ['issue']);
+      const selected = filterSelection(filters.projects, filters.project);
+      await this.index.schedule(selected.length ? projects.filter(project => selected.includes(project.id)) : projects, ['issue']);
       const { page: result } = await this.index.workspace(projects, filters, page);
       localShown = result.items.length > 0 || !result.partial;
       if (localShown || page !== 1) return result;
@@ -435,14 +435,17 @@ export class DirectReader extends GitLabReader {
 
   async workbenchPage(group: number, page: number, plan: WorkspacePlanning, publish?: (value: WorkspaceData) => void, signal?: AbortSignal) {
     if (!this.index) return null;
-    const { project, assignee, milestone, state, q } = plan.filters;
-    const filters = { project, assignee, milestone, state, q };
+    const selected = plan.filters;
+    const states = filterSelection(selected.states, selected.state);
+    const { project, projects, assignee, assignees, anyAssignee, milestone, milestones, q } = selected;
+    const state = singleSelection(selected.states, selected.state);
+    const filters = { project, projects, assignee, assignees, anyAssignee, milestone, milestones, state, q };
     const known = group ? this.groupProjectPreviews.get(group) : this.projectPreview;
     let localShown = false;
     const preview = async (): Promise<WorkspaceData | undefined> => {
       const liveState = state ?? (plan.lane === 'closed' || plan.mode === 'complete' ? 'closed' :
-        plan.lane || plan.mode === 'assign' || plan.mode === 'milestone' || plan.mode === 'time' ? 'opened' : undefined);
-      const first = await this.previewManagementIssues(group, { project, assignee, milestone, state: liveState, q }, signal);
+        plan.lane || plan.mode === 'assign' || plan.mode === 'milestone' || plan.mode === 'time' && !states.length ? 'opened' : undefined);
+      const first = await this.previewManagementIssues(group, { ...filters, state: liveState }, signal);
       const issues = first.items.filter(issue => matchesPlanning(issue, plan));
       if (!issues.length) return undefined;
       const current = group ? this.groupProjectPreviews.get(group) : this.projectPreview;
@@ -453,17 +456,17 @@ export class DirectReader extends GitLabReader {
       if (!localShown && value && !signal?.aborted) publish?.(value);
       return value;
     }).catch(() => undefined) : undefined;
-    const projects = await this.scope(group);
+    const scopedProjects = await this.scope(group);
     signal?.throwIfAborted();
-    this.index.prioritize(projects);
-    await this.index.schedule(projects, ['issue']);
-    const result = await this.index.workspace(projects, filters, page, plan);
+    this.index.prioritize(scopedProjects);
+    await this.index.schedule(scopedProjects, ['issue']);
+    const result = await this.index.workspace(scopedProjects, filters, page, plan);
     localShown = result.page.items.length > 0 || !result.page.partial;
     if (!localShown && page === 1) {
       const first = await (early ?? preview().catch(() => undefined));
-      if (first) return { ...first, projects };
+      if (first) return { ...first, projects: scopedProjects };
     }
-    return { ...result, projects, issues: result.page.items };
+    return { ...result, projects: scopedProjects, issues: result.page.items };
   }
 
   async refreshWorkbench(group: number, full: boolean) {
