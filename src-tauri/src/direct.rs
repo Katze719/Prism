@@ -700,6 +700,13 @@ fn allowed_write(method: &Method, path: &str, body: Option<&Value>) -> bool {
 fn issue_action(action: &str, body: Option<&Value>) -> bool {
     match action {
         "subscribe" | "unsubscribe" | "reset_time_estimate" => body.is_none(),
+        "clone" => {
+            only_fields(body, &["to_project_id"])
+                && body
+                    .and_then(|value| value.get("to_project_id"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|id| id > 0)
+        }
         "time_estimate" | "add_spent_time" => {
             only_fields(body, &["duration"])
                 && body
@@ -1257,6 +1264,36 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assertions report fixture mismatches while URL errors propagate separately"
+    )]
+    fn scopes_issue_clone() -> Result<(), Box<dyn std::error::Error>> {
+        let base = instance("https://gitlab.example.test/company")?;
+        let endpoint = base.join("api/v4/projects/32/issues/4/clone")?;
+        let payload = serde_json::json!({ "to_project_id": 55 });
+        let post = |body: &Value, writable| {
+            request_url(
+                &base,
+                endpoint.as_str(),
+                &Method::POST,
+                Some(body),
+                writable,
+            )
+        };
+        assert!(post(&payload, true).is_ok());
+        assert!(post(&payload, false).is_err());
+        for invalid in [
+            serde_json::json!({ "to_project_id": 0 }),
+            serde_json::json!({ "to_project_id": "55" }),
+            serde_json::json!({ "to_project_id": 55, "with_notes": true }),
+        ] {
+            assert!(post(&invalid, true).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     #[expect(

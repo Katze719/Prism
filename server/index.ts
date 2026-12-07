@@ -664,6 +664,19 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     return group ? management.detail(group, ref, user, gitlab) : { issue: await gitlab.issue(ref), editable: false, assignees: [], milestones: [] };
   });
 
+  app.post('/api/issues/:projectId/:iid/clone', async (request, reply) => {
+    const { user, gitlab } = await authed(request);
+    const ref = issueParams.parse(request.params);
+    const { targetProjectId } = z.object({ targetProjectId: z.number().int().positive().safe() }).parse(request.body);
+    const { group } = z.object({ group: id.optional() }).parse(request.query);
+    const issue = await gitlab.cloneIssue(ref, targetProjectId);
+    assigned.clear();
+    if (group) {
+      await management.refresh(group, user, gitlab).catch(() => app.log.warn({ group }, 'GitLab cloned the issue. The group index will refresh.'));
+    }
+    return reply.code(201).send(issue);
+  });
+
   app.patch('/api/groups/:group/issues/:projectId/:iid/plan', async request => {
     const { user, gitlab } = await authed(request);
     const { group, ...ref } = scopedRef.parse(request.params);

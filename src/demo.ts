@@ -88,6 +88,8 @@ const demoEpics: Issue[] = [
   { ...makeIssue(11, 501, 'Workspace refresh', [], null, null, 19, -11), epic: { startDate: day(-7) } },
   { ...makeIssue(13, 501, 'Design system', [], null, null, 19, -7), epic: { startDate: day(7) } },
 ];
+const nextIssueIid = (projectId: number) => Math.max(0, ...[...issues, ...demoEpics]
+  .filter(item => item.projectId === projectId).map(item => item.iid)) + 1;
 const epicMembers = new Map([
   [issueKey(demoEpics[0]), new Set(['10:284', '12:58', '10:276', '10:269', '10:310', '10:400'])],
   [issueKey(demoEpics[1]), new Set(['11:182', '11:201', '11:208', '11:405'])],
@@ -210,7 +212,7 @@ export const demo = {
     const known = createdDrafts.get(draft.id);
     if (known) return { issue: known };
     if (recoverOnly) throw new Error('This draft has not been created.');
-    const iid = Math.max(0, ...[...issues, ...demoEpics].filter(item => item.projectId === draft.projectId).map(item => item.iid)) + 1;
+    const iid = nextIssueIid(draft.projectId);
     const issue = makeIssue(draft.projectId, iid, draft.title, [], null, null, null, 0);
     issue.dueDate = draft.dueDate ?? null;
     issue.milestone = milestones.find(milestone => milestone.id === draft.milestoneId) ?? null;
@@ -361,7 +363,8 @@ export const demo = {
     return { epic: summarizeEpic(issue, members), issues: members, editable: true };
   },
   createEpic: (input: EpicInput) => {
-    const issue = { ...makeIssue(input.projectId, 502 + demoEpics.length, input.title, [], null, null, null, 0),
+    const iid = Math.max(502 + demoEpics.length, nextIssueIid(input.projectId));
+    const issue = { ...makeIssue(input.projectId, iid, input.title, [], null, null, null, 0),
       dueDate: input.dueDate, epic: { startDate: input.startDate } };
     demoEpics.push(issue);
     epicMembers.set(issueKey(issue), new Set());
@@ -377,6 +380,18 @@ export const demo = {
   detail: (ref: IssueRef): IssueDetail | null => {
     const issue = issues.find(issue => issueKey(issue) === issueKey(ref));
     return issue ? { issue, editable: true, assignees: people, milestones } : null;
+  },
+  cloneIssue: (ref: IssueRef, targetProjectId: number): Issue => {
+    const source = demo.detail(ref)?.issue;
+    const project = projects.find(item => item.id === targetProjectId);
+    if (!source || !project) throw new Error('The issue or destination project is unavailable.');
+    const iid = nextIssueIid(project.id);
+    const now = fromNow(0);
+    const issue: Issue = { ...source, id: project.id * 10_000 + iid, iid, projectId: project.id, project: project.name,
+      state: 'opened', closedAt: null, createdAt: now, updatedAt: now, author: demoUser };
+    descriptions.set(workKey({ ...issue, kind: 'issue' }), demo.work({ ...ref, kind: 'issue' }).description);
+    issues.push(issue);
+    return issue;
   },
   plan: (ref: IssueRef, assigneeId: number | null, milestoneId: number | null, expectedUpdatedAt: string) => {
     const current = demo.detail(ref)?.issue;

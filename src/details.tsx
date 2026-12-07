@@ -1,16 +1,17 @@
-import { ArrowLeft, ArrowRight, CalendarDays, CircleDot, ExternalLink, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { ArrowLeft, ArrowRight, CalendarDays, CircleDot, Copy, ExternalLink, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from './api.ts';
 import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
-import type { DetailRef, Discussion, DiscussionNote, Group, MilestoneRef, Person, WorkDetail, WorkRef } from './model.ts';
+import type { DetailRef, Discussion, DiscussionNote, Group, MilestoneRef, Person, Project, WorkDetail, WorkRef } from './model.ts';
 import { canEditMetadata, milestoneRef } from './model.ts';
 import { MarkdownEditor, RichText } from './markdown-editor.tsx';
 import { InlineMentions } from './mentions.tsx';
 import { MetadataDialog } from './metadata-dialog.tsx';
 import { useResource } from './resource.ts';
 import { EpicMembers } from './roadmap.tsx';
+import { ProjectSearch } from './search-dialog.tsx';
 import { Avatar, dateLabel, Empty, errorMessage, IssueTable, MRList, Notice, relative, Tags } from './ui.tsx';
 
 const MergePipeline = lazy(() => import('./merge-pipeline.tsx').then(module => ({ default: module.MergePipeline })));
@@ -31,9 +32,12 @@ function State({ state, draft }: { state: string; draft?: boolean }) {
   return <span className={`record-state ${draft && state === 'opened' ? 'draft' : state}`}><CircleDot size={14} />{label}</span>;
 }
 
-function RecordActions({ url, editable, onEdit, onRefresh }: { url?: string; editable: boolean; onEdit: () => void; onRefresh: () => void }) {
+function RecordActions({ url, editable, onEdit, onRefresh, onClone }: {
+  url?: string; editable: boolean; onEdit: () => void; onRefresh: () => void; onClone?: () => void;
+}) {
   return <div className="record-actions">
     {editable && <button className="button small-button" type="button" onClick={onEdit}><Pencil size={14} /> Edit</button>}
+    {onClone && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onClone}><Copy size={14} /> Clone</button>}
     <button className="icon-button border" type="button" aria-label="Refresh details" onClick={onRefresh}><RefreshCw size={15} /></button>
     {url && <button className="button small-button" type="button" onClick={() => void api.open(url)}>Open in GitLab <ExternalLink size={14} /></button>}
   </div>;
@@ -170,10 +174,52 @@ function Back({ onBack }: { onBack?: () => void }) {
   return onBack && <button className="text-link record-back" type="button" onClick={onBack}><ArrowLeft size={15} /> Back</button>;
 }
 
-export function WorkDialog({ target, group, noteId, viewerId, direct, preference, ...nav }: Navigation & { target: WorkRef; group?: Group; noteId?: number; viewerId: number; direct: boolean; preference: string }) {
+function CloneIssueDialog({ work, group, close, onCloned }: {
+  work: WorkDetail; group?: Group; close: () => void; onCloned: (ref: WorkRef) => void;
+}) {
+  const [project, setProject] = useState<Project>({ id: work.projectId, name: work.project, path: work.projectPath });
+  const [query, setQuery] = useState('');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const input = useRef<HTMLInputElement>(null);
+  const clone = async () => {
+    if (pending) return;
+    setPending(true);
+    setError('');
+    try {
+      const groupId = group && project.path.startsWith(group.path + '/') ? group.id : undefined;
+      const { projectId, iid } = await api.cloneIssue(work, project.id, groupId);
+      onCloned({ kind: 'issue', projectId, iid });
+    } catch (value) {
+      setError(errorMessage(value));
+      setPending(false);
+    }
+  };
+  return <Modal title="Clone issue" close={close} closeDisabled={pending} initialFocus={input}>
+    <div className="quick-search" inert={pending}>
+      <ProjectSearch visible compact draft={query} onChange={setQuery} input={input}
+        selection={{ id: project.id, onSelect: item => { setProject(item); setError(''); } }} />
+    </div>
+    <div className="modal-body record-editor">
+      <p className="record-context" aria-live="polite">Destination project <strong>{project.path || project.name}</strong></p>
+      {error && <Notice error>{error}</Notice>}
+      <div className="form-actions">
+        <button className="button" type="button" disabled={pending} onClick={close}>Cancel</button>
+        <button className="button primary" type="button" disabled={pending} onClick={() => void clone()}>
+          {pending ? 'Cloning…' : 'Clone issue'}
+        </button>
+      </div>
+    </div>
+  </Modal>;
+}
+
+export function WorkDialog({ target, group, noteId, viewerId, direct, writable, preference, ...nav }: Navigation & {
+  target: WorkRef; group?: Group; noteId?: number; viewerId: number; direct: boolean; writable: boolean; preference: string;
+}) {
   const resource = useResource('work', () => api.work(target));
   const [editing, setEditing] = useState<string>();
   const [metadata, setMetadata] = useState(false);
+  const [cloning, setCloning] = useState(false);
   const [draftPending, setDraftPending] = useState(false);
   const [draftError, setDraftError] = useState('');
   const [threadRefresh, setThreadRefresh] = useState(0);
@@ -216,6 +262,7 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, preference
           {work.branches?.source && <div className="record-branches"><code>{work.branches.source}</code><ArrowRight size={14} /><code>{work.branches.target}</code></div>}
         </div>
         <RecordActions url={work.url} editable={work.editable && editing === undefined && !metadata && !draftPending}
+          onClone={writable && work.kind === 'issue' && !work.epic && editing === undefined ? () => setCloning(true) : undefined}
           onEdit={() => { setTab('Overview'); setEditing(work.updatedAt); }} onRefresh={refreshed} />
       </header>
       {direct && work.kind === 'merge_request' && <div className="segments" role="group" aria-label="Merge request view">
@@ -274,6 +321,9 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, preference
       </div>
     </>}
   </div>
+    {cloning && work && <CloneIssueDialog work={work} group={group} close={() => setCloning(false)} onCloned={ref => {
+      setCloning(false); nav.onChange(); nav.onNavigate(ref);
+    }} />}
     {metadata && work && canEditMetadata(work) && <MetadataDialog work={work} preference={preference} close={() => setMetadata(false)}
       onSave={async patch => { await api.editWork(work, patch, scope?.id || undefined); setMetadata(false); saved(); }} />}
   </Modal>;

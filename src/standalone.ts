@@ -563,6 +563,15 @@ export class DirectReader extends GitLabReader {
     });
   }
 
+  async cloneIssue(ref: IssueRef, targetProjectId: number) {
+    this.writeAccess();
+    const issue = await super.cloneIssue(ref, targetProjectId);
+    this.recache(issue.projectId);
+    this.searchIndex.invalidate({ ...ref, kind: 'issue' });
+    this.searchIndex.invalidate({ ...issue, kind: 'issue' });
+    return issue;
+  }
+
   async comment(ref: WorkRef, body: string, thread?: string) {
     this.writeAccess();
     await this.postComment(ref, body, thread);

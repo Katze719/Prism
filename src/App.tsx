@@ -790,7 +790,7 @@ function WorkspaceApp({ mode, switchMode }: { mode?: DesktopMode; switchMode?: (
     {record && (record.target.kind === 'milestone' ?
       <MilestoneDialog key={JSON.stringify(record.target)} target={record.target} {...detailNavigation} /> :
       <WorkDialog key={JSON.stringify([record.target, record.noteId])} target={record.target} noteId={record.noteId} group={record.group ?? recordGroup}
-        viewerId={viewer.user.id} direct={direct} preference={personalPreference} {...detailNavigation} />)}
+        viewerId={viewer.user.id} direct={direct} writable={viewer.direct?.writable ?? true} preference={personalPreference} {...detailNavigation} />)}
     {dialog === 'search' && <GlobalSearchDialog direct={direct} preference={personalPreference} onAdvanced={showAdvanced} onFailedReviews={failedReviews} close={() => setDialog(undefined)} onSelect={hit => openRecord({ kind: hit.parent, projectId: hit.projectId, iid: hit.iid }, hit.noteId ?? undefined)} />}
     {dialog === 'settings' && <SettingsDialog viewer={{ ...viewer, groups }} activeGroup={group} preference={personalPreference} close={() => setDialog(undefined)}
       signInHelp={<SignInHelpLauncher initial={direct ? viewer.direct?.oauth ? 'oauth' : 'token' : desktop ? 'pair' : 'web'} />} onChange={async () => {

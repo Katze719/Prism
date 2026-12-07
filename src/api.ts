@@ -126,6 +126,9 @@ export const api = {
     isDemo ? (await sample()).workEditOptions(ref) : request<WorkOptions>(workPath(ref) + '/edit-options'),
   editWork: async (ref: WorkRef, patch: WorkEdit, group?: number) => direct() ? directRead(client => client.saveWork(ref, patch)) : isDemo ? (await sample()).editWork(ref, patch) :
     request<WorkDetail>(workPath(ref) + params({ group }), 'PUT', patch),
+  cloneIssue: async (ref: IssueRef, targetProjectId: number, group?: number): Promise<Issue> =>
+    direct() ? directRead(client => client.cloneIssue(ref, targetProjectId)) : isDemo ? (await sample()).cloneIssue(ref, targetProjectId) :
+      request(`/api/issues/${refPath(ref)}/clone` + params({ group }), 'POST', { targetProjectId }),
   discussions: async (ref: WorkRef) => direct() ? directRead(client => client.discussions(ref)) :
     isDemo ? (await sample()).discussions(ref) : request<Discussion[]>(workPath(ref) + '/discussions'),
   postComment: async (ref: WorkRef, body: string, thread?: string) => {

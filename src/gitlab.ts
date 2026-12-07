@@ -974,6 +974,13 @@ export abstract class GitLabReader {
     return this.normalizeIssue(result);
   }
 
+  async cloneIssue(ref: IssueRef, targetProjectId: number) {
+    const result = await this.rest<RawIssue>(`projects/${ref.projectId}/issues/${ref.iid}/clone`, {}, 'POST', {
+      to_project_id: targetProjectId,
+    });
+    return this.normalizeIssue(result);
+  }
+
   async createEpic(input: EpicInput) {
     const result = await this.rest<RawIssue>(`projects/${input.projectId}/issues`, {}, 'POST', {
       title: input.title, description: epicDescription(input.description, input.startDate),

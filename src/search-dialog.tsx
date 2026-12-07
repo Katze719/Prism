@@ -1,4 +1,4 @@
-import { AtSign, Bookmark, ChevronRight, CircleDot, ExternalLink, FolderGit2, GitPullRequest, Layers3, LoaderCircle, RefreshCw, Search } from 'lucide-react';
+import { AtSign, Bookmark, Check, ChevronRight, CircleDot, ExternalLink, FolderGit2, GitPullRequest, Layers3, LoaderCircle, RefreshCw, Search } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { api, ApiError, desktopIndexEnabled, isDemo } from './api.ts';
 import { Modal } from './modal.tsx';
@@ -83,9 +83,10 @@ function SearchWorkspace({ input, seed, groups, onOpenProject, onAdvanced, ...ac
   </div>;
 }
 
-function ProjectSearch({ visible, compact, draft, onChange, onOpen, onAdvanced }: {
+export function ProjectSearch({ visible, compact, draft, onChange, onOpen, onAdvanced, input, selection }: {
   visible: boolean; compact: boolean; draft: string; onChange: (value: string) => void;
   onOpen?: () => void; onAdvanced?: (seed: SearchSeed) => void;
+  input?: React.RefObject<HTMLInputElement | null>; selection?: { id: number; onSelect: (project: Project) => void };
 }) {
   const [{ q, page }, setQuery] = useState(() => ({ q: draft.trim(), page: 1 }));
   const text = draft.trim();
@@ -101,7 +102,7 @@ function ProjectSearch({ visible, compact, draft, onChange, onOpen, onAdvanced }
   const error = pending ? undefined : projects.error;
   return <div className={compact ? 'modal-body project-search' : 'card advanced-search project-search'}>
     <label className="search-input"><Search size={17} aria-hidden="true" />
-      <input type="search" aria-label="Search GitLab projects" placeholder="Search by project name, slug, or ID" maxLength={200}
+      <input ref={input} type="search" aria-label="Search GitLab projects" placeholder="Search by project name, slug, or ID" maxLength={200}
         value={draft} onChange={event => onChange(event.target.value)} />
     </label>
     {onAdvanced && desktopIndexEnabled() && <button className="text-link" type="button"
@@ -113,6 +114,11 @@ function ProjectSearch({ visible, compact, draft, onChange, onOpen, onAdvanced }
       {result.items.map(project => {
         const label = <><FolderGit2 size={16} aria-hidden="true" /><span><strong>{project.name}</strong>
           <small>{project.path} · #{project.id}</small></span></>;
+        if (selection) return <li key={project.id}>
+          <button type="button" aria-pressed={selection.id === project.id} onClick={() => selection.onSelect(project)}>
+            {label}{selection.id === project.id && <Check size={14} aria-hidden="true" />}
+          </button>
+        </li>;
         return <li key={project.id}>{project.url
           ? <button type="button" title="Open in GitLab" onClick={() => { onOpen?.(); void api.open(project.url); }}>
             {label}<ExternalLink size={14} aria-hidden="true" />
