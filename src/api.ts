@@ -1,5 +1,5 @@
 import type { DiffPosition } from './model.ts';
-import type { Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Project, SearchFilters, SearchKind, SearchPage, Todo, UserProfile, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
+import type { CherryPickResult, CherryPickTarget, Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Project, SearchFilters, SearchKind, SearchPage, Todo, UserProfile, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
 import { issueKey, mergePage, pageOf, sortIssuesByDate, todoPage } from './model.ts';
 import type { Group, IssueDateOrder, IssueStateFilter, MergeRole, MergeState } from './model.ts';
 import type { SearchUpdates } from './local-search.ts';
@@ -122,6 +122,12 @@ export const api = {
   postDiffComment: (ref: WorkRef, body: string, position: DiffPosition) => directRead(client => client.postDiffComment(ref, body, position)),
   work: async (ref: WorkRef) => direct() ? directRead(client => client.work(ref)) :
     isDemo ? (await sample()).work(ref) : request<WorkDetail>(workPath(ref)),
+  cherryPickBranches: async (project: number, signal?: AbortSignal): Promise<string[]> =>
+    direct() ? directRead(client => client.scopedReader(signal).writableBranches(project)) : isDemo ? (await sample()).cherryPickBranches(project) :
+      request(`/api/projects/${project}/cherry-pick-branches`, 'GET', undefined, signal),
+  cherryPickMerge: async (ref: WorkRef, target: CherryPickTarget): Promise<CherryPickResult> =>
+    direct() ? directRead(client => client.cherryPickMerge(ref, target)) : isDemo ? (await sample()).cherryPickMerge(ref, target) :
+      request(workPath(ref) + '/cherry-pick', 'POST', target),
   workEditOptions: async (ref: WorkRef) => direct() ? directRead(client => client.workEditOptions(ref)) :
     isDemo ? (await sample()).workEditOptions(ref) : request<WorkOptions>(workPath(ref) + '/edit-options'),
   editWork: async (ref: WorkRef, patch: WorkEdit, group?: number) => direct() ? directRead(client => client.saveWork(ref, patch)) : isDemo ? (await sample()).editWork(ref, patch) :
@@ -129,6 +135,12 @@ export const api = {
   cloneIssue: async (ref: IssueRef, targetProjectId: number, group?: number): Promise<Issue> =>
     direct() ? directRead(client => client.cloneIssue(ref, targetProjectId)) : isDemo ? (await sample()).cloneIssue(ref, targetProjectId) :
       request(`/api/issues/${refPath(ref)}/clone` + params({ group }), 'POST', { targetProjectId }),
+  issueLinks: async (ref: IssueRef, signal?: AbortSignal): Promise<Dependency[]> =>
+    direct() ? directRead(client => client.scopedReader(signal).links(ref)) : isDemo ? (await sample()).links(ref) :
+      request<Dependency[]>(`/api/issues/${refPath(ref)}/links`, 'GET', undefined, signal),
+  relatedMergeRequests: async (ref: IssueRef, signal?: AbortSignal): Promise<MergeRequest[]> =>
+    direct() ? directRead(client => client.scopedReader(signal).relatedMergeRequests(ref)) : isDemo ? (await sample()).relatedMergeRequests(ref) :
+      request<MergeRequest[]>(`/api/issues/${refPath(ref)}/related-merge-requests`, 'GET', undefined, signal),
   discussions: async (ref: WorkRef) => direct() ? directRead(client => client.discussions(ref)) :
     isDemo ? (await sample()).discussions(ref) : request<Discussion[]>(workPath(ref) + '/discussions'),
   postComment: async (ref: WorkRef, body: string, thread?: string) => {

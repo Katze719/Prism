@@ -162,6 +162,8 @@ export type WorkRef = IssueRef & { kind: SearchParent };
 export type MilestoneRef = MilestoneScope & { kind: 'milestone'; id: number };
 export type DetailRef = WorkRef | MilestoneRef;
 export type WorkState = 'opened' | 'closed' | 'merged' | 'locked';
+export type CherryPickTarget = { projectId: number; branch: string };
+export type CherryPickResult = { sha: string; url: string };
 export type PipelineSummary = { id: number; projectId: number; status: string; sha: string; url: string };
 export type PipelineJob = { id: number; name: string; stage: string; status: string; url: string; artifacts: boolean };
 export type JobTrace = { text: string; truncated: boolean };
@@ -175,6 +177,7 @@ export type WorkDetail = WorkRef & {
   reviewers: Person[]; milestone: Milestone | null; dueDate: string | null; epic?: EpicMetadata;
   reviewChecklist?: ReviewChecklistEntry[];
   branches?: { source: string; target: string; draft: boolean };
+  mergeCommit?: string;
   editable: boolean; canComment: boolean; canPlan: boolean;
 };
 export type WorkEdit = {

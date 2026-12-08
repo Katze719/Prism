@@ -1,10 +1,10 @@
-import { ArrowLeft, ArrowRight, CalendarDays, CircleDot, Copy, ExternalLink, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarDays, ChevronRight, CircleDot, Copy, ExternalLink, GitCommitHorizontal, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from './api.ts';
 import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
-import type { DetailRef, Discussion, DiscussionNote, Group, MilestoneRef, Person, Project, WorkDetail, WorkRef } from './model.ts';
+import type { CherryPickResult, Dependency, DetailRef, Discussion, DiscussionNote, Group, MergeRequest, MilestoneRef, Person, Project, WorkDetail, WorkRef } from './model.ts';
 import { canEditMetadata, milestoneRef } from './model.ts';
 import { MarkdownEditor, RichText } from './markdown-editor.tsx';
 import { InlineMentions } from './mentions.tsx';
@@ -12,10 +12,11 @@ import { MetadataDialog } from './metadata-dialog.tsx';
 import { useResource } from './resource.ts';
 import { EpicMembers } from './roadmap.tsx';
 import { ProjectSearch } from './search-dialog.tsx';
-import { Avatar, dateLabel, Empty, errorMessage, IssueTable, MRList, Notice, relative, Tags } from './ui.tsx';
+import { Avatar, dateLabel, dependencyIcon, Empty, errorMessage, IssueTable, MRList, Notice, relative, Tags } from './ui.tsx';
 
 const MergePipeline = lazy(() => import('./merge-pipeline.tsx').then(module => ({ default: module.MergePipeline })));
 const MergeChanges = lazy(() => import('./merge-changes.tsx').then(module => ({ default: module.MergeChanges })));
+const relationshipLabel = { related: 'Related', blocks: 'Blocks', blocked_by: 'Blocked by' };
 
 type Navigation = { close: () => void; back?: () => void; onNavigate: (ref: DetailRef) => void; onChange: () => void };
 
@@ -32,12 +33,13 @@ function State({ state, draft }: { state: string; draft?: boolean }) {
   return <span className={`record-state ${draft && state === 'opened' ? 'draft' : state}`}><CircleDot size={14} />{label}</span>;
 }
 
-function RecordActions({ url, editable, onEdit, onRefresh, onClone }: {
-  url?: string; editable: boolean; onEdit: () => void; onRefresh: () => void; onClone?: () => void;
+function RecordActions({ url, editable, onEdit, onRefresh, onClone, onCherryPick }: {
+  url?: string; editable: boolean; onEdit: () => void; onRefresh: () => void; onClone?: () => void; onCherryPick?: () => void;
 }) {
   return <div className="record-actions">
     {editable && <button className="button small-button" type="button" onClick={onEdit}><Pencil size={14} /> Edit</button>}
     {onClone && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onClone}><Copy size={14} /> Clone</button>}
+    {onCherryPick && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onCherryPick}><GitCommitHorizontal size={14} /> Cherry-pick</button>}
     <button className="icon-button border" type="button" aria-label="Refresh details" onClick={onRefresh}><RefreshCw size={15} /></button>
     {url && <button className="button small-button" type="button" onClick={() => void api.open(url)}>Open in GitLab <ExternalLink size={14} /></button>}
   </div>;
@@ -213,6 +215,60 @@ function CloneIssueDialog({ work, group, close, onCloned }: {
   </Modal>;
 }
 
+function CherryPickDialog({ work, close }: { work: WorkDetail; close: () => void }) {
+  const [project, setProject] = useState<Project>();
+  const [branch, setBranch] = useState<string>();
+  const [query, setQuery] = useState('');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState<CherryPickResult>();
+  const input = useRef<HTMLInputElement>(null);
+  const branches = useResource<string[]>(`cherry-pick-branches:${project?.id}`, (_, signal) => api.cherryPickBranches(project!.id, signal), Boolean(project));
+  const options = branches.data?.map(name => ({ value: name, label: name }));
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!project || !branch || !branches.data?.includes(branch) || pending) return;
+    setPending(true);
+    setError('');
+    try { setResult(await api.cherryPickMerge(work, { projectId: project.id, branch })); }
+    catch (value) { setError(errorMessage(value)); }
+    finally { setPending(false); }
+  };
+  return <Modal title="Cherry-pick merge commit" close={close} closeDisabled={pending} initialFocus={input}>
+    {result ? <div className="modal-body record-editor">
+      <Notice>Cherry-picked <code>{result.sha.slice(0, 8)}</code> into <strong>{project?.path}</strong> on <strong>{branch}</strong>.</Notice>
+      <div className="form-actions">
+        {result.url && <button className="button" type="button" onClick={() => void api.open(result.url)}>Open commit in GitLab <ExternalLink size={14} /></button>}
+        <button className="button primary" type="button" onClick={close}>Done</button>
+      </div>
+    </div> : <>
+      <div className="quick-search" inert={pending}>
+        <ProjectSearch visible compact draft={query} onChange={setQuery} input={input}
+          selection={{ id: project?.id ?? 0, onSelect: item => {
+            setBranch(undefined);
+            setProject(item.id === work.projectId ? undefined : item);
+            setError(item.id === work.projectId ? 'Choose a different target project.' : '');
+          } }} />
+      </div>
+      <form className="modal-body record-editor" onSubmit={submit}>
+        <p className="record-context" aria-live="polite">Target project <strong>{project?.path ?? 'Choose a project'}</strong></p>
+        {branches.error && <RequestError message={branches.error} retry={branches.reload} />}
+        {project && !branches.data && !branches.error && <Loading>Loading branches…</Loading>}
+        {branches.data?.length === 0 && <p className="record-empty">No branches you can push to.</p>}
+        {options && options.length > 0 && <Dropdown label="Target branch" caption="Target branch" value={branch} options={options}
+          disabled={pending} onChange={name => { setBranch(name); setError(''); }} />}
+        {error && <Notice error>{error}</Notice>}
+        <div className="form-actions">
+          <button className="button" type="button" disabled={pending} onClick={close}>Cancel</button>
+          <button className="button primary" type="submit" disabled={pending || !branch || !branches.data?.includes(branch)}>
+            {pending ? 'Cherry-picking…' : 'Cherry-pick'}
+          </button>
+        </div>
+      </form>
+    </>}
+  </Modal>;
+}
+
 export function WorkDialog({ target, group, noteId, viewerId, direct, writable, preference, ...nav }: Navigation & {
   target: WorkRef; group?: Group; noteId?: number; viewerId: number; direct: boolean; writable: boolean; preference: string;
 }) {
@@ -220,6 +276,7 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
   const [editing, setEditing] = useState<string>();
   const [metadata, setMetadata] = useState(false);
   const [cloning, setCloning] = useState(false);
+  const [cherryPicking, setCherryPicking] = useState(false);
   const [draftPending, setDraftPending] = useState(false);
   const [draftError, setDraftError] = useState('');
   const [threadRefresh, setThreadRefresh] = useState(0);
@@ -228,10 +285,17 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
   const work = resource.data;
   const scope = work && group && (group.id === 0 || work.projectPath.startsWith(group.path + '/')) ? group : undefined;
   const epic = useResource(`epic-members:${work?.updatedAt}`, () => api.epic(scope!.id, target), Boolean(work?.epic && scope));
+  const isIssue = work?.kind === 'issue';
+  const issueLinks = useResource<Dependency[]>('issue-links', (_, signal) => api.issueLinks(target, signal), isIssue);
+  const mergeLinks = useResource<MergeRequest[]>('related-merge-requests', (_, signal) => api.relatedMergeRequests(target, signal), isIssue);
   const linkedMilestone = milestoneRef(work?.milestone);
   const TypeIcon = work?.epic ? Layers3 : target.kind === 'issue' ? CircleDot : GitPullRequest;
   const type = work?.epic ? 'Epic' : target.kind === 'issue' ? 'Issue' : 'Merge request';
-  const refreshed = () => { resource.reload(); setThreadRefresh(value => value + 1); };
+  const refreshed = () => {
+    resource.reload();
+    setThreadRefresh(value => value + 1);
+    if (isIssue) { issueLinks.reload(); mergeLinks.reload(); }
+  };
   const saved = () => { resource.reload(); nav.onChange(); };
   const toggleDraft = async () => {
     if (!work?.branches || draftPending) return;
@@ -263,6 +327,7 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
         </div>
         <RecordActions url={work.url} editable={work.editable && editing === undefined && !metadata && !draftPending}
           onClone={writable && work.kind === 'issue' && !work.epic && editing === undefined ? () => setCloning(true) : undefined}
+          onCherryPick={writable && work.state === 'merged' && work.mergeCommit && editing === undefined ? () => setCherryPicking(true) : undefined}
           onEdit={() => { setTab('Overview'); setEditing(work.updatedAt); }} onRefresh={refreshed} />
       </header>
       {direct && work.kind === 'merge_request' && <div className="segments" role="group" aria-label="Merge request view">
@@ -290,6 +355,34 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
                 setEditing(undefined); saved();
               }} /> : work.description ? <RichText text={work.description} base={work.url} /> : <p className="muted">No description.</p>}
           </section>
+          {isIssue && <>
+            <section className="record-card" aria-label="Related issues">
+              <h4>Related issues</h4>
+              <RequestError message={issueLinks.error} retry={issueLinks.reload} />
+              {!issueLinks.data && !issueLinks.error && <Loading>Loading related issues…</Loading>}
+              {issueLinks.data && (issueLinks.data.length ? <ul className="feed">
+                {issueLinks.data.map(({ issue, kind }) => {
+                  const Icon = dependencyIcon[kind];
+                  return <li key={`${issue.projectId}:${issue.iid}:${kind}`}><button className="feed-row" type="button"
+                    onClick={() => nav.onNavigate({ kind: 'issue', projectId: issue.projectId, iid: issue.iid })}>
+                    <span className="event-icon blue"><Icon size={16} aria-hidden="true" /></span>
+                    <span className="feed-text"><strong><InlineMentions text={issue.title} /></strong>
+                      <small>{issue.project} · #{issue.iid} · {relationshipLabel[kind]}</small></span>
+                    <State state={issue.state} /><ChevronRight className="row-chevron" size={15} aria-hidden="true" />
+                  </button></li>;
+                })}
+              </ul> : <p className="record-empty">No related issues.</p>)}
+            </section>
+            <section className="record-card" aria-label="Related merge requests">
+              <h4>Related merge requests</h4>
+              <RequestError message={mergeLinks.error} retry={mergeLinks.reload} />
+              {!mergeLinks.data && !mergeLinks.error && <Loading>Loading related merge requests…</Loading>}
+              {mergeLinks.data && (mergeLinks.data.length ? <MRList items={mergeLinks.data} onMerge={merge => {
+                if (merge.projectId) nav.onNavigate({ kind: 'merge_request', projectId: merge.projectId, iid: merge.iid });
+                else void api.open(merge.url);
+              }} /> : <p className="record-empty">No related merge requests.</p>)}
+            </section>
+          </>}
           {work.epic && scope && <section className="record-card" aria-label="Epic issues">
             <h4>Epic issues</h4><RequestError message={epic.error} retry={epic.reload} />
             {epic.data && <EpicMembers group={scope} detail={epic.data}
@@ -324,6 +417,7 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
     {cloning && work && <CloneIssueDialog work={work} group={group} close={() => setCloning(false)} onCloned={ref => {
       setCloning(false); nav.onChange(); nav.onNavigate(ref);
     }} />}
+    {cherryPicking && work && <CherryPickDialog work={work} close={() => setCherryPicking(false)} />}
     {metadata && work && canEditMetadata(work) && <MetadataDialog work={work} preference={preference} close={() => setMetadata(false)}
       onSave={async patch => { await api.editWork(work, patch, scope?.id || undefined); setMetadata(false); saved(); }} />}
   </Modal>;

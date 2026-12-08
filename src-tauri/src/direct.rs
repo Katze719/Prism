@@ -15,6 +15,8 @@ use crate::Desktop;
 
 #[path = "direct_cache.rs"]
 pub mod cache;
+#[path = "direct_cherry_pick.rs"]
+pub mod cherry_pick;
 #[path = "direct_index.rs"]
 pub mod index;
 #[path = "direct_oauth.rs"]
@@ -369,6 +371,12 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
         ] if positive_id(id) => true,
         ["projects", id, "users" | "labels"] if positive_id(id) => true,
         ["projects", id, "packages"] if positive_id(id) => true,
+        ["projects", id, "repository", "branches"] if positive_id(id) => true,
+        ["projects", id, "issues", iid, "related_merge_requests"]
+            if positive_id(id) && positive_id(iid) =>
+        {
+            true
+        }
         [
             "projects",
             id,
@@ -1462,6 +1470,8 @@ mod tests {
             "projects/32/merge_requests/4/discussions?per_page=100&page=2",
             "projects/32/merge_requests/4/participants?per_page=100&page=1",
             "projects/32/issues/4/participants?per_page=100&page=1",
+            "projects/32/issues/4/related_merge_requests?per_page=100&page=2",
+            "projects/32/repository/branches?per_page=100&page=2",
             "groups/12/milestones/3",
             "groups/12/merge_requests?milestone=Release+1&scope=all&page=1",
         ] {
@@ -1477,6 +1487,7 @@ mod tests {
             "https://gitlab.example.test/company/api/v4/projects/32/issues/4/notes",
             "https://gitlab.example.test/company/api/v4/projects/32/issues?private_token=example",
             "https://gitlab.example.test/company/api/v4/projects/32/issues/4/discussions?access_token=example",
+            "https://gitlab.example.test/company/api/v4/projects/32/issues/4/related_merge_requests?access_token=example",
             "https://gitlab.example.test/company/api/v4/personal_access_tokens/self",
             "https://gitlab.example.test/company/api/v4/issues?access_token=example",
             "https://user@gitlab.example.test/company/api/v4/user",

@@ -504,6 +504,20 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     return { ...work, ...await gitlab.workPermissions(work) };
   });
 
+  app.get('/api/projects/:projectId/cherry-pick-branches', async request => {
+    const { projectId } = z.object({ projectId: id }).parse(request.params);
+    const { gitlab } = await authed(request);
+    return gitlab.writableBranches(projectId);
+  });
+
+  app.post('/api/work/merge_request/:projectId/:iid/cherry-pick', { bodyLimit: 8192 }, async request => {
+    const ref = issueParams.parse(request.params);
+    const target = z.object({ projectId: z.number().int().positive().safe(), branch: z.string().min(1).max(1024).refine(value => !value.includes('\0')) }).parse(request.body);
+    const { user, gitlab } = await authed(request);
+    attempt(`cherry-pick:${user.id}`, 8, 60_000);
+    return gitlab.cherryPickMerge({ ...ref, kind: 'merge_request' }, target);
+  });
+
   app.get('/api/work/:kind/:projectId/:iid/edit-options', async request => {
     const ref = workParams.parse(request.params);
     const { gitlab } = await authed(request);
@@ -662,6 +676,16 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     const ref = issueParams.parse(request.params);
     const { group } = z.object({ group: id.optional() }).parse(request.query);
     return group ? management.detail(group, ref, user, gitlab) : { issue: await gitlab.issue(ref), editable: false, assignees: [], milestones: [] };
+  });
+
+  app.get('/api/issues/:projectId/:iid/links', async request => {
+    const { gitlab } = await authed(request);
+    return gitlab.links(issueParams.parse(request.params));
+  });
+
+  app.get('/api/issues/:projectId/:iid/related-merge-requests', async request => {
+    const { gitlab } = await authed(request);
+    return gitlab.relatedMergeRequests(issueParams.parse(request.params));
   });
 
   app.post('/api/issues/:projectId/:iid/clone', async (request, reply) => {

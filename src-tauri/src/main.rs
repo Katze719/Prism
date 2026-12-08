@@ -137,10 +137,14 @@ impl Desktop {
         signed: bool,
     ) -> Result<Response, String> {
         let url = self.endpoint(path)?;
+        let cherry_pick = method == Method::POST && path.ends_with("/cherry-pick");
         let mut request = self
             .client
             .request(method, url)
             .header("Accept", "application/json");
+        if cherry_pick {
+            request = request.timeout(Duration::from_secs(90));
+        }
         if signed && let Some(token) = self.session()? {
             request = request.bearer_auth(token);
         }
@@ -390,6 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             direct::commands::prism_direct_disconnect,
             direct::commands::prism_direct_request,
             direct::commands::prism_direct_cancel_request,
+            direct::cherry_pick::prism_cherry_pick,
             direct::commands::prism_workspace_ai,
             workspace_export::prism_save_workspace_export,
             direct::cache::prism_direct_cache,

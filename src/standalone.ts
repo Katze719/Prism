@@ -14,7 +14,7 @@ import { summarizeEpic } from './epics.ts';
 import { GitLabError, GitLabReader, HttpError } from './gitlab.ts';
 import { LocalSearch, type SearchProjects, type SearchUpdates } from './local-search.ts';
 import { summarize } from './metrics.ts';
-import type { Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PipelineSummary, Project, SearchFilters, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
+import type { CherryPickResult, CherryPickTarget, Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PipelineSummary, Project, SearchFilters, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
 import { canEditMetadata, isMention, issueKey, matchesTabQuery, pageOf, personalOverview, timeline, timelinePage, todoPage } from './model.ts';
 import { Recent } from './recent.ts';
 
@@ -547,6 +547,11 @@ export class DirectReader extends GitLabReader {
   async work(ref: WorkRef) {
     const work = await this.workDetail(ref);
     return this.info.writable ? { ...work, ...await this.workPermissions(work) } : work;
+  }
+
+  cherryPickMerge(ref: WorkRef, target: CherryPickTarget) {
+    this.writeAccess();
+    return invoke<CherryPickResult>('prism_cherry_pick', { generation: this.info.generation, project: ref.projectId, iid: ref.iid, target });
   }
 
   async workEditOptions(ref: WorkRef) {

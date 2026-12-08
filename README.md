@@ -36,6 +36,8 @@ Install Rust 1.96 or newer and the [Tauri prerequisites](https://v2.tauri.app/st
 
 Connect directly with a personal access token or OAuth. Both workspaces, editing, and search work without a Prism server. Open **Sign-in help** on the login screen for the illustrated setup.
 
+Install Git for cross-project cherry-picks in direct desktop mode or when running the Prism server outside Docker. Open a merged merge request with a recorded merge or squash commit, choose **Cherry-pick**, and select an existing branch you can push to in another project.
+
 The direct desktop connection keeps an encrypted, account-scoped index on disk. GitLab supplies the first results while the index catches up. Issues and merge requests are indexed before the discussion backlog, and indexing resumes after a restart. Build with `VITE_PRISM_DESKTOP_INDEX=false` to use the previous index during rollout.
 
 For a repeatable real GitLab query benchmark, start the local GitLab fixture and run `npm run test:desktop:gitlab`. The script runs the current desktop reader over loopback, 150 ms at 1 MiB/s, and 400 ms at 128 KiB/s. Each result includes median and p95 latency, request count, bytes, and GitLab errors. Set `PRISM_BENCH_BASELINE` to a checkout with its npm dependencies installed to compare revisions. For larger staging fixtures, provide `PRISM_BENCH_GITLAB_URL`, `PRISM_BENCH_GITLAB_TOKEN`, `PRISM_BENCH_GITLAB_GROUP`, and `PRISM_BENCH_RUNS=30` in the environment. Use a read-only test account.

@@ -5,10 +5,11 @@ import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api, desktop } from './api.ts';
 import { rehypeCollapsibleSections } from './collapsible-markdown.ts';
-import { rehypeMentions } from './mention-markdown.ts';
-import { PersonMention } from './mentions.tsx';
+import { rehypeGitLabReferences } from './gitlab-markdown.ts';
+import { PersonMention, useGitLabUrl } from './mentions.tsx';
 
-export function RichText({ text, base }: { text: string; base: string }) {
+export function RichText({ text, base, projectPath }: { text: string; base: string; projectPath?: string }) {
+  const gitlabUrl = useGitLabUrl();
   const link = (value?: string) => {
     const safe = value && defaultUrlTransform(value);
     if (!safe) return '';
@@ -22,7 +23,7 @@ export function RichText({ text, base }: { text: string; base: string }) {
   const collapsible = /<details[\s>]/i.test(text);
   return <div className="markdown"><Markdown skipHtml remarkPlugins={[remarkGfm]}
     remarkRehypeOptions={collapsible ? { clobberPrefix: '' } : undefined}
-    rehypePlugins={collapsible ? [rehypeCollapsibleSections, rehypeMentions] : [rehypeMentions]} components={{
+    rehypePlugins={[...(collapsible ? [rehypeCollapsibleSections] : []), [rehypeGitLabReferences, { base, gitlabUrl, projectPath }]]} components={{
     a: ({ href, children }) => anchor(link(href), children),
     img: ({ src, alt }) => anchor(link(src), alt || 'Open attachment'),
     span: ({ node, children, ...props }) => {
@@ -47,9 +48,9 @@ const tools = [
 ];
 const maxLength = 50_000;
 
-export function MarkdownEditor({ label, value, onChange, base, placeholder, rows = 5, disabled, name }: {
+export function MarkdownEditor({ label, value, onChange, base, projectPath, placeholder, rows = 5, disabled, name }: {
   label: string; value: string; onChange: (text: string) => void; base: string;
-  placeholder?: string; rows?: number; disabled?: boolean; name?: string;
+  projectPath?: string; placeholder?: string; rows?: number; disabled?: boolean; name?: string;
 }) {
   const [preview, setPreview] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -101,7 +102,7 @@ export function MarkdownEditor({ label, value, onChange, base, placeholder, rows
       <button type="button" aria-pressed={preview} onClick={() => setPreview(true)}>Preview</button>
     </div>
     {preview ? <div className="markdown-preview">
-      {value.trim() ? <RichText text={value} base={base} /> : <p className="muted">Nothing to preview.</p>}
+      {value.trim() ? <RichText text={value} base={base} projectPath={projectPath} /> : <p className="muted">Nothing to preview.</p>}
     </div> : <>
       <div className="markdown-tools" role="group" aria-label="Markdown formatting">
         {tools.map(tool => <button key={tool.label} className="icon-button" type="button" title={tool.label}

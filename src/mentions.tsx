@@ -2,13 +2,15 @@ import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, 
 import type { CSSProperties, ReactNode } from 'react';
 import { api, desktop } from './api.ts';
 import type { Person, UserProfile } from './model.ts';
-import { splitMentions } from './mention-markdown.ts';
+import { splitMentions } from './gitlab-markdown.ts';
 import { Recent } from './recent.ts';
 import { useResource } from './resource.ts';
 import { Avatar } from './ui.tsx';
 
 type MentionAccount = { viewer: Person; gitlabUrl: string | null; profiles: Recent<UserProfile | null> };
 const Context = createContext<MentionAccount | null>(null);
+
+export const useGitLabUrl = () => useContext(Context)?.gitlabUrl;
 
 export function MentionProvider({ viewer, gitlabUrl, children }: { viewer: Person; gitlabUrl: string | null; children: ReactNode }) {
   const profiles = useMemo(() => new Recent<UserProfile | null>(5 * 60_000, 200), [viewer.id, gitlabUrl]);

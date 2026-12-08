@@ -1,7 +1,8 @@
 import { GitLabError, GitLabReader, HttpError } from '../src/gitlab.ts';
-import type { IssueRef } from '../src/model.ts';
+import type { CherryPickResult, CherryPickTarget, IssueRef, WorkRef } from '../src/model.ts';
 import type { Config } from './config.ts';
 import { ganttArchiveLimit } from '../src/workspace-integrations.ts';
+import { cherryPickCommit } from './cherry-pick.ts';
 
 export type { SearchItem } from '../src/gitlab.ts';
 export { GitLabError } from '../src/gitlab.ts';
@@ -92,6 +93,31 @@ export class GitLab extends GitLabReader {
       throw new GitLabError(response.status, retrySeconds(response.headers.get('retry-after')));
     }
     return { archive: (await limitedBody(response, ganttArchiveLimit)).toString('base64') };
+  }
+
+  async cherryPickMerge(ref: WorkRef, target: CherryPickTarget): Promise<CherryPickResult> {
+    const token = this.credential?.token;
+    if (!token) throw new HttpError(401, 'Sign in with GitLab to continue.');
+    const work = await this.workDetail(ref);
+    if (!work.mergeCommit) throw new HttpError(422, 'This merge request has no merge commit to cherry-pick.');
+    if (ref.projectId === target.projectId) throw new HttpError(422, 'Choose a different target project.');
+    const project = (id: number) => this.rest<{ http_url_to_repo: string; web_url: string }>(`projects/${id}`);
+    const [source, destination, person] = await Promise.all([project(ref.projectId), project(target.projectId),
+      this.rest<{ name: string; commit_email?: string; email?: string }>('user')]);
+    const repository = (value: string) => {
+      const link = this.link(value);
+      const url = link ? new URL(link) : undefined;
+      if (!url || !url.pathname.toLowerCase().endsWith('.git') || url.search || url.hash) {
+        throw new HttpError(422, 'The project has no usable Git URL on this GitLab instance.');
+      }
+      return link;
+    };
+    const email = person.commit_email || person.email;
+    if (!email) throw new HttpError(422, 'Set a commit email in your GitLab profile and try again.');
+    const sha = await cherryPickCommit({ source: repository(source.http_url_to_repo), target: repository(destination.http_url_to_repo),
+      sha: work.mergeCommit, branch: target.branch, token, name: person.name, email });
+    const url = this.link(destination.web_url);
+    return { sha, url: url ? `${url.replace(/\/$/, '')}/-/commit/${sha}` : '' };
   }
 
   tokenInfo = () => this.rest<TokenInfo>('personal_access_tokens/self');

@@ -1,4 +1,4 @@
-import type { Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, IssueStateFilter, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
+import type { CherryPickTarget, Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, IssueStateFilter, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
 import { isMention, isOverdue, issueKey, matchesTabQuery, mergePage, pageOf, timeline, todoPage } from './model.ts';
 import { summarizeEpic } from './epics.ts';
 import { mergeRequestTitle } from './gitlab.ts';
@@ -254,8 +254,17 @@ export const demo = {
       assignees: issue?.assignees ?? [], reviewers: merge ? [merge.id === 2 ? demoUser : nina] : [], milestone: issue?.milestone ?? null, dueDate: issue?.dueDate ?? null,
       epic: issue?.epic, ...(merge && { ...mergeMetadata.get(merge.id),
         reviewChecklist: readReviewChecklist(description),
+        ...(mergeStates.get(merge.id) === 'merged' && { mergeCommit: 'a'.repeat(40) }),
         branches: { source: 'feature/request-logging', target: 'main', draft: merge.draft } }),
       editable: true, canComment: true, canPlan: Boolean(issue) };
+  },
+  cherryPickBranches: (projectId: number) => projects.some(project => project.id === projectId) ? ['main', 'release/1.0', 'release/conflict'] : [],
+  cherryPickMerge: (ref: WorkRef, target: CherryPickTarget) => {
+    if (!demo.work(ref).mergeCommit || ref.projectId === target.projectId || !demo.cherryPickBranches(target.projectId).includes(target.branch)) {
+      throw new Error('Choose a merged request and an existing branch in another project.');
+    }
+    if (target.branch === 'release/conflict') throw new Error('Cherry-pick conflict. Cherry-pick the commit manually.');
+    return { sha: 'b'.repeat(40), url: '' };
   },
   workEditOptions: (_ref: WorkRef) => ({
     labels: [...new Set(issues.flatMap(issue => issue.labels))].sort().map(name => ({ name, color: '#9a94ed' })),
@@ -406,6 +415,7 @@ export const demo = {
     const issue = kind ? demo.detail(kind === 'blocks' ? target : source)?.issue : undefined;
     return kind && issue ? [{ kind, issue, local: true }] : [];
   }),
+  relatedMergeRequests: (ref: IssueRef) => ref.projectId === 10 && ref.iid === 284 ? merges.filter(merge => merge.id === 1 || merge.id === 4) : [],
   setLink: (source: IssueRef, target: IssueRef, remove: boolean) => {
     const a = issueKey(source);
     const b = issueKey(target);

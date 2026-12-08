@@ -35,6 +35,7 @@ export type RawMerge = {
   id: number; iid: number; title: string; web_url: string; draft?: boolean; work_in_progress?: boolean;
   updated_at: string; references?: { full: string }; author?: RawPerson; assignees?: RawPerson[]; reviewers?: RawPerson[];
   project_id?: number; target_project_id?: number; created_at?: string; state?: WorkState; description?: string | null;
+  merge_commit_sha?: string | null; squash_commit_sha?: string | null;
   head_pipeline?: { id: number; project_id: number; status: string; sha: string; web_url: string };
   sha?: string; diff_refs?: { head_sha?: string }; source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[]; user_notes_count?: number; subscribed?: boolean;
 };
@@ -64,6 +65,7 @@ export type SearchItem = {
 export type SearchNote = { id: number; body: string; system: boolean; updated_at: string };
 export type CommentTarget = { ref: WorkRef; url: string; title: string; project: string; updatedAt: string; participant: boolean; subscribed?: boolean; hasNotes?: boolean };
 const asProject = ({ id, name, path_with_namespace }: RawProject): Project => ({ id, name, path: path_with_namespace });
+const isCommitSha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(value);
 const itemPath = (project: number, parent: SearchParent) =>
   `projects/${project}/${parent === 'issue' ? 'issues' : 'merge_requests'}`;
 
@@ -268,6 +270,11 @@ export abstract class GitLabReader {
 
   async project(id: number) { return asProject(await this.rest<RawProject>(`projects/${id}`)); }
 
+  async writableBranches(id: number): Promise<string[]> {
+    const branches = await this.all<{ name: string; can_push: boolean }>(`projects/${id}/repository/branches`);
+    return branches.filter(branch => branch.can_push).map(branch => branch.name);
+  }
+
   async issue(ref: IssueRef) {
     return this.normalizeIssue(await this.rest<RawIssue>(`projects/${ref.projectId}/issues/${ref.iid}`));
   }
@@ -310,6 +317,7 @@ export abstract class GitLabReader {
     const merge = ref.kind === 'merge_request' ? raw as RawMerge : undefined;
     const projectPath = this.workProjectPath(raw.web_url, ref.kind) ||
       raw.references?.full?.split(ref.kind === 'issue' ? '#' : '!')[0] || '';
+    const mergeCommit = merge?.state === 'merged' ? [merge.merge_commit_sha, merge.squash_commit_sha].find(isCommitSha) : undefined;
     return {
       ...ref, title: raw.title, description: issue?.epic ? visibleEpicDescription(raw.description ?? '') : raw.description ?? '',
       state: raw.state ?? 'opened', project: projectPath.split('/').at(-1) || String(ref.projectId), projectPath,
@@ -318,7 +326,8 @@ export abstract class GitLabReader {
       assignees: issue?.assignees ?? (merge?.assignees ?? []).map(this.person), reviewers: (merge?.reviewers ?? []).map(this.person),
       milestone: raw.milestone ? this.normalizeMilestone(raw.milestone) : null, dueDate: issue?.dueDate ?? null, epic: issue?.epic,
       ...(merge ? { reviewChecklist: readReviewChecklist(merge.description ?? ''),
-        branches: { source: merge.source_branch ?? '', target: merge.target_branch ?? '', draft: Boolean(merge.draft ?? merge.work_in_progress) } } : {}),
+        branches: { source: merge.source_branch ?? '', target: merge.target_branch ?? '', draft: Boolean(merge.draft ?? merge.work_in_progress) },
+        ...(mergeCommit && { mergeCommit }) } : {}),
       editable: false, canComment: false, canPlan: false,
     };
   }
@@ -1041,6 +1050,11 @@ export abstract class GitLabReader {
       issue: this.normalizeIssue(link), local: false,
       kind: link.link_type === 'blocks' ? 'blocks' : link.link_type === 'is_blocked_by' ? 'blocked_by' : 'related',
     }));
+  }
+
+  async relatedMergeRequests(ref: IssueRef): Promise<MergeRequest[]> {
+    const items = await this.all<RawMerge>(`projects/${ref.projectId}/issues/${ref.iid}/related_merge_requests`);
+    return items.map(item => this.normalizeMerge(item));
   }
 
   async glqlRefs(groupPath: string, type: 'Issue' | 'MergeRequest', firstPage = false) {

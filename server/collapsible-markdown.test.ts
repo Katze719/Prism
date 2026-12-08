@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Element, Root } from 'hast';
 import { rehypeCollapsibleSections } from '../src/collapsible-markdown.ts';
-import { rehypeMentions } from '../src/mention-markdown.ts';
+import { rehypeGitLabReferences } from '../src/gitlab-markdown.ts';
 
 function element(parent: Root | Element, tag: string) {
   const children: Root['children'] = parent.children;
@@ -23,7 +23,7 @@ test('collapsible sections contain Markdown and support nested, initially open s
       { type: 'element', tagName: 'p', properties: {}, children: [{ type: 'text', value: 'After the section' }] },
     ],
   });
-  rehypeMentions()(tree, { value: '' });
+  rehypeGitLabReferences()(tree, { value: '' });
   const details = element(tree, 'details')!;
   const summary = element(details, 'summary')!;
   const content = element(details, 'p')!;

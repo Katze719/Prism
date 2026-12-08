@@ -121,6 +121,54 @@ test('personal sections share the viewer, filter mentions, and page the inbox an
   await groups;
 });
 
+test('issue relationships preserve cross-project targets and load every merge request page', async t => {
+  const merge = { iid: 7, title: 'Update the API', updated_at: date };
+  const client = fixtureReader(request => {
+    switch (request.pathname) {
+      case '/api/v4/projects/10/issues/1/links':
+        return response([{ ...issue(1, { project_id: 11, web_url: gitlab + '/other/web/-/issues/1' }), link_type: 'is_blocked_by' }]);
+      case '/api/v4/projects/10/issues/1/related_merge_requests':
+        assert.equal(request.searchParams.get('per_page'), '100');
+        if (request.searchParams.get('page') === '1') {
+          return response([{ ...merge, id: 21, project_id: 10, web_url: gitlab + '/team/fixture/-/merge_requests/7' }], [['x-next-page', '2']]);
+        }
+        assert.equal(request.searchParams.get('page'), '2');
+        return response([{ ...merge, id: 22, project_id: 12, target_project_id: 11, web_url: gitlab + '/other/web/-/merge_requests/7' }]);
+      default: return assert.fail('Unexpected call ' + request.pathname);
+    }
+  });
+  t.after(() => client.stop());
+  const reader = client.scopedReader(new AbortController().signal);
+  const ref = { projectId: 10, iid: 1 };
+  const [links, merges] = await Promise.all([reader.links(ref), reader.relatedMergeRequests(ref)]);
+  assert.deepEqual(links.map(({ issue, kind }) => [issue.projectId, issue.iid, kind]), [[11, 1, 'blocked_by']]);
+  assert.deepEqual(merges.map(item => [item.projectId, item.iid, item.project]), [[10, 7, 'fixture'], [11, 7, 'web']]);
+});
+
+test('cherry-pick uses the recorded merge commit and offers only writable branches', async t => {
+  const mergeSha = 'a'.repeat(40), squashSha = 'b'.repeat(40), headSha = 'c'.repeat(40);
+  const request = { id: 21, iid: 7, project_id: 10, title: 'Update the API', updated_at: date,
+    web_url: gitlab + '/team/fixture/-/merge_requests/7', sha: headSha };
+  const client = fixtureReader(url => {
+    if (url.pathname === '/api/v4/projects/11/repository/branches') {
+      return url.searchParams.get('page') === '1' ? response([
+        { name: 'main', can_push: false }, { name: 'release/1.0', can_push: true },
+      ], [['x-next-page', '2']]) : response([{ name: 'release/2.0', can_push: true }]);
+    }
+    switch (url.pathname) {
+      case '/api/v4/projects/10/merge_requests/7': return response({ ...request, state: 'merged', merge_commit_sha: mergeSha, squash_commit_sha: squashSha });
+      case '/api/v4/projects/10/merge_requests/8': return response({ ...request, state: 'merged', squash_commit_sha: squashSha });
+      case '/api/v4/projects/10/merge_requests/9': return response({ ...request, state: 'merged' });
+      case '/api/v4/projects/10/merge_requests/10': return response({ ...request, state: 'opened', merge_commit_sha: mergeSha });
+      default: return assert.fail('Unexpected call ' + url.pathname);
+    }
+  });
+  t.after(() => client.stop());
+  const requests = await Promise.all([7, 8, 9, 10].map(iid => client.workDetail({ projectId: 10, iid, kind: 'merge_request' })));
+  assert.deepEqual(requests.map(item => item.mergeCommit), [mergeSha, squashSha, undefined, undefined]);
+  assert.deepEqual(await client.writableBranches(11), ['release/1.0', 'release/2.0']);
+});
+
 test('management shows a scoped snapshot before its delta and rechecks confidential issues', async t => {
   const cache = memoryCache();
   const delta = deferred<Response>();

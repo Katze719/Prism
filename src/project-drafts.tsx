@@ -59,7 +59,8 @@ function DraftEditor({ initial, projects, epics, draftEpics, group, base, ai, cl
           onChange={type => set({ epic: type === 'epic', epicRef: null, epicDraftId: undefined, startDate: null })} /></label>
       </div>
       <label className="workspace-field">Title<input required maxLength={255} value={draft.title} onChange={event => set({ title: event.target.value })} /></label>
-      <MarkdownEditor label="Description" value={draft.description} onChange={description => set({ description })} base={base} />
+      <MarkdownEditor label="Description" value={draft.description} onChange={description => set({ description })} base={base}
+        projectPath={projects.find(project => project.id === draft.projectId)?.path} />
       <div className="workspace-fields">
         <label>Assignees<Dropdown label="Assignees" selectedValues={draft.assigneeIds ?? []} value={undefined} placeholder="Select assignees…"
           options={(options.data?.people ?? []).map(person => ({ value: person.id, label: person.name, detail: '@' + person.username }))}
