@@ -500,7 +500,7 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
   app.get('/api/work/:kind/:projectId/:iid', async request => {
     const ref = workParams.parse(request.params);
     const { gitlab } = await authed(request);
-    const work = await gitlab.workDetail(ref);
+    const work = await gitlab.workDetail(ref, true);
     return { ...work, ...await gitlab.workPermissions(work) };
   });
 

@@ -36,6 +36,8 @@ export type RawMerge = {
   updated_at: string; references?: { full: string }; author?: RawPerson; assignees?: RawPerson[]; reviewers?: RawPerson[];
   project_id?: number; target_project_id?: number; created_at?: string; state?: WorkState; description?: string | null;
   merge_commit_sha?: string | null; squash_commit_sha?: string | null;
+  source_project_id?: number | null; diverged_commits_count?: number; merge_status?: string; detailed_merge_status?: string; has_conflicts?: boolean;
+  rebase_in_progress?: boolean; merge_error?: string | null;
   head_pipeline?: { id: number; project_id: number; status: string; sha: string; web_url: string };
   sha?: string; diff_refs?: { head_sha?: string }; source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[]; user_notes_count?: number; subscribed?: boolean;
 };
@@ -99,6 +101,22 @@ export const asMilestone = (raw: RawMilestone): Milestone => ({
 });
 export const workPath = (ref: WorkRef) => `projects/${ref.projectId}/${ref.kind === 'issue' ? 'issues' : 'merge_requests'}/${ref.iid}`;
 export const milestonePath = (ref: MilestoneRef) => `${ref.namespace}s/${ref.ownerId}/milestones/${ref.id}`;
+const rebaseQuery = { include_rebase_in_progress: true, include_diverged_commits_count: true };
+
+function matchesProtectedBranch(branch: string, rule: string) {
+  const [prefix, ...parts] = rule.split('*');
+  const suffix = parts.pop();
+  if (suffix === undefined) return branch === prefix;
+  if (branch.length < prefix.length + suffix.length || !branch.startsWith(prefix) || !branch.endsWith(suffix)) return false;
+  let offset = prefix.length;
+  const end = branch.length - suffix.length;
+  for (const part of parts) {
+    const index = branch.indexOf(part, offset);
+    if (index < 0 || index + part.length > end) return false;
+    offset = index + part.length;
+  }
+  return true;
+}
 
 export function mergeRequestTitle(title: string, draft: boolean) {
   const prefix = /^(?:draft:\s*|\[draft\]\s*|\(draft\)\s*|wip:\s*|\[wip\]\s*|\(wip\)\s*)+/i;
@@ -332,8 +350,47 @@ export abstract class GitLabReader {
     };
   }
 
-  async workDetail(ref: WorkRef) {
+  async workDetail(ref: WorkRef, checkRebase = false) {
+    if (ref.kind === 'merge_request' && checkRebase) {
+      const raw = await this.rest<RawMerge>(workPath(ref), rebaseQuery);
+      const work = this.normalizeWork(ref, raw);
+      const rebaseBlockedReason = await this.mergeRebaseBlocker(raw).catch(() => 'GitLab could not verify the source branch permissions.');
+      return { ...work, rebaseBlockedReason };
+    }
     return this.normalizeWork(ref, await this.rest<RawIssue | RawMerge>(workPath(ref)));
+  }
+
+  private async mergeRebaseBlocker(merge: RawMerge): Promise<string | null> {
+    const { source_project_id: project, source_branch: source } = merge;
+    if (merge.state !== 'opened') return 'Only open merge requests can be rebased.';
+    if (merge.rebase_in_progress === true) return 'A rebase is already in progress.';
+    if (!project || !source || !merge.target_branch || merge.detailed_merge_status === 'commits_status') {
+      return 'GitLab could not find both branches with commits.';
+    }
+    if (merge.has_conflicts === true || merge.merge_status === 'cannot_be_merged') return 'The source and target branches have conflicts.';
+    if (merge.diverged_commits_count === 0) return 'The source branch is up to date with the target branch.';
+    if (merge.merge_status && ['checking', 'unchecked', 'cannot_be_merged_recheck'].includes(merge.merge_status)) {
+      return 'GitLab is checking whether the branches have conflicts.';
+    }
+    if (merge.rebase_in_progress !== false || (merge.diverged_commits_count ?? 0) <= 0 || merge.merge_status !== 'can_be_merged') {
+      return 'GitLab could not confirm that this branch can be rebased.';
+    }
+
+    // GitLab's branch search treats $ as syntax. Search the literal prefix and compare the full name.
+    const prefix = source.split('$', 1)[0];
+    const search = prefix === source ? `^${source}$` : `^${prefix}`;
+    for await (const branches of this.batches<{ name: string; can_push: boolean; protected: boolean }>(`projects/${project}/repository/branches`, { search })) {
+      const branch = branches.find(branch => branch.name === source);
+      if (!branch) continue;
+      if (branch.can_push !== true) return 'You do not have permission to push to the source branch.';
+      if (branch.protected === false) return null;
+      if (branch.protected !== true) return 'GitLab could not verify the source branch protection.';
+      for await (const rules of this.batches<{ name: string; allow_force_push: boolean }>(`projects/${project}/protected_branches`)) {
+        if (rules.some(rule => rule.allow_force_push === true && matchesProtectedBranch(source, rule.name))) return null;
+      }
+      return 'The source branch is protected from force pushes.';
+    }
+    return 'GitLab could not find the source branch.';
   }
 
   async mergeRebaseStatus(ref: IssueRef): Promise<MergeRebaseStatus> {
@@ -344,11 +401,13 @@ export abstract class GitLabReader {
   }
 
   async rebaseMerge(ref: IssueRef) {
-    const status = await this.mergeRebaseStatus(ref);
-    if (status.state !== 'opened') throw new HttpError(422, 'Only open merge requests can be rebased.');
-    if (status.inProgress) return;
+    const path = workPath({ ...ref, kind: 'merge_request' });
+    const merge = await this.rest<RawMerge>(path, rebaseQuery);
+    if (merge.state === 'opened' && merge.rebase_in_progress === true) return;
     try {
-      const data = await this.rest<{ rebase_in_progress?: boolean }>(workPath({ ...ref, kind: 'merge_request' }) + '/rebase', {}, 'PUT');
+      const reason = await this.mergeRebaseBlocker(merge);
+      if (reason) throw new HttpError(422, reason);
+      const data = await this.rest<{ rebase_in_progress?: boolean }>(path + '/rebase', {}, 'PUT');
       if (typeof data?.rebase_in_progress !== 'boolean') throw new HttpError(502, 'GitLab did not confirm that the rebase was queued.');
     } catch (error) {
       if (error instanceof GitLabError && error.status === 403) {

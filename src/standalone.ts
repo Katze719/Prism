@@ -544,8 +544,8 @@ export class DirectReader extends GitLabReader {
     return { ...result, total: partial ? null : result.total, hasMore: result.hasMore || partial };
   }
 
-  async work(ref: WorkRef) {
-    const work = await this.workDetail(ref);
+  async work(ref: WorkRef, checkRebase = true) {
+    const work = await this.workDetail(ref, checkRebase && this.info.writable);
     return this.info.writable ? { ...work, ...await this.workPermissions(work) } : work;
   }
 
@@ -568,13 +568,13 @@ export class DirectReader extends GitLabReader {
   }
 
   async workEditOptions(ref: WorkRef) {
-    if (!canEditMetadata(await this.work(ref))) throw new HttpError(403, 'Your GitLab role cannot edit this metadata.');
+    if (!canEditMetadata(await this.work(ref, false))) throw new HttpError(403, 'Your GitLab role cannot edit this metadata.');
     return this.workOptions(ref.projectId);
   }
 
   saveWork(ref: WorkRef, patch: WorkEdit) {
     return this.serialize(ref.kind + issueKey(ref), async () => {
-      const changed = await this.editWork(await this.work(ref), patch);
+      const changed = await this.editWork(await this.work(ref, false), patch);
       this.recache(ref.projectId);
       this.searchIndex.invalidate(ref);
       return changed;

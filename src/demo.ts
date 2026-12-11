@@ -118,6 +118,7 @@ const commentSearchHits: SearchHit[] = [
 const workKey = (ref: WorkRef) => `${ref.kind}:${issueKey(ref)}`;
 const descriptions = new Map<string, string>();
 const mergeStates = new Map<number, MergeState>([[4, 'merged'], [5, 'closed']]);
+const behindTarget = new Set([1, 2]);
 const mergeMetadata = new Map<number, Pick<WorkDetail, 'labels' | 'assignees' | 'reviewers' | 'milestone'>>();
 
 function personalMerges(state: MergeState = 'opened') {
@@ -255,6 +256,8 @@ export const demo = {
       epic: issue?.epic, ...(merge && { ...mergeMetadata.get(merge.id),
         reviewChecklist: readReviewChecklist(description),
         ...(mergeStates.get(merge.id) === 'merged' && { mergeCommit: 'a'.repeat(40) }),
+        rebaseBlockedReason: (mergeStates.get(merge.id) ?? 'opened') !== 'opened' ? 'Only open merge requests can be rebased.' :
+          behindTarget.has(merge.id) ? null : 'The source branch is up to date with the target branch.',
         branches: { source: 'feature/request-logging', target: 'main', draft: merge.draft } }),
       editable: true, canComment: true, canPlan: Boolean(issue) };
   },
@@ -268,9 +271,9 @@ export const demo = {
   },
   rebaseMerge: (ref: IssueRef) => {
     const work = demo.work({ ...ref, kind: 'merge_request' });
-    if (work.state !== 'opened') throw new Error('Only open merge requests can be rebased.');
+    if (work.rebaseBlockedReason) throw new Error(work.rebaseBlockedReason);
     const merge = merges.find(item => item.projectId === ref.projectId && item.iid === ref.iid);
-    if (merge) merge.updatedAt = fromNow(0);
+    if (merge) { behindTarget.delete(merge.id); merge.updatedAt = fromNow(0); }
   },
   mergeRebaseStatus: (ref: IssueRef) => ({ state: demo.work({ ...ref, kind: 'merge_request' }).state, inProgress: false }),
   workEditOptions: (_ref: WorkRef) => ({

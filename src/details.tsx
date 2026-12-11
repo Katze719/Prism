@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, CalendarDays, ChevronRight, CircleDot, Copy, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from './api.ts';
 import { Modal } from './modal.tsx';
@@ -33,16 +33,21 @@ function State({ state, draft }: { state: string; draft?: boolean }) {
   return <span className={`record-state ${draft && state === 'opened' ? 'draft' : state}`}><CircleDot size={14} />{label}</span>;
 }
 
-function RecordActions({ url, editable, onEdit, onRefresh, onClone, onCherryPick, onRebase, rebasing }: {
+function RecordActions({ url, editable, onEdit, onRefresh, onClone, onCherryPick, rebase }: {
   url?: string; editable: boolean; onEdit: () => void; onRefresh: () => void; onClone?: () => void; onCherryPick?: () => void;
-  onRebase?: () => void; rebasing?: boolean;
+  rebase?: { open: () => void; blockedReason: string | null };
 }) {
+  const rebaseHint = useId();
+  const blockedReason = rebase?.blockedReason;
   return <div className="record-actions">
     {editable && <button className="button small-button" type="button" onClick={onEdit}><Pencil size={14} /> Edit</button>}
     {onClone && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onClone}><Copy size={14} /> Clone</button>}
-    {onRebase && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onRebase} disabled={rebasing}>
-      <GitBranch size={14} /> Rebase branch
-    </button>}
+    {rebase && <span className="record-rebase-action">
+      <button className="button small-button" type="button" aria-haspopup={blockedReason ? undefined : 'dialog'}
+        aria-disabled={blockedReason ? true : undefined} aria-describedby={blockedReason ? rebaseHint : undefined}
+        onClick={blockedReason ? undefined : rebase.open}><GitBranch size={14} /> Rebase branch</button>
+      {blockedReason && <span className="record-rebase-hint" id={rebaseHint} role="tooltip">{blockedReason}</span>}
+    </span>}
     {onCherryPick && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onCherryPick}><GitCommitHorizontal size={14} /> Cherry-pick</button>}
     <button className="icon-button border" type="button" aria-label="Refresh details" onClick={onRefresh}><RefreshCw size={15} /></button>
     {url && <button className="button small-button" type="button" onClick={() => void api.open(url)}>Open in GitLab <ExternalLink size={14} /></button>}
@@ -331,6 +336,11 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
   };
   const saved = () => { resource.reload(); nav.onChange(); };
   const rebaseFinished = rebase.data?.inProgress === false;
+  const rebaseBlockedReason = !writable ? 'Connect with GitLab API write access to rebase branches.' :
+    rebasing ? 'A rebase is already in progress.' :
+    resource.loading ? 'Checking whether this branch can be rebased…' :
+    editing !== undefined || metadata || draftPending ? 'Finish editing before rebasing this branch.' :
+    work?.rebaseBlockedReason === undefined ? 'GitLab could not confirm that this branch can be rebased.' : work.rebaseBlockedReason;
   useEffect(() => {
     if (!rebasing || !rebaseFinished) return;
     setRebasing(false);
@@ -371,8 +381,8 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
         <RecordActions url={work.url} editable={work.editable && editing === undefined && !metadata && !draftPending}
           onClone={writable && work.kind === 'issue' && !work.epic && editing === undefined ? () => setCloning(true) : undefined}
           onCherryPick={writable && work.state === 'merged' && work.mergeCommit && editing === undefined ? () => setCherryPicking(true) : undefined}
-          onRebase={writable && work.kind === 'merge_request' && work.state === 'opened' && work.branches?.source && work.branches.target && editing === undefined && !metadata
-            ? () => { setRebaseRun(value => value + 1); setRebaseConfirm(true); } : undefined} rebasing={rebasing}
+          rebase={work.kind === 'merge_request' ? { blockedReason: rebaseBlockedReason,
+            open: () => { setRebaseRun(value => value + 1); setRebaseConfirm(true); } } : undefined}
           onEdit={() => { setTab('Overview'); setEditing(work.updatedAt); }} onRefresh={refreshed} />
       </header>
       {direct && work.kind === 'merge_request' && <div className="segments" role="group" aria-label="Merge request view">

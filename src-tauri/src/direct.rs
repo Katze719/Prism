@@ -369,7 +369,7 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
             id,
             "issues" | "merge_requests" | "milestones",
         ] if positive_id(id) => true,
-        ["projects", id, "users" | "labels"] if positive_id(id) => true,
+        ["projects", id, "users" | "labels" | "protected_branches"] if positive_id(id) => true,
         ["projects", id, "packages"] if positive_id(id) => true,
         ["projects", id, "repository", "branches"] if positive_id(id) => true,
         ["projects", id, "issues", iid, "related_merge_requests"]
@@ -412,14 +412,17 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
         {
             false
         }
-        ["projects", id, "merge_requests", iid]
-            if positive_id(id)
-                && positive_id(iid)
-                && target.query() == Some("include_rebase_in_progress=true") =>
-        {
-            return Ok(target);
+        ["projects", id, "merge_requests", iid] if positive_id(id) && positive_id(iid) => {
+            return match target.query() {
+                None
+                | Some(
+                    "include_rebase_in_progress=true"
+                    | "include_rebase_in_progress=true&include_diverged_commits_count=true",
+                ) => Ok(target),
+                _ => Err("Invalid GitLab read query.".into()),
+            };
         }
-        ["projects", id, "issues" | "merge_requests", iid]
+        ["projects", id, "issues", iid]
         | ["projects" | "groups", id, "milestones", iid]
         | ["projects", id, "issues", iid, "links" | "time_stats"]
             if positive_id(id) && positive_id(iid) =>
@@ -1403,12 +1406,19 @@ mod tests {
         let query = "include_rebase_in_progress=true";
         let status = base.join(&format!("api/v4/projects/32/merge_requests/4?{query}"))?;
         assert!(request_url(&base, status.as_str(), &Method::GET, None, false).is_ok());
+        let availability = base.join(&format!(
+            "api/v4/projects/32/merge_requests/4?{query}&include_diverged_commits_count=true"
+        ))?;
+        assert!(request_url(&base, availability.as_str(), &Method::GET, None, false).is_ok());
         let status = base.join(&format!(
             "api/v4/projects/32/merge_requests/4?{query}&page=2"
         ))?;
         assert!(request_url(&base, status.as_str(), &Method::GET, None, false).is_err());
         let status = base.join(&format!("api/v4/projects/32/issues/4?{query}"))?;
         assert!(request_url(&base, status.as_str(), &Method::GET, None, false).is_err());
+        let rules = base.join("api/v4/projects/33/protected_branches?per_page=100&page=1")?;
+        assert!(request_url(&base, rules.as_str(), &Method::GET, None, false).is_ok());
+        assert!(request_url(&base, rules.as_str(), &Method::POST, None, true).is_err());
         Ok(())
     }
 

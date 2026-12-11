@@ -174,14 +174,31 @@ test('merge request rebase queues once and reads the result from GitLab', async 
   let state = 'opened';
   let inProgress = false;
   let mergeError: string | null = null;
+  let behind = 2;
+  let mergeStatus = 'can_be_merged';
+  let canPush = true;
+  let protectedBranch = false;
+  let forcePush = false;
   let writes = 0;
   const client = new DirectReader({ gitlabUrl: gitlab, generation: 1, writable: true, persisted: false }, async (command, args) => {
     assert.equal(command, 'prism_direct_request');
     const { method, url: endpoint, body } = args as { method: string; url: string; body: unknown };
     assert.equal(body, undefined);
     if (method === 'GET') {
-      assert.equal(endpoint, url('projects/10/merge_requests/7?include_rebase_in_progress=true').href);
-      return response({ state, rebase_in_progress: inProgress, merge_error: mergeError });
+      const request = new URL(endpoint);
+      if (request.pathname === '/api/v4/projects/11/repository/branches') {
+        assert.equal(request.searchParams.get('search'), '^feature/rebase$');
+        return response([{ name: 'feature/rebase', can_push: canPush, protected: protectedBranch }]);
+      }
+      if (request.pathname === '/api/v4/projects/11/protected_branches') {
+        return response([{ name: 'feature/*', allow_force_push: forcePush }, { name: 'release/*', allow_force_push: true }]);
+      }
+      assert.equal(request.pathname, '/api/v4/projects/10/merge_requests/7');
+      assert.equal(request.searchParams.get('include_rebase_in_progress'), 'true');
+      return response({ title: 'Rebase fixture', web_url: gitlab + '/team/fixture/-/merge_requests/7', updated_at: date,
+        state, source_project_id: 11, source_branch: 'feature/rebase', target_branch: 'main', merge_status: mergeStatus,
+        rebase_in_progress: inProgress, merge_error: mergeError,
+        diverged_commits_count: request.searchParams.has('include_diverged_commits_count') ? behind : undefined });
     }
     assert.equal(method, 'PUT');
     assert.equal(endpoint, url('projects/10/merge_requests/7/rebase').href);
@@ -191,13 +208,31 @@ test('merge request rebase queues once and reads the result from GitLab', async 
   });
   t.after(() => client.stop());
 
+  const reason = async () => (await client.workDetail({ ...ref, kind: 'merge_request' }, true)).rebaseBlockedReason;
+  assert.equal(await reason(), null);
   await Promise.all([client.startMergeRebase(ref), client.startMergeRebase(ref)]);
   assert.equal(writes, 1);
   assert.equal((await client.checkMergeRebase(ref)).inProgress, true);
+  assert.match((await reason())!, /in progress/);
   inProgress = false;
   mergeError = 'Rebase failed. Please rebase locally';
   assert.deepEqual(await client.checkMergeRebase(ref), { state: 'opened', inProgress: false, error: mergeError });
+  behind = 0;
+  assert.match((await reason())!, /up to date/);
+  await assert.rejects(client.startMergeRebase(ref), { status: 422 });
+  behind = 2;
+  mergeStatus = 'cannot_be_merged';
+  assert.match((await reason())!, /have conflicts/);
+  mergeStatus = 'can_be_merged';
+  canPush = false;
+  assert.match((await reason())!, /permission to push/);
+  canPush = true;
+  protectedBranch = true;
+  assert.match((await reason())!, /protected from force pushes/);
+  forcePush = true;
+  assert.equal(await reason(), null);
   state = 'closed';
+  assert.match((await reason())!, /Only open merge requests/);
   await assert.rejects(client.startMergeRebase(ref), { status: 422 });
   assert.equal(writes, 1);
 });

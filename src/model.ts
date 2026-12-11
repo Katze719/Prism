@@ -179,6 +179,7 @@ export type WorkDetail = WorkRef & {
   reviewChecklist?: ReviewChecklistEntry[];
   branches?: { source: string; target: string; draft: boolean };
   mergeCommit?: string;
+  rebaseBlockedReason?: string | null;
   editable: boolean; canComment: boolean; canPlan: boolean;
 };
 export type WorkEdit = {
