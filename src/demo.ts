@@ -266,6 +266,13 @@ export const demo = {
     if (target.branch === 'release/conflict') throw new Error('Cherry-pick conflict. Cherry-pick the commit manually.');
     return { sha: 'b'.repeat(40), url: '' };
   },
+  rebaseMerge: (ref: IssueRef) => {
+    const work = demo.work({ ...ref, kind: 'merge_request' });
+    if (work.state !== 'opened') throw new Error('Only open merge requests can be rebased.');
+    const merge = merges.find(item => item.projectId === ref.projectId && item.iid === ref.iid);
+    if (merge) merge.updatedAt = fromNow(0);
+  },
+  mergeRebaseStatus: (ref: IssueRef) => ({ state: demo.work({ ...ref, kind: 'merge_request' }).state, inProgress: false }),
   workEditOptions: (_ref: WorkRef) => ({
     labels: [...new Set(issues.flatMap(issue => issue.labels))].sort().map(name => ({ name, color: '#9a94ed' })),
     people, milestones,

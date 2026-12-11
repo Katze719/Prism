@@ -412,6 +412,13 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
         {
             false
         }
+        ["projects", id, "merge_requests", iid]
+            if positive_id(id)
+                && positive_id(iid)
+                && target.query() == Some("include_rebase_in_progress=true") =>
+        {
+            return Ok(target);
+        }
         ["projects", id, "issues" | "merge_requests", iid]
         | ["projects" | "groups", id, "milestones", iid]
         | ["projects", id, "issues", iid, "links" | "time_stats"]
@@ -654,6 +661,11 @@ fn allowed_write(method: &Method, path: &str, body: Option<&Value>) -> bool {
                     "milestone_id",
                 ],
             )
+        }
+        ("PUT", ["projects", id, "merge_requests", iid, "rebase"])
+            if positive_id(id) && positive_id(iid) =>
+        {
+            body.is_none()
         }
         ("PUT", ["projects" | "groups", id, "milestones", iid])
             if positive_id(id) && positive_id(iid) =>
@@ -1372,6 +1384,31 @@ mod tests {
             .pointer_mut("/position/new_path")
             .ok_or("Missing fixture field.")? = json!("../outside");
         assert!(request_url(&base, merge.as_str(), &Method::POST, Some(&body), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assertions report fixture mismatches"
+    )]
+    fn scopes_merge_request_rebase() -> Result<(), Box<dyn std::error::Error>> {
+        let base = instance("https://gitlab.example.test/company")?;
+        let rebase = base.join("api/v4/projects/32/merge_requests/4/rebase")?;
+        assert!(request_url(&base, rebase.as_str(), &Method::PUT, None, true).is_ok());
+        assert!(request_url(&base, rebase.as_str(), &Method::PUT, None, false).is_err());
+        let body = json!({ "skip_ci": true });
+        assert!(request_url(&base, rebase.as_str(), &Method::PUT, Some(&body), true).is_err());
+
+        let query = "include_rebase_in_progress=true";
+        let status = base.join(&format!("api/v4/projects/32/merge_requests/4?{query}"))?;
+        assert!(request_url(&base, status.as_str(), &Method::GET, None, false).is_ok());
+        let status = base.join(&format!(
+            "api/v4/projects/32/merge_requests/4?{query}&page=2"
+        ))?;
+        assert!(request_url(&base, status.as_str(), &Method::GET, None, false).is_err());
+        let status = base.join(&format!("api/v4/projects/32/issues/4?{query}"))?;
+        assert!(request_url(&base, status.as_str(), &Method::GET, None, false).is_err());
         Ok(())
     }
 

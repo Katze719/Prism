@@ -518,6 +518,21 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     return gitlab.cherryPickMerge({ ...ref, kind: 'merge_request' }, target);
   });
 
+  app.put('/api/work/merge_request/:projectId/:iid/rebase', async (request, reply) => {
+    const ref = issueParams.parse(request.params);
+    const { gitlab } = await authed(request);
+    await store.lock(`merge:${issueKey(ref)}`, () => gitlab.rebaseMerge(ref));
+    return reply.code(204).send();
+  });
+
+  app.get('/api/work/merge_request/:projectId/:iid/rebase', async request => {
+    const ref = issueParams.parse(request.params);
+    const { gitlab, user } = await authed(request);
+    const status = await gitlab.mergeRebaseStatus(ref);
+    if (!status.inProgress) mergeLists.clear(`${user.id}:`);
+    return status;
+  });
+
   app.get('/api/work/:kind/:projectId/:iid/edit-options', async request => {
     const ref = workParams.parse(request.params);
     const { gitlab } = await authed(request);

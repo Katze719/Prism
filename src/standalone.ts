@@ -554,6 +554,19 @@ export class DirectReader extends GitLabReader {
     return invoke<CherryPickResult>('prism_cherry_pick', { generation: this.info.generation, project: ref.projectId, iid: ref.iid, target });
   }
 
+  startMergeRebase(ref: IssueRef) {
+    return this.serialize('merge_request' + issueKey(ref), () => this.rebaseMerge(ref));
+  }
+
+  async checkMergeRebase(ref: IssueRef, signal?: AbortSignal) {
+    const status = await this.scopedReader(signal).mergeRebaseStatus(ref);
+    if (!status.inProgress) {
+      this.pipelines.clear(issueKey(ref));
+      this.mergeList.clear();
+    }
+    return status;
+  }
+
   async workEditOptions(ref: WorkRef) {
     if (!canEditMetadata(await this.work(ref))) throw new HttpError(403, 'Your GitLab role cannot edit this metadata.');
     return this.workOptions(ref.projectId);

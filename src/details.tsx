@@ -1,10 +1,10 @@
-import { ArrowLeft, ArrowRight, CalendarDays, ChevronRight, CircleDot, Copy, ExternalLink, GitCommitHorizontal, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarDays, ChevronRight, CircleDot, Copy, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from './api.ts';
 import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
-import type { CherryPickResult, Dependency, DetailRef, Discussion, DiscussionNote, Group, MergeRequest, MilestoneRef, Person, Project, WorkDetail, WorkRef } from './model.ts';
+import type { CherryPickResult, Dependency, DetailRef, Discussion, DiscussionNote, Group, MergeRebaseStatus, MergeRequest, MilestoneRef, Person, Project, WorkDetail, WorkRef } from './model.ts';
 import { canEditMetadata, milestoneRef } from './model.ts';
 import { MarkdownEditor, RichText } from './markdown-editor.tsx';
 import { InlineMentions } from './mentions.tsx';
@@ -33,12 +33,16 @@ function State({ state, draft }: { state: string; draft?: boolean }) {
   return <span className={`record-state ${draft && state === 'opened' ? 'draft' : state}`}><CircleDot size={14} />{label}</span>;
 }
 
-function RecordActions({ url, editable, onEdit, onRefresh, onClone, onCherryPick }: {
+function RecordActions({ url, editable, onEdit, onRefresh, onClone, onCherryPick, onRebase, rebasing }: {
   url?: string; editable: boolean; onEdit: () => void; onRefresh: () => void; onClone?: () => void; onCherryPick?: () => void;
+  onRebase?: () => void; rebasing?: boolean;
 }) {
   return <div className="record-actions">
     {editable && <button className="button small-button" type="button" onClick={onEdit}><Pencil size={14} /> Edit</button>}
     {onClone && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onClone}><Copy size={14} /> Clone</button>}
+    {onRebase && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onRebase} disabled={rebasing}>
+      <GitBranch size={14} /> Rebase branch
+    </button>}
     {onCherryPick && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onCherryPick}><GitCommitHorizontal size={14} /> Cherry-pick</button>}
     <button className="icon-button border" type="button" aria-label="Refresh details" onClick={onRefresh}><RefreshCw size={15} /></button>
     {url && <button className="button small-button" type="button" onClick={() => void api.open(url)}>Open in GitLab <ExternalLink size={14} /></button>}
@@ -269,6 +273,31 @@ function CherryPickDialog({ work, close }: { work: WorkDetail; close: () => void
   </Modal>;
 }
 
+function RebaseDialog({ work, branches, close, onQueued }: { work: WorkRef; branches: NonNullable<WorkDetail['branches']>; close: () => void; onQueued: () => void }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const cancel = useRef<HTMLButtonElement>(null);
+  const submit = async () => {
+    if (pending) return;
+    setPending(true);
+    setError('');
+    try { await api.rebaseMerge(work); onQueued(); }
+    catch (value) { setError(errorMessage(value)); setPending(false); }
+  };
+  return <Modal title="Rebase branch" close={close} closeDisabled={pending} initialFocus={cancel}>
+    <div className="modal-body record-editor">
+      <p>Rebase <code>{branches.source}</code> onto <code>{branches.target}</code>? GitLab may rewrite the source branch’s commit history.</p>
+      {error && <Notice error>{error}</Notice>}
+      <div className="form-actions">
+        <button ref={cancel} className="button" type="button" onClick={close} disabled={pending}>Cancel</button>
+        <button className="button primary" type="button" onClick={() => void submit()} disabled={pending}>
+          {pending ? 'Starting rebase…' : 'Rebase branch'}
+        </button>
+      </div>
+    </div>
+  </Modal>;
+}
+
 export function WorkDialog({ target, group, noteId, viewerId, direct, writable, preference, ...nav }: Navigation & {
   target: WorkRef; group?: Group; noteId?: number; viewerId: number; direct: boolean; writable: boolean; preference: string;
 }) {
@@ -277,6 +306,10 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
   const [metadata, setMetadata] = useState(false);
   const [cloning, setCloning] = useState(false);
   const [cherryPicking, setCherryPicking] = useState(false);
+  const [rebaseConfirm, setRebaseConfirm] = useState(false);
+  const [rebaseRun, setRebaseRun] = useState(0);
+  const [rebasing, setRebasing] = useState(false);
+  const rebase = useResource<MergeRebaseStatus>(`rebase:${rebaseRun}`, (_, signal) => api.mergeRebaseStatus(target, signal), rebasing, 2000);
   const [draftPending, setDraftPending] = useState(false);
   const [draftError, setDraftError] = useState('');
   const [threadRefresh, setThreadRefresh] = useState(0);
@@ -297,6 +330,14 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
     if (isIssue) { issueLinks.reload(); mergeLinks.reload(); }
   };
   const saved = () => { resource.reload(); nav.onChange(); };
+  const rebaseFinished = rebase.data?.inProgress === false;
+  useEffect(() => {
+    if (!rebasing || !rebaseFinished) return;
+    setRebasing(false);
+    resource.reload();
+    setThreadRefresh(value => value + 1);
+    nav.onChange();
+  }, [rebasing, rebaseFinished, resource.reload, nav.onChange]);
   const toggleDraft = async () => {
     if (!work?.branches || draftPending) return;
     setDraftError(''); setDraftPending(true);
@@ -310,6 +351,8 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
     <Back onBack={nav.back} />
     <RequestError message={resource.error} retry={resource.reload} />
     {draftError && <Notice error>{draftError}</Notice>}
+    {rebasing && (rebase.error ? <RequestError message={rebase.error} retry={rebase.reload} /> : <Loading>Rebasing branch…</Loading>)}
+    {rebaseFinished && (rebase.data?.error ? <Notice error>{rebase.data.error}</Notice> : <Notice>Branch rebased.</Notice>)}
     {!work && !resource.error && <Loading>Loading details…</Loading>}
     {work && <>
       <header className="record-heading">
@@ -328,6 +371,8 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
         <RecordActions url={work.url} editable={work.editable && editing === undefined && !metadata && !draftPending}
           onClone={writable && work.kind === 'issue' && !work.epic && editing === undefined ? () => setCloning(true) : undefined}
           onCherryPick={writable && work.state === 'merged' && work.mergeCommit && editing === undefined ? () => setCherryPicking(true) : undefined}
+          onRebase={writable && work.kind === 'merge_request' && work.state === 'opened' && work.branches?.source && work.branches.target && editing === undefined && !metadata
+            ? () => { setRebaseRun(value => value + 1); setRebaseConfirm(true); } : undefined} rebasing={rebasing}
           onEdit={() => { setTab('Overview'); setEditing(work.updatedAt); }} onRefresh={refreshed} />
       </header>
       {direct && work.kind === 'merge_request' && <div className="segments" role="group" aria-label="Merge request view">
@@ -418,6 +463,8 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
       setCloning(false); nav.onChange(); nav.onNavigate(ref);
     }} />}
     {cherryPicking && work && <CherryPickDialog work={work} close={() => setCherryPicking(false)} />}
+    {rebaseConfirm && work?.branches && <RebaseDialog work={work} branches={work.branches} close={() => setRebaseConfirm(false)}
+      onQueued={() => { setRebaseConfirm(false); setRebasing(true); }} />}
     {metadata && work && canEditMetadata(work) && <MetadataDialog work={work} preference={preference} close={() => setMetadata(false)}
       onSave={async patch => { await api.editWork(work, patch, scope?.id || undefined); setMetadata(false); saved(); }} />}
   </Modal>;

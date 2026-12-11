@@ -164,6 +164,7 @@ export type DetailRef = WorkRef | MilestoneRef;
 export type WorkState = 'opened' | 'closed' | 'merged' | 'locked';
 export type CherryPickTarget = { projectId: number; branch: string };
 export type CherryPickResult = { sha: string; url: string };
+export type MergeRebaseStatus = { state?: WorkState; inProgress: boolean; error?: string };
 export type PipelineSummary = { id: number; projectId: number; status: string; sha: string; url: string };
 export type PipelineJob = { id: number; name: string; stage: string; status: string; url: string; artifacts: boolean };
 export type JobTrace = { text: string; truncated: boolean };

@@ -169,6 +169,39 @@ test('cherry-pick uses the recorded merge commit and offers only writable branch
   assert.deepEqual(await client.writableBranches(11), ['release/1.0', 'release/2.0']);
 });
 
+test('merge request rebase queues once and reads the result from GitLab', async t => {
+  const ref = { projectId: 10, iid: 7 };
+  let state = 'opened';
+  let inProgress = false;
+  let mergeError: string | null = null;
+  let writes = 0;
+  const client = new DirectReader({ gitlabUrl: gitlab, generation: 1, writable: true, persisted: false }, async (command, args) => {
+    assert.equal(command, 'prism_direct_request');
+    const { method, url: endpoint, body } = args as { method: string; url: string; body: unknown };
+    assert.equal(body, undefined);
+    if (method === 'GET') {
+      assert.equal(endpoint, url('projects/10/merge_requests/7?include_rebase_in_progress=true').href);
+      return response({ state, rebase_in_progress: inProgress, merge_error: mergeError });
+    }
+    assert.equal(method, 'PUT');
+    assert.equal(endpoint, url('projects/10/merge_requests/7/rebase').href);
+    writes++;
+    inProgress = true;
+    return response({ rebase_in_progress: true }, [], 202);
+  });
+  t.after(() => client.stop());
+
+  await Promise.all([client.startMergeRebase(ref), client.startMergeRebase(ref)]);
+  assert.equal(writes, 1);
+  assert.equal((await client.checkMergeRebase(ref)).inProgress, true);
+  inProgress = false;
+  mergeError = 'Rebase failed. Please rebase locally';
+  assert.deepEqual(await client.checkMergeRebase(ref), { state: 'opened', inProgress: false, error: mergeError });
+  state = 'closed';
+  await assert.rejects(client.startMergeRebase(ref), { status: 422 });
+  assert.equal(writes, 1);
+});
+
 test('management shows a scoped snapshot before its delta and rechecks confidential issues', async t => {
   const cache = memoryCache();
   const delta = deferred<Response>();

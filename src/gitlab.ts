@@ -1,4 +1,4 @@
-import type { DiffPosition, DiffVersion, JobTrace, MergeDiff, PipelineJob, PipelineSummary } from './model.ts';
+import type { DiffPosition, DiffVersion, JobTrace, MergeDiff, MergeRebaseStatus, PipelineJob, PipelineSummary } from './model.ts';
 import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueDateOrder, IssueRef, IssueStateFilter, MergeRequest, MergeState, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchFilters, SearchParent, Todo, UserProfile, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
 import { canEditMetadata } from './model.ts';
 import { epicDescription, epicMarker, epicMetadata, visibleEpicDescription } from './epics.ts';
@@ -334,6 +334,28 @@ export abstract class GitLabReader {
 
   async workDetail(ref: WorkRef) {
     return this.normalizeWork(ref, await this.rest<RawIssue | RawMerge>(workPath(ref)));
+  }
+
+  async mergeRebaseStatus(ref: IssueRef): Promise<MergeRebaseStatus> {
+    const data = await this.rest<{ state?: WorkState; rebase_in_progress?: boolean; merge_error?: string | null }>(
+      workPath({ ...ref, kind: 'merge_request' }), { include_rebase_in_progress: true });
+    if (typeof data?.rebase_in_progress !== 'boolean') throw new HttpError(502, 'GitLab did not report the rebase status.');
+    return { state: data.state, inProgress: data.rebase_in_progress, error: data.merge_error || undefined };
+  }
+
+  async rebaseMerge(ref: IssueRef) {
+    const status = await this.mergeRebaseStatus(ref);
+    if (status.state !== 'opened') throw new HttpError(422, 'Only open merge requests can be rebased.');
+    if (status.inProgress) return;
+    try {
+      const data = await this.rest<{ rebase_in_progress?: boolean }>(workPath({ ...ref, kind: 'merge_request' }) + '/rebase', {}, 'PUT');
+      if (typeof data?.rebase_in_progress !== 'boolean') throw new HttpError(502, 'GitLab did not confirm that the rebase was queued.');
+    } catch (error) {
+      if (error instanceof GitLabError && error.status === 403) {
+        throw new HttpError(403, 'GitLab refused to rebase the source branch. Check that the branch exists and that you can force-push to it.');
+      }
+      throw error;
+    }
   }
 
   private normalizeDiscussion(raw: RawDiscussion): Discussion {
