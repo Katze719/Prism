@@ -1,10 +1,10 @@
-import { ArrowLeft, ArrowRight, CalendarDays, ChevronRight, CircleDot, Copy, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarDays, ChevronRight, CircleDot, Copy, ExternalLink, GitBranch, GitCommitHorizontal, GitMerge, GitPullRequest, Layers3, LoaderCircle, MessageSquare, Pencil, RefreshCw, Reply } from 'lucide-react';
 import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from './api.ts';
 import { Modal } from './modal.tsx';
 import { Dropdown } from './dropdown.tsx';
-import type { CherryPickResult, Dependency, DetailRef, Discussion, DiscussionNote, Group, MergeRebaseStatus, MergeRequest, MilestoneRef, Person, Project, WorkDetail, WorkRef } from './model.ts';
+import type { AutoMergeEdit, AutoMergeResult, CherryPickResult, Dependency, DetailRef, Discussion, DiscussionNote, Group, MergeRebaseStatus, MergeRequest, MilestoneRef, Person, Project, WorkDetail, WorkRef } from './model.ts';
 import { canEditMetadata, milestoneRef } from './model.ts';
 import { MarkdownEditor, RichText } from './markdown-editor.tsx';
 import { InlineMentions } from './mentions.tsx';
@@ -33,21 +33,27 @@ function State({ state, draft }: { state: string; draft?: boolean }) {
   return <span className={`record-state ${draft && state === 'opened' ? 'draft' : state}`}><CircleDot size={14} />{label}</span>;
 }
 
-function RecordActions({ url, editable, onEdit, onRefresh, onClone, onCherryPick, rebase }: {
+type DialogAction = { open: () => void; blockedReason: string | null };
+
+function RecordDialogAction({ open, blockedReason, children }: DialogAction & { children: ReactNode }) {
+  const hint = useId();
+  return <span className="record-dialog-action">
+    <button className="button small-button" type="button" aria-haspopup={blockedReason ? undefined : 'dialog'}
+      aria-disabled={blockedReason ? true : undefined} aria-describedby={blockedReason ? hint : undefined}
+      onClick={blockedReason ? undefined : open}>{children}</button>
+    {blockedReason && <span className="record-action-hint" id={hint} role="tooltip">{blockedReason}</span>}
+  </span>;
+}
+
+function RecordActions({ url, editable, onEdit, onRefresh, onClone, onCherryPick, rebase, autoMerge }: {
   url?: string; editable: boolean; onEdit: () => void; onRefresh: () => void; onClone?: () => void; onCherryPick?: () => void;
-  rebase?: { open: () => void; blockedReason: string | null };
+  rebase?: DialogAction; autoMerge?: DialogAction & { label: string };
 }) {
-  const rebaseHint = useId();
-  const blockedReason = rebase?.blockedReason;
   return <div className="record-actions">
     {editable && <button className="button small-button" type="button" onClick={onEdit}><Pencil size={14} /> Edit</button>}
     {onClone && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onClone}><Copy size={14} /> Clone</button>}
-    {rebase && <span className="record-rebase-action">
-      <button className="button small-button" type="button" aria-haspopup={blockedReason ? undefined : 'dialog'}
-        aria-disabled={blockedReason ? true : undefined} aria-describedby={blockedReason ? rebaseHint : undefined}
-        onClick={blockedReason ? undefined : rebase.open}><GitBranch size={14} /> Rebase branch</button>
-      {blockedReason && <span className="record-rebase-hint" id={rebaseHint} role="tooltip">{blockedReason}</span>}
-    </span>}
+    {rebase && <RecordDialogAction {...rebase}><GitBranch size={14} /> Rebase branch</RecordDialogAction>}
+    {autoMerge && <RecordDialogAction {...autoMerge}><GitMerge size={14} /> {autoMerge.label}</RecordDialogAction>}
     {onCherryPick && <button className="button small-button" type="button" aria-haspopup="dialog" onClick={onCherryPick}><GitCommitHorizontal size={14} /> Cherry-pick</button>}
     <button className="icon-button border" type="button" aria-label="Refresh details" onClick={onRefresh}><RefreshCw size={15} /></button>
     {url && <button className="button small-button" type="button" onClick={() => void api.open(url)}>Open in GitLab <ExternalLink size={14} /></button>}
@@ -278,7 +284,10 @@ function CherryPickDialog({ work, close }: { work: WorkDetail; close: () => void
   </Modal>;
 }
 
-function RebaseDialog({ work, branches, close, onQueued }: { work: WorkRef; branches: NonNullable<WorkDetail['branches']>; close: () => void; onQueued: () => void }) {
+function ConfirmWorkAction<T>({ title, children, pendingLabel, cancelLabel = 'Cancel', close, action, onSuccess, onFailure }: {
+  title: string; children: ReactNode; pendingLabel: string; cancelLabel?: string; close: () => void;
+  action: () => Promise<T>; onSuccess: (result: T) => void; onFailure?: () => void;
+}) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const cancel = useRef<HTMLButtonElement>(null);
@@ -286,21 +295,34 @@ function RebaseDialog({ work, branches, close, onQueued }: { work: WorkRef; bran
     if (pending) return;
     setPending(true);
     setError('');
-    try { await api.rebaseMerge(work); onQueued(); }
-    catch (value) { setError(errorMessage(value)); setPending(false); }
+    try { onSuccess(await action()); }
+    catch (value) { setError(errorMessage(value)); setPending(false); onFailure?.(); }
   };
-  return <Modal title="Rebase branch" close={close} closeDisabled={pending} initialFocus={cancel}>
+  return <Modal title={title} close={close} closeDisabled={pending} initialFocus={cancel}>
     <div className="modal-body record-editor">
-      <p>Rebase <code>{branches.source}</code> onto <code>{branches.target}</code>? GitLab may rewrite the source branch’s commit history.</p>
+      {children}
       {error && <Notice error>{error}</Notice>}
       <div className="form-actions">
-        <button ref={cancel} className="button" type="button" onClick={close} disabled={pending}>Cancel</button>
+        <button ref={cancel} className="button" type="button" onClick={close} disabled={pending}>{cancelLabel}</button>
         <button className="button primary" type="button" onClick={() => void submit()} disabled={pending}>
-          {pending ? 'Starting rebase…' : 'Rebase branch'}
+          {pending ? pendingLabel : title}
         </button>
       </div>
     </div>
   </Modal>;
+}
+
+function autoMergeBlocker(work: WorkDetail, viewerId: number, writable: boolean, busy: boolean) {
+  if (!writable) return 'Connect with GitLab API write access to change auto-merge.';
+  if (busy) return 'Wait for the current merge request action to finish.';
+  if (!work.autoMerge) return 'GitLab did not report the auto-merge status.';
+  if (work.autoMerge.enabled) {
+    return work.autoMerge.canMerge || work.author?.id === viewerId ? null : 'You do not have permission to cancel auto-merge.';
+  }
+  if (!work.autoMerge.canMerge) return 'You do not have permission to merge into the target branch.';
+  if (work.branches?.draft) return 'Mark the merge request as ready before enabling auto-merge.';
+  if (!work.autoMerge.head || !work.branches?.target) return 'GitLab has not reported the source commit or target branch.';
+  return null;
 }
 
 export function WorkDialog({ target, group, noteId, viewerId, direct, writable, preference, ...nav }: Navigation & {
@@ -311,6 +333,8 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
   const [metadata, setMetadata] = useState(false);
   const [cloning, setCloning] = useState(false);
   const [cherryPicking, setCherryPicking] = useState(false);
+  const [autoMergeEdit, setAutoMergeEdit] = useState<AutoMergeEdit>();
+  const [autoMergeResult, setAutoMergeResult] = useState<AutoMergeResult>();
   const [rebaseConfirm, setRebaseConfirm] = useState(false);
   const [rebaseRun, setRebaseRun] = useState(0);
   const [rebasing, setRebasing] = useState(false);
@@ -335,6 +359,17 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
     if (isIssue) { issueLinks.reload(); mergeLinks.reload(); }
   };
   const saved = () => { resource.reload(); nav.onChange(); };
+  const autoMerge = work?.kind === 'merge_request' && work.state === 'opened' ? {
+    label: work.autoMerge?.enabled ? 'Cancel auto-merge' : 'Set to auto-merge',
+    blockedReason: autoMergeBlocker(work, viewerId, writable, Boolean(resource.loading || resource.error || rebasing || editing !== undefined || metadata || draftPending)),
+    open: () => {
+      setAutoMergeResult(undefined);
+      if (work.autoMerge?.enabled) setAutoMergeEdit({ enabled: false });
+      else if (work.autoMerge?.head && work.branches?.target) setAutoMergeEdit({
+        enabled: true, expectedHead: work.autoMerge.head, expectedTarget: work.branches.target,
+      });
+    },
+  } : undefined;
   const rebaseFinished = rebase.data?.inProgress === false;
   const rebaseBlockedReason = !writable ? 'Connect with GitLab API write access to rebase branches.' :
     rebasing ? 'A rebase is already in progress.' :
@@ -363,6 +398,8 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
     {draftError && <Notice error>{draftError}</Notice>}
     {rebasing && (rebase.error ? <RequestError message={rebase.error} retry={rebase.reload} /> : <Loading>Rebasing branch…</Loading>)}
     {rebaseFinished && (rebase.data?.error ? <Notice error>{rebase.data.error}</Notice> : <Notice>Branch rebased.</Notice>)}
+    {autoMergeResult === 'canceled' && <Notice>Auto-merge canceled.</Notice>}
+    {autoMergeResult === 'merged' && <Notice>GitLab merged this request.</Notice>}
     {!work && !resource.error && <Loading>Loading details…</Loading>}
     {work && <>
       <header className="record-heading">
@@ -370,6 +407,7 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
           <div className="record-context"><TypeIcon size={16} />{work.projectPath || work.project} <span>·</span> {type}</div>
           <h3><InlineMentions text={work.title} link /> <span className="record-iid">{work.kind === 'issue' ? '#' : '!'}{work.iid}</span></h3>
           <div className="record-subtitle"><State state={work.state} draft={work.branches?.draft} />
+            {work.state === 'opened' && work.autoMerge?.enabled && <span className="record-state opened" role="status">Auto-merge enabled</span>}
             {work.author && <span><strong>{work.author.name}</strong> opened {relative(work.createdAt)}</span>}
             {work.editable && work.branches && work.state === 'opened' && editing === undefined && !metadata &&
               <button className="button small-button" type="button" onClick={() => void toggleDraft()} disabled={draftPending}>
@@ -378,7 +416,7 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
           </div>
           {work.branches?.source && <div className="record-branches"><code>{work.branches.source}</code><ArrowRight size={14} /><code>{work.branches.target}</code></div>}
         </div>
-        <RecordActions url={work.url} editable={work.editable && editing === undefined && !metadata && !draftPending}
+        <RecordActions url={work.url} editable={work.editable && editing === undefined && !metadata && !draftPending} autoMerge={autoMerge}
           onClone={writable && work.kind === 'issue' && !work.epic && editing === undefined ? () => setCloning(true) : undefined}
           onCherryPick={writable && work.state === 'merged' && work.mergeCommit && editing === undefined ? () => setCherryPicking(true) : undefined}
           rebase={work.kind === 'merge_request' ? { blockedReason: rebaseBlockedReason,
@@ -473,8 +511,17 @@ export function WorkDialog({ target, group, noteId, viewerId, direct, writable, 
       setCloning(false); nav.onChange(); nav.onNavigate(ref);
     }} />}
     {cherryPicking && work && <CherryPickDialog work={work} close={() => setCherryPicking(false)} />}
-    {rebaseConfirm && work?.branches && <RebaseDialog work={work} branches={work.branches} close={() => setRebaseConfirm(false)}
-      onQueued={() => { setRebaseConfirm(false); setRebasing(true); }} />}
+    {rebaseConfirm && work?.branches && <ConfirmWorkAction title="Rebase branch" pendingLabel="Starting rebase…" close={() => setRebaseConfirm(false)}
+      action={() => api.rebaseMerge(work)} onSuccess={() => { setRebaseConfirm(false); setRebasing(true); }}>
+      <p>Rebase <code>{work.branches.source}</code> onto <code>{work.branches.target}</code>? GitLab may rewrite the source branch’s commit history.</p>
+    </ConfirmWorkAction>}
+    {autoMergeEdit && <ConfirmWorkAction title={autoMergeEdit.enabled ? 'Set to auto-merge' : 'Cancel auto-merge'}
+      pendingLabel={autoMergeEdit.enabled ? 'Enabling auto-merge…' : 'Canceling auto-merge…'} cancelLabel={autoMergeEdit.enabled ? 'Cancel' : 'Keep auto-merge'}
+      close={() => setAutoMergeEdit(undefined)} action={() => api.editAutoMerge(target, autoMergeEdit)} onFailure={resource.reload}
+      onSuccess={result => { setAutoMergeEdit(undefined); setAutoMergeResult(result); refreshed(); nav.onChange(); }}>
+      {autoMergeEdit.enabled ? <p>GitLab will merge this request into <code>{autoMergeEdit.expectedTarget}</code> once all required checks pass. If they have already passed, GitLab may merge it immediately.</p> :
+        <p>Stop GitLab from automatically merging this request?</p>}
+    </ConfirmWorkAction>}
     {metadata && work && canEditMetadata(work) && <MetadataDialog work={work} preference={preference} close={() => setMetadata(false)}
       onSave={async patch => { await api.editWork(work, patch, scope?.id || undefined); setMetadata(false); saved(); }} />}
   </Modal>;

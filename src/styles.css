@@ -374,14 +374,14 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 .record-branches { margin-top: 10px; color: var(--muted); }
 .record-branches code { padding: 2px 6px; border-radius: 5px; background: var(--accent-bg); color: var(--purple); overflow-wrap: anywhere; }
 .record-actions { flex: 0 0 auto; justify-content: end; }
-.record-rebase-action { position: relative; }
-.record-rebase-action > .button[aria-disabled="true"] { cursor: default; opacity: .52; background: var(--button); }
-.record-rebase-hint {
+.record-dialog-action { position: relative; }
+.record-dialog-action > .button[aria-disabled="true"] { cursor: default; opacity: .52; background: var(--button); }
+.record-action-hint {
   visibility: hidden; position: absolute; z-index: 2; inset-block-start: 100%; inset-inline-end: 0;
   width: max-content; max-width: min(250px, 62vw); padding: 6px 9px; border: 1px solid var(--border-control);
   border-radius: 6px; background: var(--panel-raised); color: var(--text); box-shadow: 0 4px 14px var(--shadow); font-size: 12px;
 }
-.record-rebase-action:hover .record-rebase-hint, .record-rebase-action button:focus-visible + .record-rebase-hint { visibility: visible; }
+.record-dialog-action:hover .record-action-hint, .record-dialog-action button:focus-visible + .record-action-hint { visibility: visible; }
 .record-back { justify-self: start; }
 .record-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 228px); align-items: start; gap: 22px; border-top: 1px solid var(--border); padding-top: 18px; }
 .record-main, .record-conversation, .record-editor { display: grid; gap: 13px; min-width: 0; }
@@ -465,7 +465,7 @@ a.mention-chip[href]:hover { text-decoration: underline; text-underline-offset: 
   .record-layout { grid-template-columns: minmax(0, 1fr); gap: 17px; }
   .record-heading { flex-direction: column; }
   .record-actions { justify-content: start; }
-  .record-rebase-hint { inset-inline: 0 auto; }
+  .record-action-hint { inset-inline: 0 auto; }
   .record-sidebar { border-left: 0; border-top: 1px solid var(--border); padding: 11px 0 0; }
 }
 .modal::backdrop { background: var(--overlay); backdrop-filter: blur(3px); }

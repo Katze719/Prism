@@ -1,4 +1,4 @@
-import type { DiffPosition, DiffVersion, JobTrace, MergeDiff, MergeRebaseStatus, PipelineJob, PipelineSummary } from './model.ts';
+import type { AutoMergeEdit, AutoMergeResult, DiffPosition, DiffVersion, JobTrace, MergeDiff, MergeRebaseStatus, PipelineJob, PipelineSummary } from './model.ts';
 import type { Dependency, Discussion, DiscussionNote, EpicInput, Group, Issue, IssueDateOrder, IssueRef, IssueStateFilter, MergeRequest, MergeState, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, Person, Project, SearchFilters, SearchParent, Todo, UserProfile, WorkDetail, WorkEdit, WorkOptions, WorkRef, WorkState } from './model.ts';
 import { canEditMetadata } from './model.ts';
 import { epicDescription, epicMarker, epicMetadata, visibleEpicDescription } from './epics.ts';
@@ -38,6 +38,7 @@ export type RawMerge = {
   merge_commit_sha?: string | null; squash_commit_sha?: string | null;
   source_project_id?: number | null; diverged_commits_count?: number; merge_status?: string; detailed_merge_status?: string; has_conflicts?: boolean;
   rebase_in_progress?: boolean; merge_error?: string | null;
+  merge_when_pipeline_succeeds?: boolean; user?: { can_merge?: boolean };
   head_pipeline?: { id: number; project_id: number; status: string; sha: string; web_url: string };
   sha?: string; diff_refs?: { head_sha?: string }; source_branch?: string; target_branch?: string; milestone?: RawMilestone | null; labels?: string[]; user_notes_count?: number; subscribed?: boolean;
 };
@@ -67,7 +68,7 @@ export type SearchItem = {
 export type SearchNote = { id: number; body: string; system: boolean; updated_at: string };
 export type CommentTarget = { ref: WorkRef; url: string; title: string; project: string; updatedAt: string; participant: boolean; subscribed?: boolean; hasNotes?: boolean };
 const asProject = ({ id, name, path_with_namespace }: RawProject): Project => ({ id, name, path: path_with_namespace });
-const isCommitSha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(value);
+export const isCommitSha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(value);
 const itemPath = (project: number, parent: SearchParent) =>
   `projects/${project}/${parent === 'issue' ? 'issues' : 'merge_requests'}`;
 
@@ -102,6 +103,15 @@ export const asMilestone = (raw: RawMilestone): Milestone => ({
 export const workPath = (ref: WorkRef) => `projects/${ref.projectId}/${ref.kind === 'issue' ? 'issues' : 'merge_requests'}/${ref.iid}`;
 export const milestonePath = (ref: MilestoneRef) => `${ref.namespace}s/${ref.ownerId}/milestones/${ref.id}`;
 const rebaseQuery = { include_rebase_in_progress: true, include_diverged_commits_count: true };
+
+const mergeHead = (merge: RawMerge) => [merge.sha, merge.diff_refs?.head_sha].find(isCommitSha);
+
+function autoMergeResult(merge: RawMerge | undefined, enabled: boolean): AutoMergeResult | undefined {
+  if (merge?.state === 'merged') return 'merged';
+  if (merge?.merge_when_pipeline_succeeds !== enabled) return;
+  if (!enabled) return 'canceled';
+  if (merge.state === 'opened') return 'enabled';
+}
 
 function matchesProtectedBranch(branch: string, rule: string) {
   const [prefix, ...parts] = rule.split('*');
@@ -345,6 +355,9 @@ export abstract class GitLabReader {
       milestone: raw.milestone ? this.normalizeMilestone(raw.milestone) : null, dueDate: issue?.dueDate ?? null, epic: issue?.epic,
       ...(merge ? { reviewChecklist: readReviewChecklist(merge.description ?? ''),
         branches: { source: merge.source_branch ?? '', target: merge.target_branch ?? '', draft: Boolean(merge.draft ?? merge.work_in_progress) },
+        ...(typeof merge.merge_when_pipeline_succeeds === 'boolean' && { autoMerge: {
+          enabled: merge.merge_when_pipeline_succeeds, canMerge: merge.user?.can_merge === true, head: mergeHead(merge),
+        } }),
         ...(mergeCommit && { mergeCommit }) } : {}),
       editable: false, canComment: false, canPlan: false,
     };
@@ -433,6 +446,54 @@ export abstract class GitLabReader {
       }
       throw error;
     }
+  }
+
+  async editAutoMerge(ref: IssueRef, edit: AutoMergeEdit): Promise<AutoMergeResult> {
+    const path = workPath({ ...ref, kind: 'merge_request' });
+    const read = () => this.rest<RawMerge>(path);
+    const current = await read();
+    const existing = autoMergeResult(current, edit.enabled);
+    if (existing) return existing;
+    if (current.state !== 'opened') throw new HttpError(422, 'Only open merge requests can use auto-merge.');
+    if (typeof current.merge_when_pipeline_succeeds !== 'boolean') throw new HttpError(502, 'GitLab did not report the auto-merge status.');
+
+    let updated: RawMerge | undefined;
+    if (edit.enabled) {
+      if (!current.user?.can_merge) throw new HttpError(403, 'You do not have permission to merge into the target branch.');
+      if (current.draft ?? current.work_in_progress) throw new HttpError(422, 'Mark the merge request as ready before enabling auto-merge.');
+      const stale = () => new HttpError(409, 'The source commit or target branch changed. Refresh the merge request before enabling auto-merge.');
+      if (!isCommitSha(edit.expectedHead) || mergeHead(current) !== edit.expectedHead || current.target_branch !== edit.expectedTarget) throw stale();
+      try {
+        // Older GitLab versions only recognize the legacy flag. Both flags request the same operation on current versions.
+        updated = await this.rest<RawMerge>(path + '/merge', {}, 'PUT', {
+          auto_merge: true, merge_when_pipeline_succeeds: true, sha: edit.expectedHead,
+        });
+      } catch (error) {
+        if (error instanceof GitLabError && error.status === 409) throw stale();
+        if (error instanceof GitLabError && error.status === 405) {
+          throw new HttpError(422, 'GitLab cannot enable auto-merge in the current state. Check the merge requirements in GitLab.');
+        }
+        if (error instanceof GitLabError && error.status === 401) throw new HttpError(403, 'GitLab refused permission to merge this request.');
+        throw error;
+      }
+    } else {
+      try {
+        updated = await this.rest<RawMerge>(path + '/cancel_auto_merge', {}, 'POST');
+      } catch (error) {
+        if (!(error instanceof GitLabError) || ![404, 409].includes(error.status)) throw error;
+        if (error.status === 404) {
+          const legacy = await this.rest<{ status?: string; http_status?: number }>(path + '/cancel_merge_when_pipeline_succeeds', {}, 'POST')
+            .catch(error => {
+              if (error instanceof GitLabError && error.status === 401) throw new HttpError(403, 'GitLab refused permission to cancel auto-merge.');
+              throw error;
+            });
+          if (legacy?.status === 'error' && legacy.http_status === 429) throw new GitLabError(429);
+        }
+      }
+    }
+    const result = autoMergeResult(updated, edit.enabled) ?? autoMergeResult(await read(), edit.enabled);
+    if (!result) throw new HttpError(422, edit.enabled ? 'GitLab did not enable auto-merge. Check the merge requirements in GitLab.' : 'GitLab did not cancel auto-merge.');
+    return result;
   }
 
   private normalizeDiscussion(raw: RawDiscussion): Discussion {

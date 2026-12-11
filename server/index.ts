@@ -6,7 +6,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Issue, MergeRequest, MergeState, Person, Todo, Viewer } from '../src/model.ts';
 import { canEditMetadata, issueDateOrders, issueKey, issueStates, mergePage, mergeRoles, mergeStates, pageOf, personalOverview, todoPage } from '../src/model.ts';
-import { avatarOrigins } from '../src/gitlab.ts';
+import { avatarOrigins, isCommitSha } from '../src/gitlab.ts';
 import { CommentInbox } from '../src/comment-inbox.ts';
 import { configuration, HttpError } from './config.ts';
 import type { Config } from './config.ts';
@@ -531,6 +531,18 @@ export function createApp(cfg: Config, store = new Store(cfg)) {
     const status = await gitlab.mergeRebaseStatus(ref);
     if (!status.inProgress) mergeLists.clear(`${user.id}:`);
     return status;
+  });
+
+  app.put('/api/work/merge_request/:projectId/:iid/auto-merge', async request => {
+    const ref = issueParams.parse(request.params);
+    const { gitlab } = await authed(request);
+    const edit = z.discriminatedUnion('enabled', [
+      z.strictObject({ enabled: z.literal(true), expectedHead: z.string().refine(isCommitSha), expectedTarget: z.string().min(1).max(1024) }),
+      z.strictObject({ enabled: z.literal(false) }),
+    ]).parse(request.body);
+    const result = await store.lock(`merge:${issueKey(ref)}`, () => gitlab.editAutoMerge(ref, edit));
+    mergeLists.clear();
+    return { result };
   });
 
   app.get('/api/work/:kind/:projectId/:iid/edit-options', async request => {

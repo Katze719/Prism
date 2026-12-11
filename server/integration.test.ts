@@ -364,6 +364,33 @@ async function upstream() {
     hide: () => { hideProject = true; }, setNoteVisible: (visible: boolean) => { hideIssueNote = !visible; }, issues, refreshes: () => refreshes };
 }
 
+test('Prism returns a JSON auto-merge result to an authenticated client', async t => {
+  const config = configuration({
+    GITLAB_URL: 'https://gitlab.example.test', PRISM_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
+    GITLAB_CLIENT_ID: 'prism-test', GITLAB_CLIENT_SECRET: 'prism-test-secret', DATABASE_URL: 'postgres://localhost/prism-test',
+  });
+  const { app, store } = createApp(config);
+  t.after(() => app.close());
+  t.mock.method(store, 'session', async () => profiles.owner);
+  t.mock.method(store, 'grant', async () => ({ access: 'fixture', refresh: 'fixture', expiresAt: Date.now() + 3600_000 }));
+  t.mock.method(store, 'lock', async (_key: string, work: () => Promise<unknown>) => work());
+  const head = 'a'.repeat(40);
+  const path = '/api/v4/projects/10/merge_requests/7';
+  t.mock.method(globalThis, 'fetch', async (url: URL, options: RequestInit) => {
+    const merge = { state: 'opened', target_branch: 'main', sha: head, merge_when_pipeline_succeeds: false, user: { can_merge: true } };
+    if (url.pathname === path && options.method === 'GET') return Response.json(merge);
+    assert.equal(url.pathname, `${path}/merge`);
+    assert.equal(options.method, 'PUT');
+    assert.deepEqual(JSON.parse(String(options.body)), { auto_merge: true, merge_when_pipeline_succeeds: true, sha: head });
+    return Response.json({ ...merge, merge_when_pipeline_succeeds: true });
+  });
+  const response = await app.inject({ url: '/api/work/merge_request/10/7/auto-merge', method: 'PUT',
+    headers: { authorization: 'Bearer ' + 'a'.repeat(48) }, payload: { enabled: true, expectedHead: head, expectedTarget: 'main' } });
+  assert.equal(response.statusCode, 200);
+  assert.match(response.headers['content-type']!, /application\/json/);
+  assert.deepEqual(response.json(), { result: 'enabled' });
+});
+
 const db = process.env.PRISM_TEST_DATABASE_URL;
 test('Prism with PostgreSQL and a GitLab REST, GraphQL and GLQL fixture', { skip: !db, timeout: 30_000 }, async t => {
   const source = await upstream();

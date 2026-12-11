@@ -14,6 +14,7 @@ import { summarizeEpic } from './epics.ts';
 import { GitLabError, GitLabReader, HttpError } from './gitlab.ts';
 import { LocalSearch, type SearchProjects, type SearchUpdates } from './local-search.ts';
 import { summarize } from './metrics.ts';
+import type { AutoMergeEdit } from './model.ts';
 import type { CherryPickResult, CherryPickTarget, Dependency, Epic, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PipelineSummary, Project, SearchFilters, SearchKind, TimelineItem, TimelineKind, Todo, Viewer, WorkEdit, WorkRef } from './model.ts';
 import { canEditMetadata, isMention, issueKey, matchesTabQuery, pageOf, personalOverview, timeline, timelinePage, todoPage } from './model.ts';
 import { Recent } from './recent.ts';
@@ -565,6 +566,18 @@ export class DirectReader extends GitLabReader {
       this.mergeList.clear();
     }
     return status;
+  }
+
+  saveAutoMerge(ref: IssueRef, edit: AutoMergeEdit) {
+    return this.serialize('merge_request' + issueKey(ref), async () => {
+      const result = await this.editAutoMerge(ref, edit);
+      this.mergeList.clear();
+      if (result === 'merged') {
+        this.pipelines.clear(issueKey(ref));
+        this.searchIndex.invalidate({ ...ref, kind: 'merge_request' });
+      }
+      return result;
+    });
   }
 
   async workEditOptions(ref: WorkRef) {

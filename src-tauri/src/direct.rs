@@ -674,25 +674,10 @@ fn allowed_write(method: &Method, path: &str, body: Option<&Value>) -> bool {
                 ],
             )
         }
-        ("PUT", ["projects", id, "merge_requests", iid]) if positive_id(id) && positive_id(iid) => {
-            only_fields(
-                body,
-                &[
-                    "title",
-                    "description",
-                    "state_event",
-                    "add_labels",
-                    "remove_labels",
-                    "assignee_ids",
-                    "reviewer_ids",
-                    "milestone_id",
-                ],
-            )
-        }
-        ("PUT", ["projects", id, "merge_requests", iid, "rebase"])
+        (verb, ["projects", id, "merge_requests", iid, action @ ..])
             if positive_id(id) && positive_id(iid) =>
         {
-            body.is_none()
+            merge_request_write(verb, action, body) || allowed_discussion_write(verb, &parts, body)
         }
         ("PUT", ["projects" | "groups", id, "milestones", iid])
             if positive_id(id) && positive_id(iid) =>
@@ -742,6 +727,42 @@ fn allowed_write(method: &Method, path: &str, body: Option<&Value>) -> bool {
         }
         (verb, parts) => allowed_discussion_write(verb, parts, body),
     }
+}
+
+fn merge_request_write(verb: &str, action: &[&str], body: Option<&Value>) -> bool {
+    match (verb, action) {
+        ("PUT", []) => only_fields(
+            body,
+            &[
+                "title",
+                "description",
+                "state_event",
+                "add_labels",
+                "remove_labels",
+                "assignee_ids",
+                "reviewer_ids",
+                "milestone_id",
+            ],
+        ),
+        ("PUT", ["merge"]) => auto_merge_write(body),
+        ("PUT", ["rebase"])
+        | ("POST", ["cancel_auto_merge" | "cancel_merge_when_pipeline_succeeds"]) => body.is_none(),
+        _ => false,
+    }
+}
+
+fn auto_merge_write(body: Option<&Value>) -> bool {
+    body.is_some_and(|body| {
+        only_fields(
+            Some(body),
+            &["auto_merge", "merge_when_pipeline_succeeds", "sha"],
+        ) && body.get("auto_merge").and_then(Value::as_bool) == Some(true)
+            && body
+                .get("merge_when_pipeline_succeeds")
+                .and_then(Value::as_bool)
+                == Some(true)
+            && body.get("sha").and_then(Value::as_str).is_some_and(git_sha)
+    })
 }
 
 fn issue_action(action: &str, body: Option<&Value>) -> bool {
@@ -1459,6 +1480,37 @@ mod tests {
             "{endpoint}?refs%5B%5D={sha}&refs%5B%5D=refs%2Ftags%2Fv1"
         ))?;
         assert!(request_url(&base, invalid.as_str(), &Method::GET, None, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assertions report fixture mismatches"
+    )]
+    fn scopes_merge_request_auto_merge() -> Result<(), Box<dyn std::error::Error>> {
+        let base = instance("https://gitlab.example.test/company")?;
+        let merge = base.join("api/v4/projects/32/merge_requests/4/merge")?;
+        let sha = "1".repeat(40);
+        let body = json!({ "auto_merge": true, "merge_when_pipeline_succeeds": true, "sha": sha });
+        assert!(request_url(&base, merge.as_str(), &Method::PUT, Some(&body), true).is_ok());
+        assert!(request_url(&base, merge.as_str(), &Method::PUT, Some(&body), false).is_err());
+        for invalid in [
+            json!({ "sha": sha }),
+            json!({ "auto_merge": true, "merge_when_pipeline_succeeds": false, "sha": sha }),
+            json!({ "auto_merge": true, "merge_when_pipeline_succeeds": true }),
+            json!({ "auto_merge": true, "merge_when_pipeline_succeeds": true, "sha": sha, "squash": true }),
+        ] {
+            assert!(
+                request_url(&base, merge.as_str(), &Method::PUT, Some(&invalid), true).is_err()
+            );
+        }
+        for action in ["cancel_auto_merge", "cancel_merge_when_pipeline_succeeds"] {
+            let cancel = base.join(&format!("api/v4/projects/32/merge_requests/4/{action}"))?;
+            assert!(request_url(&base, cancel.as_str(), &Method::POST, None, true).is_ok());
+            assert!(request_url(&base, cancel.as_str(), &Method::POST, None, false).is_err());
+            assert!(request_url(&base, cancel.as_str(), &Method::POST, Some(&body), true).is_err());
+        }
         Ok(())
     }
 

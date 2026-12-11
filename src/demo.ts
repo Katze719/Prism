@@ -1,4 +1,5 @@
 import type { CherryPickTarget, Dependency, Discussion, EpicInput, Filters, Group, Issue, IssueDetail, IssueRef, IssueStateFilter, MergeRequest, MergeRole, MergeState, Milestone, MilestoneEdit, MilestoneRef, Page, Person, PersonalOverview, SearchHit, SearchKind, SearchPage, Todo, Viewer, WorkDetail, WorkEdit, WorkRef } from './model.ts';
+import type { AutoMergeEdit, AutoMergeResult } from './model.ts';
 import { isMention, isOverdue, issueKey, matchesTabQuery, mergePage, pageOf, timeline, todoPage } from './model.ts';
 import { summarizeEpic } from './epics.ts';
 import { mergeRequestTitle } from './gitlab.ts';
@@ -119,6 +120,8 @@ const workKey = (ref: WorkRef) => `${ref.kind}:${issueKey(ref)}`;
 const descriptions = new Map<string, string>();
 const mergeStates = new Map<number, MergeState>([[4, 'merged'], [5, 'closed']]);
 const behindTarget = new Set([1, 2]);
+const autoMergeEnabled = new Set([workKey({ kind: 'merge_request', projectId: 11, iid: 121 })]);
+const demoMergeHead = 'c'.repeat(40);
 const mergeMetadata = new Map<number, Pick<WorkDetail, 'labels' | 'assignees' | 'reviewers' | 'milestone'>>();
 
 function personalMerges(state: MergeState = 'opened') {
@@ -258,6 +261,7 @@ export const demo = {
         ...(mergeStates.get(merge.id) === 'merged' && { mergeCommit: 'a'.repeat(40) }),
         rebaseBlockedReason: (mergeStates.get(merge.id) ?? 'opened') !== 'opened' ? 'Only open merge requests can be rebased.' :
           behindTarget.has(merge.id) ? null : 'The source branch is up to date with the target branch.',
+        autoMerge: { enabled: autoMergeEnabled.has(workKey(ref)), canMerge: true, head: demoMergeHead },
         branches: { source: 'feature/request-logging', target: 'main', draft: merge.draft } }),
       editable: true, canComment: true, canPlan: Boolean(issue) };
   },
@@ -276,6 +280,17 @@ export const demo = {
     if (merge) { behindTarget.delete(merge.id); merge.updatedAt = fromNow(0); }
   },
   mergeRebaseStatus: (ref: IssueRef) => ({ state: demo.work({ ...ref, kind: 'merge_request' }).state, inProgress: false }),
+  editAutoMerge: (ref: IssueRef, edit: AutoMergeEdit): AutoMergeResult => {
+    const target = { ...ref, kind: 'merge_request' } as const;
+    const work = demo.work(target);
+    if (work.state === 'merged') return 'merged';
+    if (work.state !== 'opened') throw new Error('Only open merge requests can use auto-merge.');
+    if (!edit.enabled) { autoMergeEnabled.delete(workKey(target)); return 'canceled'; }
+    if (work.branches?.draft) throw new Error('Mark the merge request as ready before enabling auto-merge.');
+    if (edit.expectedHead !== demoMergeHead || edit.expectedTarget !== work.branches?.target) throw new Error('The merge request changed. Refresh its details.');
+    autoMergeEnabled.add(workKey(target));
+    return 'enabled';
+  },
   workEditOptions: (_ref: WorkRef) => ({
     labels: [...new Set(issues.flatMap(issue => issue.labels))].sort().map(name => ({ name, color: '#9a94ed' })),
     people, milestones,

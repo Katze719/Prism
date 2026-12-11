@@ -261,6 +261,82 @@ test('merge request rebase queues once and reads the result from GitLab', async 
   assert.equal(writes, 2);
 });
 
+test('auto-merge reads GitLab status and enables only for the confirmed commit and target', async t => {
+  const ref = { projectId: 10, iid: 7 };
+  const path = '/api/v4/projects/10/merge_requests/7';
+  const head = 'a'.repeat(40);
+  let state = 'opened';
+  let enabled = false;
+  let mergeImmediately = false;
+  let canMerge = true;
+  let writes = 0;
+  const merge = () => ({ id: 21, iid: 7, state, title: 'Auto-merge fixture', updated_at: date,
+    web_url: gitlab + '/team/fixture/-/merge_requests/7', target_branch: 'main', sha: head,
+    merge_when_pipeline_succeeds: enabled, user: { can_merge: canMerge } });
+  const client = new DirectReader({ gitlabUrl: gitlab, generation: 1, writable: true, persisted: false }, async (command, args) => {
+    assert.equal(command, 'prism_direct_request');
+    const request = args as { method: string; url: string; body: unknown };
+    const endpoint = new URL(request.url).pathname;
+    if (endpoint === path && request.method === 'GET') return response(merge());
+    writes++;
+    if (endpoint === `${path}/cancel_auto_merge`) {
+      assert.equal(request.method, 'POST');
+      assert.equal(request.body, undefined);
+      enabled = false;
+      return response(merge(), [], 201);
+    }
+    assert.equal(endpoint, `${path}/merge`);
+    assert.equal(request.method, 'PUT');
+    assert.deepEqual(request.body, { auto_merge: true, merge_when_pipeline_succeeds: true, sha: head });
+    if (mergeImmediately) state = 'merged';
+    else enabled = true;
+    return response(merge());
+  });
+  t.after(() => client.stop());
+
+  const edit = { enabled: true, expectedHead: head, expectedTarget: 'main' } as const;
+  const status = async () => (await client.workDetail({ ...ref, kind: 'merge_request' })).autoMerge;
+  assert.deepEqual(await status(), { enabled: false, canMerge: true, head });
+  await assert.rejects(client.saveAutoMerge(ref, { ...edit, expectedHead: 'b'.repeat(40) }), { status: 409 });
+  await assert.rejects(client.saveAutoMerge(ref, { ...edit, expectedTarget: 'release' }), { status: 409 });
+  canMerge = false;
+  await assert.rejects(client.saveAutoMerge(ref, edit), { status: 403 });
+  assert.equal(writes, 0);
+  canMerge = true;
+  assert.equal(await client.saveAutoMerge(ref, edit), 'enabled');
+  assert.equal(await client.saveAutoMerge(ref, edit), 'enabled');
+  assert.deepEqual(await status(), { enabled: true, canMerge: true, head });
+  assert.equal(writes, 1);
+  assert.equal(await client.saveAutoMerge(ref, { enabled: false }), 'canceled');
+  assert.equal((await status())?.enabled, false);
+  mergeImmediately = true;
+  assert.equal(await client.saveAutoMerge(ref, edit), 'merged');
+  assert.equal(writes, 3);
+});
+
+test('auto-merge cancellation checks the result on older GitLab versions', async t => {
+  const ref = { projectId: 10, iid: 7 };
+  let enabled = true;
+  let fail = true;
+  const client = new DirectReader({ gitlabUrl: gitlab, generation: 1, writable: true, persisted: false }, async (_command, args) => {
+    const request = args as { method: string; url: string; body: unknown };
+    const endpoint = new URL(request.url).pathname;
+    assert.equal(request.body, undefined);
+    if (request.method === 'GET') return response({ state: 'opened', merge_when_pipeline_succeeds: enabled });
+    assert.equal(request.method, 'POST');
+    if (endpoint.endsWith('/cancel_auto_merge')) return response({}, [], 404);
+    assert.ok(endpoint.endsWith('/cancel_merge_when_pipeline_succeeds'));
+    if (fail) return response({ status: 'error', http_status: 406 }, [], 201);
+    enabled = false;
+    return response({ status: 'success' }, [], 201);
+  });
+  t.after(() => client.stop());
+
+  await assert.rejects(client.saveAutoMerge(ref, { enabled: false }), { status: 422 });
+  fail = false;
+  assert.equal(await client.saveAutoMerge(ref, { enabled: false }), 'canceled');
+});
+
 test('management shows a scoped snapshot before its delta and rechecks confidential issues', async t => {
   const cache = memoryCache();
   const delta = deferred<Response>();

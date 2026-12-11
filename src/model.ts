@@ -165,6 +165,8 @@ export type WorkState = 'opened' | 'closed' | 'merged' | 'locked';
 export type CherryPickTarget = { projectId: number; branch: string };
 export type CherryPickResult = { sha: string; url: string };
 export type MergeRebaseStatus = { state?: WorkState; inProgress: boolean; error?: string };
+export type AutoMergeEdit = { enabled: true; expectedHead: string; expectedTarget: string } | { enabled: false };
+export type AutoMergeResult = 'enabled' | 'canceled' | 'merged';
 export type PipelineSummary = { id: number; projectId: number; status: string; sha: string; url: string };
 export type PipelineJob = { id: number; name: string; stage: string; status: string; url: string; artifacts: boolean };
 export type JobTrace = { text: string; truncated: boolean };
@@ -180,6 +182,7 @@ export type WorkDetail = WorkRef & {
   branches?: { source: string; target: string; draft: boolean };
   mergeCommit?: string;
   rebaseBlockedReason?: string | null;
+  autoMerge?: { enabled: boolean; canMerge: boolean; head?: string };
   editable: boolean; canComment: boolean; canPlan: boolean;
 };
 export type WorkEdit = {

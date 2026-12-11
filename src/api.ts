@@ -1,4 +1,4 @@
-import type { DiffPosition, MergeRebaseStatus } from './model.ts';
+import type { AutoMergeEdit, AutoMergeResult, DiffPosition, MergeRebaseStatus } from './model.ts';
 import type { CherryPickResult, CherryPickTarget, Dependency, Discussion, Epic, EpicDetail, EpicInput, Filters, Issue, IssueDetail, IssueRef, ManagementOverview, MergeRequest, Milestone, MilestoneDetail, MilestoneEdit, MilestoneItems, MilestoneRef, Page, PersonalOverview, Project, SearchFilters, SearchKind, SearchPage, Todo, UserProfile, Viewer, WorkDetail, WorkEdit, WorkOptions, WorkRef } from './model.ts';
 import { issueKey, mergePage, pageOf, sortIssuesByDate, todoPage } from './model.ts';
 import type { Group, IssueDateOrder, IssueStateFilter, MergeRole, MergeState } from './model.ts';
@@ -134,6 +134,9 @@ export const api = {
   mergeRebaseStatus: async (ref: IssueRef, signal?: AbortSignal): Promise<MergeRebaseStatus> =>
     direct() ? directRead(client => client.checkMergeRebase(ref, signal)) : isDemo ? (await sample()).mergeRebaseStatus(ref) :
       request(workPath({ ...ref, kind: 'merge_request' }) + '/rebase', 'GET', undefined, signal),
+  editAutoMerge: async (ref: IssueRef, edit: AutoMergeEdit): Promise<AutoMergeResult> =>
+    direct() ? directRead(client => client.saveAutoMerge(ref, edit)) : isDemo ? (await sample()).editAutoMerge(ref, edit) :
+      request<{ result: AutoMergeResult }>(workPath({ ...ref, kind: 'merge_request' }) + '/auto-merge', 'PUT', edit).then(({ result }) => result),
   workEditOptions: async (ref: WorkRef) => direct() ? directRead(client => client.workEditOptions(ref)) :
     isDemo ? (await sample()).workEditOptions(ref) : request<WorkOptions>(workPath(ref) + '/edit-options'),
   editWork: async (ref: WorkRef, patch: WorkEdit, group?: number) => direct() ? directRead(client => client.saveWork(ref, patch)) : isDemo ? (await sample()).editWork(ref, patch) :
