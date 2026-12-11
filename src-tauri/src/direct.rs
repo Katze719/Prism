@@ -349,19 +349,9 @@ fn target_url(base: &Url, requested: &str) -> Result<(Url, String), String> {
 
 fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
     let (target, path) = target_url(base, requested)?;
-    if path == "users" {
-        let exact = {
-            let mut query = target.query_pairs();
-            matches!((query.next(), query.next()), (Some((key, name)), None) if key == "username" && valid_username(&name))
-        };
-        return if exact {
-            Ok(target)
-        } else {
-            Err("Invalid GitLab username lookup.".into())
-        };
-    }
     let parts: Vec<_> = path.split('/').collect();
     let list = match parts.as_slice() {
+        ["users"] => return username_lookup(target),
         ["issues" | "todos" | "merge_requests" | "groups" | "projects"] => true,
         ["groups", id, "projects"] if positive_id(id) => true,
         [
@@ -372,6 +362,13 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
         ["projects", id, "users" | "labels" | "protected_branches"] if positive_id(id) => true,
         ["projects", id, "packages"] if positive_id(id) => true,
         ["projects", id, "repository", "branches"] if positive_id(id) => true,
+        ["projects", id, "repository", "merge_base"] if positive_id(id) => {
+            return if rebase_merge_base_query(&target) {
+                Ok(target)
+            } else {
+                Err("Invalid GitLab merge base query.".into())
+            };
+        }
         ["projects", id, "issues", iid, "related_merge_requests"]
             if positive_id(id) && positive_id(iid) =>
         {
@@ -448,6 +445,18 @@ fn read_url(base: &Url, requested: &str) -> Result<Url, String> {
     Ok(target)
 }
 
+fn username_lookup(target: Url) -> Result<Url, String> {
+    let exact = {
+        let mut query = target.query_pairs();
+        matches!((query.next(), query.next()), (Some((key, name)), None) if key == "username" && valid_username(&name))
+    };
+    if exact {
+        Ok(target)
+    } else {
+        Err("Invalid GitLab username lookup.".into())
+    }
+}
+
 fn read_query_key(key: &str) -> bool {
     matches!(
         key,
@@ -486,6 +495,21 @@ fn read_query_key(key: &str) -> bool {
             | "in"
             | "package_type"
             | "package_name"
+    )
+}
+
+fn rebase_merge_base_query(target: &Url) -> bool {
+    let mut query = target.query_pairs();
+    matches!(
+        (query.next(), query.next(), query.next()),
+        (Some((first, sha)), Some((second, reference)), None)
+            if first == "refs[]" && second == "refs[]" && git_sha(&sha)
+                && reference.strip_prefix("refs/heads/").is_some_and(|branch|
+                    repo_path(branch)
+                        && !branch.contains("..")
+                        && !branch.contains(['~', '^', '?', '*', '['])
+                        && !branch.bytes().any(|byte| byte.is_ascii_control() || byte == b' ')
+                )
     )
 }
 
@@ -1419,6 +1443,22 @@ mod tests {
         let rules = base.join("api/v4/projects/33/protected_branches?per_page=100&page=1")?;
         assert!(request_url(&base, rules.as_str(), &Method::GET, None, false).is_ok());
         assert!(request_url(&base, rules.as_str(), &Method::POST, None, true).is_err());
+
+        let endpoint = "api/v4/projects/32/repository/merge_base";
+        let sha = "1".repeat(40);
+        let mut merge_base = base.join(endpoint)?;
+        merge_base
+            .query_pairs_mut()
+            .append_pair("refs[]", &sha)
+            .append_pair("refs[]", "refs/heads/release/main");
+        assert!(request_url(&base, merge_base.as_str(), &Method::GET, None, false).is_ok());
+        assert!(request_url(&base, merge_base.as_str(), &Method::POST, None, true).is_err());
+        merge_base.query_pairs_mut().append_pair("refs[]", &sha);
+        assert!(request_url(&base, merge_base.as_str(), &Method::GET, None, false).is_err());
+        let invalid = base.join(&format!(
+            "{endpoint}?refs%5B%5D={sha}&refs%5B%5D=refs%2Ftags%2Fv1"
+        ))?;
+        assert!(request_url(&base, invalid.as_str(), &Method::GET, None, false).is_err());
         Ok(())
     }
 

@@ -16,7 +16,7 @@ export class HttpError extends Error {
   }
 }
 
-type Query = Record<string, string | number | boolean | number[] | undefined>;
+type Query = Record<string, string | number | boolean | string[] | number[] | undefined>;
 const personalBoardQuery = { scope: 'assigned_to_me', state: 'all', non_archived: true, order_by: 'updated_at', sort: 'desc' };
 export type RawPerson = Pick<Person, 'id' | 'name' | 'username'> & { state?: string; bot?: boolean; avatar_url?: string | null; web_url?: string | null };
 export const avatarOrigins = ['https://gravatar.com', 'https://www.gravatar.com', 'https://secure.gravatar.com', 'https://seccdn.libravatar.org'];
@@ -354,34 +354,52 @@ export abstract class GitLabReader {
     if (ref.kind === 'merge_request' && checkRebase) {
       const raw = await this.rest<RawMerge>(workPath(ref), rebaseQuery);
       const work = this.normalizeWork(ref, raw);
-      const rebaseBlockedReason = await this.mergeRebaseBlocker(raw).catch(() => 'GitLab could not verify the source branch permissions.');
+      const rebaseBlockedReason = await this.mergeRebaseBlocker(ref.projectId, raw).catch(() => 'GitLab could not verify the branch state or permissions.');
       return { ...work, rebaseBlockedReason };
     }
     return this.normalizeWork(ref, await this.rest<RawIssue | RawMerge>(workPath(ref)));
   }
 
-  private async mergeRebaseBlocker(merge: RawMerge): Promise<string | null> {
-    const { source_project_id: project, source_branch: source } = merge;
+  private async mergeRebaseBlocker(targetProject: number, merge: RawMerge): Promise<string | null> {
+    const { source_project_id: project, source_branch: source, target_branch: target, diverged_commits_count: behind } = merge;
     if (merge.state !== 'opened') return 'Only open merge requests can be rebased.';
     if (merge.rebase_in_progress === true) return 'A rebase is already in progress.';
-    if (!project || !source || !merge.target_branch || merge.detailed_merge_status === 'commits_status') {
+    if (!project || !source || !target) {
       return 'GitLab could not find both branches with commits.';
     }
-    if (merge.has_conflicts === true || merge.merge_status === 'cannot_be_merged') return 'The source and target branches have conflicts.';
-    if (merge.diverged_commits_count === 0) return 'The source branch is up to date with the target branch.';
-    if (merge.merge_status && ['checking', 'unchecked', 'cannot_be_merged_recheck'].includes(merge.merge_status)) {
-      return 'GitLab is checking whether the branches have conflicts.';
-    }
-    if (merge.rebase_in_progress !== false || (merge.diverged_commits_count ?? 0) <= 0 || merge.merge_status !== 'can_be_merged') {
-      return 'GitLab could not confirm that this branch can be rebased.';
+    const unknown = 'GitLab could not confirm that this branch can be rebased.';
+    const upToDate = 'The source branch is up to date with the target branch.';
+    const conflicts = merge.has_conflicts === true || merge.merge_status === 'cannot_be_merged' || merge.detailed_merge_status === 'conflict';
+    const checkAncestry = conflicts || merge.detailed_merge_status === 'commits_status';
+    if (merge.rebase_in_progress !== false || behind === undefined || behind < 0) return unknown;
+    if (!checkAncestry) {
+      if (behind === 0) return upToDate;
+      if (['checking', 'unchecked', 'cannot_be_merged_recheck'].includes(merge.merge_status ?? '')) {
+        return 'GitLab is checking whether the branches have conflicts.';
+      }
+      if (merge.merge_status !== 'can_be_merged') return unknown;
     }
 
     // GitLab's branch search treats $ as syntax. Search the literal prefix and compare the full name.
     const prefix = source.split('$', 1)[0];
     const search = prefix === source ? `^${source}$` : `^${prefix}`;
-    for await (const branches of this.batches<{ name: string; can_push: boolean; protected: boolean }>(`projects/${project}/repository/branches`, { search })) {
+    for await (const branches of this.batches<{ name: string; can_push: boolean; protected: boolean; commit?: { id: string } }>(`projects/${project}/repository/branches`, { search })) {
       const branch = branches.find(branch => branch.name === source);
       if (!branch) continue;
+      if (checkAncestry) {
+        // GitLab's conflict flag also covers merge requests with no source commits to merge.
+        const head = branch.commit?.id;
+        if (!isCommitSha(head)) return unknown;
+        const base = await this.rest<{ id: string }>(`projects/${targetProject}/repository/merge_base`, {
+          'refs[]': [head, `refs/heads/${target}`],
+        }).catch(error => {
+          if (error instanceof GitLabError && [400, 404].includes(error.status)) return null;
+          throw error;
+        });
+        if (!isCommitSha(base?.id)) return unknown;
+        if (behind === 0) return upToDate;
+        if (base.id !== head) return conflicts ? 'The source and target branches have conflicts.' : unknown;
+      }
       if (branch.can_push !== true) return 'You do not have permission to push to the source branch.';
       if (branch.protected === false) return null;
       if (branch.protected !== true) return 'GitLab could not verify the source branch protection.';
@@ -405,7 +423,7 @@ export abstract class GitLabReader {
     const merge = await this.rest<RawMerge>(path, rebaseQuery);
     if (merge.state === 'opened' && merge.rebase_in_progress === true) return;
     try {
-      const reason = await this.mergeRebaseBlocker(merge);
+      const reason = await this.mergeRebaseBlocker(ref.projectId, merge);
       if (reason) throw new HttpError(422, reason);
       const data = await this.rest<{ rebase_in_progress?: boolean }>(path + '/rebase', {}, 'PUT');
       if (typeof data?.rebase_in_progress !== 'boolean') throw new HttpError(502, 'GitLab did not confirm that the rebase was queued.');

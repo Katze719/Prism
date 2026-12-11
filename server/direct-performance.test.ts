@@ -176,6 +176,9 @@ test('merge request rebase queues once and reads the result from GitLab', async 
   let mergeError: string | null = null;
   let behind = 2;
   let mergeStatus = 'can_be_merged';
+  let detailedMergeStatus = 'mergeable';
+  const headSha = 'a'.repeat(40);
+  let mergeBaseSha = 'b'.repeat(40);
   let canPush = true;
   let protectedBranch = false;
   let forcePush = false;
@@ -188,16 +191,21 @@ test('merge request rebase queues once and reads the result from GitLab', async 
       const request = new URL(endpoint);
       if (request.pathname === '/api/v4/projects/11/repository/branches') {
         assert.equal(request.searchParams.get('search'), '^feature/rebase$');
-        return response([{ name: 'feature/rebase', can_push: canPush, protected: protectedBranch }]);
+        return response([{ name: 'feature/rebase', can_push: canPush, protected: protectedBranch, commit: { id: headSha } }]);
       }
       if (request.pathname === '/api/v4/projects/11/protected_branches') {
         return response([{ name: 'feature/*', allow_force_push: forcePush }, { name: 'release/*', allow_force_push: true }]);
+      }
+      if (request.pathname === '/api/v4/projects/10/repository/merge_base') {
+        assert.deepEqual(request.searchParams.getAll('refs[]'), [headSha, 'refs/heads/main']);
+        return response({ id: mergeBaseSha });
       }
       assert.equal(request.pathname, '/api/v4/projects/10/merge_requests/7');
       assert.equal(request.searchParams.get('include_rebase_in_progress'), 'true');
       return response({ title: 'Rebase fixture', web_url: gitlab + '/team/fixture/-/merge_requests/7', updated_at: date,
         state, source_project_id: 11, source_branch: 'feature/rebase', target_branch: 'main', merge_status: mergeStatus,
-        rebase_in_progress: inProgress, merge_error: mergeError,
+        rebase_in_progress: inProgress, merge_error: mergeError, detailed_merge_status: detailedMergeStatus,
+        has_conflicts: mergeStatus === 'cannot_be_merged',
         diverged_commits_count: request.searchParams.has('include_diverged_commits_count') ? behind : undefined });
     }
     assert.equal(method, 'PUT');
@@ -222,8 +230,24 @@ test('merge request rebase queues once and reads the result from GitLab', async 
   await assert.rejects(client.startMergeRebase(ref), { status: 422 });
   behind = 2;
   mergeStatus = 'cannot_be_merged';
+  detailedMergeStatus = 'conflict';
   assert.match((await reason())!, /have conflicts/);
+  await assert.rejects(client.startMergeRebase(ref), { status: 422 });
+  assert.equal(writes, 1);
+
+  mergeBaseSha = headSha;
+  detailedMergeStatus = 'commits_status';
+  assert.equal(await reason(), null);
+  detailedMergeStatus = 'draft_status';
+  await client.startMergeRebase(ref);
+  assert.equal(writes, 2);
+  inProgress = false;
+  behind = 0;
+  assert.match((await reason())!, /up to date/);
+
+  behind = 2;
   mergeStatus = 'can_be_merged';
+  detailedMergeStatus = 'mergeable';
   canPush = false;
   assert.match((await reason())!, /permission to push/);
   canPush = true;
@@ -234,7 +258,7 @@ test('merge request rebase queues once and reads the result from GitLab', async 
   state = 'closed';
   assert.match((await reason())!, /Only open merge requests/);
   await assert.rejects(client.startMergeRebase(ref), { status: 422 });
-  assert.equal(writes, 1);
+  assert.equal(writes, 2);
 });
 
 test('management shows a scoped snapshot before its delta and rechecks confidential issues', async t => {
